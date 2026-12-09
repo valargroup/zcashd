@@ -10,6 +10,9 @@
 # one, which belongs on the campaign node.
 set -euo pipefail
 
+# PQ_FUZZ_REV must stay reachable on pq-fuzz: once the pq-fuzz PR that adds nu8x_dump merges,
+# repin it to the commit on pq-fuzz `main`.
+
 PQ_FUZZ_REV=72675cafac649b14b9448a1114f42a9b9d7e55f2
 ZAKURA_REV=b613f680f920c3d5eea331705962a2d79ad4859a
 
