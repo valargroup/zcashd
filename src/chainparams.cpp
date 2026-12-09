@@ -184,7 +184,7 @@ public:
             nu7ActivationHeight.value_or(3543405);
         // ZIP 280 assigns NU8 protocol version 170210 on Mainnet. Mainnet has no NU8
         // height, so the version is inert. Zakura advertises 170200 until Mainnet gets a
-        // height (zakura-network/src/constants.rs:450-465).
+        // height (crates/zakura-network/src/constants.rs:449-464).
         consensus.vUpgrades[Consensus::UPGRADE_NU8].nProtocolVersion = 170210;
         consensus.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight =
             Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;
