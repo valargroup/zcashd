@@ -321,6 +321,8 @@ bool TransactionBuilder::AddOrchardSpend(
             throw std::runtime_error("TransactionBuilder cannot spend Orchard notes in a Sprout transaction");
         } else if (mtx.nVersion < ZIP225_MIN_TX_VERSION) {
             throw std::runtime_error("TransactionBuilder cannot spend Orchard notes before NU5 activation");
+        } else if (!consensusParams.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6_3)) {
+            throw std::runtime_error("TransactionBuilder cannot spend Orchard notes before NU6.3 activation");
         } else {
             throw std::runtime_error("TransactionBuilder cannot spend Orchard notes without Orchard anchor");
         }
@@ -351,6 +353,8 @@ bool TransactionBuilder::AddOrchardOutput(
             throw std::runtime_error("TransactionBuilder cannot add Orchard output to Sprout transaction");
         } else if (mtx.nVersion < ZIP225_MIN_TX_VERSION) {
             throw std::runtime_error("TransactionBuilder cannot add Orchard output before NU5 activation");
+        } else if (!consensusParams.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6_3)) {
+            throw std::runtime_error("TransactionBuilder cannot add Orchard output before NU6.3 activation");
         } else {
             throw std::runtime_error("TransactionBuilder cannot add Orchard output without Orchard anchor");
         }
