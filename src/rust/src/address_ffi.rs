@@ -6,7 +6,7 @@ use std::{
 
 use libc::{c_char, c_void};
 use zcash_address::{
-    unified::{self, Container, Encoding},
+    unified::{self, Container, DataTypecode, Encoding, Revision, Typecode, Uitem},
     ToAddress, TryFromAddress, ZcashAddress,
 };
 use zcash_protocol::consensus::NetworkType;
@@ -77,6 +77,14 @@ impl UnifiedAddressHelper {
             return false;
         }
 
+        // The C++ `UnifiedAddress` has no revision, so it re-encodes every address as
+        // Revision 0. Refuse Revision 2 addresses until the wallet supports them, as
+        // zcashd did before Common decoded them.
+        if self.ua.revision() != Revision::R0 {
+            tracing::error!("Revision 2 Unified Addresses are not supported");
+            return false;
+        }
+
         self.ua.items().into_iter().all(|receiver| match receiver {
             unified::Receiver::Orchard(data) => {
                 // ZIP 316: Consumers MUST reject Unified Addresses/Viewing Keys in
@@ -103,6 +111,12 @@ impl UnifiedAddressHelper {
             }
             unified::Receiver::P2sh(data) => unsafe { (p2sh_cb.unwrap())(ua_obj, data.as_ptr()) },
             unified::Receiver::P2pkh(data) => unsafe { (p2pkh_cb.unwrap())(ua_obj, data.as_ptr()) },
+            // Revision 0 forbids post-quantum receivers, so the revision check above
+            // already refused any address that has one.
+            unified::Receiver::PqTransparent(_) => {
+                tracing::error!("Unified Address contains a post-quantum receiver");
+                false
+            }
             unified::Receiver::Unknown { typecode, data } => unsafe {
                 (unknown_cb.unwrap())(ua_obj, typecode, data.as_ptr(), data.len())
             },
@@ -166,31 +180,39 @@ pub extern "C" fn zcash_address_serialize_unified(
         .map(|i| {
             Ok(
                 match unsafe { (typecode_cb.unwrap())(ua_obj, i) }.try_into()? {
-                    unified::Typecode::Orchard => {
+                    Typecode::Data(DataTypecode::Orchard) => {
                         let mut data = [0; 43];
                         unsafe { (receiver_cb.unwrap())(ua_obj, i, data.as_mut_ptr(), data.len()) };
                         unified::Receiver::Orchard(data)
                     }
-                    unified::Typecode::Sapling => {
+                    Typecode::Data(DataTypecode::Sapling) => {
                         let mut data = [0; 43];
                         unsafe { (receiver_cb.unwrap())(ua_obj, i, data.as_mut_ptr(), data.len()) };
                         unified::Receiver::Sapling(data)
                     }
-                    unified::Typecode::P2sh => {
+                    Typecode::Data(DataTypecode::P2sh) => {
                         let mut data = [0; 20];
                         unsafe { (receiver_cb.unwrap())(ua_obj, i, data.as_mut_ptr(), data.len()) };
                         unified::Receiver::P2sh(data)
                     }
-                    unified::Typecode::P2pkh => {
+                    Typecode::Data(DataTypecode::P2pkh) => {
                         let mut data = [0; 20];
                         unsafe { (receiver_cb.unwrap())(ua_obj, i, data.as_mut_ptr(), data.len()) };
                         unified::Receiver::P2pkh(data)
                     }
-                    unified::Typecode::Unknown(typecode) => {
+                    Typecode::Data(DataTypecode::Unknown(typecode)) => {
                         let data_len = unsafe { (receiver_len_cb.unwrap())(ua_obj, i) };
                         let mut data = vec![0; data_len];
                         unsafe { (receiver_cb.unwrap())(ua_obj, i, data.as_mut_ptr(), data_len) };
                         unified::Receiver::Unknown { typecode, data }
+                    }
+                    // The C++ `UnifiedAddress` holds no post-quantum receivers and no
+                    // metadata items, because parsing refuses Revision 2 addresses.
+                    tc @ (Typecode::Data(DataTypecode::PqTransparent) | Typecode::Metadata(_)) => {
+                        return Err(unified::ParseError::InvalidEncoding(format!(
+                            "Typecode {:#x} is not supported in a Revision 0 Unified Address",
+                            tc.typecode_value()
+                        )));
                     }
                 },
             )
@@ -204,7 +226,10 @@ pub extern "C" fn zcash_address_serialize_unified(
         }
     };
 
-    let ua = match unified::Address::try_from_items(receivers) {
+    let ua = match unified::Address::try_from_items(
+        Revision::R0,
+        receivers.into_iter().map(Uitem::Data).collect(),
+    ) {
         Ok(ua) => ua,
         Err(e) => {
             tracing::error!("{}", e);

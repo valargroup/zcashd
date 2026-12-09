@@ -3,7 +3,7 @@ use std::ffi::{CStr, CString};
 use tracing::error;
 
 use transparent::keys::AccountPubKey;
-use zcash_address::unified::{Container, Encoding, Fvk, Ufvk};
+use zcash_address::unified::{Container, Encoding, Fvk, Revision, Ufvk, Uitem};
 
 use crate::address_ffi::network_from_cstr;
 
@@ -35,7 +35,7 @@ pub extern "C" fn unified_full_viewing_key_parse(
 
     match unsafe { CStr::from_ptr(encoded) }.to_str() {
         Ok(encoded) => match Ufvk::decode(encoded) {
-            Ok((parsed_network, fvk)) if parsed_network == network => {
+            Ok((parsed_network, Revision::R0, fvk)) if parsed_network == network => {
                 // ZIP 316: Consumers MUST reject Unified Addresses/Viewing Keys in which
                 // any constituent Item does not meet the validation requirements of its
                 // encoding.
@@ -64,13 +64,25 @@ pub extern "C" fn unified_full_viewing_key_parse(
                                 return std::ptr::null_mut();
                             }
                         }
+                        // Only Revision 2 keys carry P2SH viewing key items, and the
+                        // match above refused them.
+                        Fvk::P2sh(_) => {
+                            error!("Unified FVK contains a P2SH viewing key item");
+                            return std::ptr::null_mut();
+                        }
                         // Can't check anything for unknown typecodes.
                         Fvk::Unknown { .. } => (),
                     }
                 }
                 Box::into_raw(Box::new(fvk))
             }
-            Ok((parsed_network, _)) => {
+            // The C++ wallet stores UFVKs as Revision 0 encodings. Refuse Revision 2 keys
+            // until the wallet supports them, as zcashd did before Common decoded them.
+            Ok((parsed_network, Revision::R2, _)) if parsed_network == network => {
+                error!("Revision 2 unified full viewing keys are not supported");
+                std::ptr::null_mut()
+            }
+            Ok((parsed_network, _, _)) => {
                 error!(
                     "Key was encoded for a different network ({:?}) than what was requested ({:?})",
                     parsed_network, network,
@@ -176,7 +188,7 @@ pub extern "C" fn unified_full_viewing_key_from_components(
         items.push(Fvk::Orchard(*orchard_bytes));
     }
 
-    match Ufvk::try_from_items(items) {
+    match Ufvk::try_from_items(Revision::R0, items.into_iter().map(Uitem::Data).collect()) {
         Ok(ufvk) => Box::into_raw(Box::new(ufvk)),
         Err(e) => {
             error!(
