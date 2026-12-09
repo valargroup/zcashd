@@ -251,6 +251,27 @@ bool CWalletDB::WriteUnifiedAddressMetadata(const ZcashdUnifiedAddressMetadata& 
     return Write(std::make_pair(std::string("unifiedaddrmeta"), addrmeta), 0x00);
 }
 
+bool CWalletDB::WritePqAccount(
+    const libzcash::SeedFingerprint& seedFp,
+    libzcash::AccountId account,
+    const PqAccount& pqAccount)
+{
+    nWalletDBUpdateCounter++;
+    return Write(std::make_pair(std::string("pqaccount"), std::make_pair(seedFp, account)), pqAccount);
+}
+
+bool CWalletDB::WritePqKey(const PqKeyRecord& record)
+{
+    nWalletDBUpdateCounter++;
+    return Write(std::make_pair(std::string("pqkey"), record.origin), record);
+}
+
+bool CWalletDB::WritePqIssued(const PqKeyOrigin& origin, const PqIssuance& issuance)
+{
+    nWalletDBUpdateCounter++;
+    return Write(std::make_pair(std::string("pqissued"), origin), issuance);
+}
+
 //
 //
 //
@@ -900,6 +921,38 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
 
             pwallet->LoadRecipientMapping(txid, RecipientMapping(ua.value(), recipient));
         }
+        else if (strType == "pqaccount")
+        {
+            std::pair<libzcash::SeedFingerprint, libzcash::AccountId> key;
+            ssKey >> key;
+            PqAccount pqAccount;
+            ssValue >> pqAccount;
+            if (!pwallet->LoadPqAccount(key.first, key.second, pqAccount)) {
+                strErr = "Error reading wallet database: LoadPqAccount failed";
+                return false;
+            }
+        }
+        else if (strType == "pqkey")
+        {
+            PqKeyRecord record;
+            ssKey >> record.origin;
+            ssValue >> record;
+            if (!pwallet->LoadPqKey(record)) {
+                strErr = "Error reading wallet database: LoadPqKey failed";
+                return false;
+            }
+        }
+        else if (strType == "pqissued")
+        {
+            PqKeyOrigin origin;
+            PqIssuance issuance;
+            ssKey >> origin;
+            ssValue >> issuance;
+            if (!pwallet->LoadPqIssued(origin, issuance)) {
+                strErr = "Error reading wallet database: LoadPqIssued failed";
+                return false;
+            }
+        }
         else if (strType == "orchard_note_commitment_tree" || strType == "ironwood_note_commitment_tree")
         {
             auto loader = pwallet->GetOrchardNoteCommitmentTreeLoader(strType == "ironwood_note_commitment_tree");
@@ -914,7 +967,10 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
 
 static bool IsKeyType(string strType)
 {
+    // A lost PQ record would hide PQ coins or reissue a shown receiver, so it is as
+    // serious as a lost key.
     return (strType== "key" || strType == "wkey" ||
+            strType == "pqaccount" || strType == "pqkey" || strType == "pqissued" ||
             strType == "hdseed" || strType == "chdseed" ||
             strType == "mnemonicphrase" || strType == "cmnemonicphrase" ||
             strType == "mnemonichdchain" ||

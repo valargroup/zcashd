@@ -8,6 +8,7 @@
 #define BITCOIN_WALLET_WALLET_H
 
 #include "amount.h"
+#include "clientversion.h"
 #include "asyncrpcoperation.h"
 #include "coins.h"
 #include "key.h"
@@ -24,6 +25,7 @@
 #include "script/ismine.h"
 #include "wallet/crypter.h"
 #include "wallet/orchard.h"
+#include "wallet/pq_wallet.h"
 #include "wallet/walletdb.h"
 #include "wallet/rpcwallet.h"
 #include "zcash/address/unified.h"
@@ -99,7 +101,13 @@ enum WalletFeature
     FEATURE_WALLETCRYPT = 40000, // wallet encryption
     FEATURE_COMPRPUBKEY = 60000, // compressed public keys
 
-    FEATURE_LATEST = 60000
+    FEATURE_LATEST = 60000,
+
+    // ZIP 333 PQ keys (wd-4): the first PQ derivation raises `minversion` to the release
+    // that first writes `pqaccount`, `pqkey` and `pqissued` records, so an older binary
+    // refuses the wallet (DB_TOO_NEW) instead of hiding its PQ funds. `-upgradewallet`
+    // never sets it; only a PQ derivation does.
+    FEATURE_PQ = CLIENT_VERSION
 };
 
 
@@ -449,7 +457,18 @@ public:
 enum class WalletUAGenerationError {
     NoSuchAccount,
     ExistingAddressMismatch,
-    WalletEncrypted
+    WalletEncrypted,
+    // A PQ address holds only "pq" and "orchard" receivers (ZIP 333 "Unified Addresses").
+    PqReceiverTypes,
+    // The issue window has no unissued index: a new PQ receiver waits until a payment to
+    // the last one settles (ZIP 333 "Window"; wd-5, wd-6).
+    PqNoNewReceiver,
+    // The requested PQ index is at or past the end of the issue window.
+    PqIndexNotIssuable,
+    // The account's PQ key mode is already set to another value (wd-3).
+    PqModeMismatch,
+    // Rust refused the derivation: Mainnet while ZIP 333 is provisional, or a bad seed.
+    PqDerivationFailed
 };
 
 typedef std::variant<
@@ -1455,6 +1474,13 @@ public:
     std::map<std::pair<libzcash::SeedFingerprint, libzcash::AccountId>, libzcash::UFVKId> mapUnifiedAccountKeys;
     std::map<libzcash::UFVKId, UFVKAddressMetadata> mapUfvkAddressMetadata;
 
+    //! ZIP 333 PQ state of each unified account (wd-2 to wd-4).
+    std::map<std::pair<libzcash::SeedFingerprint, libzcash::AccountId>, PqAccount> mapPqAccounts;
+    //! Every PQ key the wallet derived, with its issuance.
+    std::map<PqKeyOrigin, PqKeyRecord> mapPqKeys;
+    //! The commitment of each derived PQ key, for finding PQ outputs that pay the wallet.
+    std::map<uint256, PqKeyOrigin> mapPqCommitments;
+
     typedef std::map<unsigned int, CMasterKey> MasterKeyMap;
     MasterKeyMap mapMasterKeys;
     unsigned int nMasterKeyMaxID;
@@ -1872,10 +1898,51 @@ public:
     //!
     //! If no diversifier index is provided, the next unused diversifier index
     //! will be selected.
+    //!
+    //! If the receiver types include `ReceiverType::PQ`, this issues a ZIP 333 PQ
+    //! address instead: a Revision 2 address that holds the PQ receiver of key j, where j
+    //! is the diversifier index, and the Orchard receiver at j only if no address has
+    //! shown it. `pqMode` sets the account's key mode at its first PQ derivation.
     WalletUAGenerationResult GenerateUnifiedAddress(
         const libzcash::AccountId& accountId,
         const std::set<libzcash::ReceiverType>& receivers,
-        std::optional<libzcash::diversifier_index_t> j = std::nullopt);
+        std::optional<libzcash::diversifier_index_t> j = std::nullopt,
+        std::optional<PqKeyMode> pqMode = std::nullopt);
+
+    bool LoadPqAccount(
+        const libzcash::SeedFingerprint& seedFp,
+        libzcash::AccountId account,
+        const PqAccount& pqAccount);
+    bool LoadPqKey(const PqKeyRecord& record);
+    bool LoadPqIssued(const PqKeyOrigin& origin, const PqIssuance& issuance);
+
+    //! The wallet's PQ commit path (case-164). Commits to `key` only if its body is the
+    //! single-key body of its public key and `check_body` accepts it; then raises
+    //! `minversion` to `FEATURE_PQ` and writes the `pqkey` record. A refused key leaves
+    //! the wallet unchanged.
+    std::variant<PqKeyRecord, PqKeyError> AddPqKey(const PqDerivedKey& key);
+
+    //! The account's PQ state, if it has derived a PQ key.
+    std::optional<PqAccount> GetPqAccount(libzcash::AccountId account) const;
+
+    //! For each external PQ index of the account that has received a payment, the depth
+    //! of its deepest payment. The wallet does not detect PQ payments yet, so this is
+    //! empty until im-wallet-3 fills it from the tracked PQ coins.
+    std::map<uint32_t, int> GetPqPaymentDepths(libzcash::AccountId account) const;
+
+    //! The PQ addresses that the account has issued, by index.
+    std::map<uint32_t, libzcash::UnifiedAddress> GetIssuedPqAddresses(libzcash::AccountId account) const;
+
+    //! Rebuilds the issued PQ address of the key at `origin`.
+    std::optional<libzcash::UnifiedAddress> GetIssuedPqAddress(const PqKeyOrigin& origin) const;
+
+private:
+    WalletUAGenerationResult GeneratePqAddress(
+        const libzcash::AccountId& accountId,
+        const std::set<libzcash::ReceiverType>& receiverTypes,
+        std::optional<libzcash::diversifier_index_t> j,
+        std::optional<PqKeyMode> pqMode);
+public:
 
     bool AddUnifiedFullViewingKey(const libzcash::UnifiedFullViewingKey &ufvk);
 

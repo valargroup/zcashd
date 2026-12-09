@@ -3403,6 +3403,30 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
                     // By construction, we should never see this error; this case is included
                     // only for future-proofing.
                     strErr = tfm::format("Error: wallet is encrypted.");
+                    break;
+                case WalletUAGenerationError::PqReceiverTypes:
+                    strErr = "Error: a \"pq\" address can hold only the \"pq\" and \"orchard\" receiver types.";
+                    break;
+                case WalletUAGenerationError::PqNoNewReceiver:
+                    strErr = "Error: no new PQ receiver is available. A new PQ receiver needs a settled "
+                             "payment to the last one; pass its diversifier_index to show it again.";
+                    break;
+                case WalletUAGenerationError::PqIndexNotIssuable:
+                    strErr = tfm::format(
+                        "Error: diversifier index %s is not an issuable PQ index.",
+                        params[2].getValStr());
+                    break;
+                case WalletUAGenerationError::PqModeMismatch:
+                    strErr = tfm::format(
+                        "Error: account %d already uses PQ key mode \"%s\".",
+                        account,
+                        PqKeyModeToString(pwalletMain->GetPqAccount(account).value().mode));
+                    break;
+                case WalletUAGenerationError::PqDerivationFailed:
+                    strErr = Params().NetworkIDString() == "main"
+                        ? "Error: PQ keys are not derived on Mainnet while the ZIP 333 context string is provisional."
+                        : "Error: PQ key derivation failed.";
+                    break;
             }
             throw JSONRPCError(RPC_WALLET_ERROR, strErr);
         },
