@@ -65,15 +65,18 @@ Builder::Builder(
         bundle_version.protocol_version == orchard::ProtocolVersion::V3;
 
     inner.reset(orchard_builder_new(coinbase, bundle_version, flags, anchor.IsNull() ? nullptr : anchor.begin()));
+    if (!inner) {
+        throw std::runtime_error("Failed to create Orchard builder: Orchard proving requires NU6.3");
+    }
 }
 
 ProtocolVersion ProtocolVersionForHeight(const CChainParams& chainparams, int nHeight)
 {
-    // Before NU6.2 on test networks, use the historical insecure revision so that
-    // tests can reconstruct pre-NU6.2 Orchard history. Mainnet always proves against
-    // a sound circuit: the emergency Orchard-disabling soft fork activated there long
-    // ago, and this makes the behaviour easier to reason about during sync or when
-    // eclipsed.
+    // Before NU6.2 on test networks, the historical insecure revision applies. Mainnet
+    // never uses it: the emergency Orchard-disabling soft fork activated there long ago,
+    // and this makes the behaviour easier to reason about during sync or when eclipsed.
+    // Common proves only `V3` (Common #553), so `orchard::Builder` refuses the earlier
+    // versions.
     if (chainparams.GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6_3)) {
         return ProtocolVersion::V3;
     }
@@ -268,8 +271,11 @@ TransactionBuilder::TransactionBuilder(
         mtx.nVersionGroupId = ZIP248_VERSION_GROUP_ID;
     }
 
-    // Ignore the Orchard anchor if we can't use it yet.
-    if (orchardAnchor.has_value() && mtx.nVersion >= ZIP225_MIN_TX_VERSION) {
+    // Ignore the Orchard anchor if we can't use it yet. Common proves Orchard only with
+    // the NU6.3 circuit (Common #553), so this builder cannot build Orchard bundles
+    // before NU6.3.
+    if (orchardAnchor.has_value() && mtx.nVersion >= ZIP225_MIN_TX_VERSION &&
+        consensusParams.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6_3)) {
         orchardBuilder = orchard::Builder(
             false,
             {pool, orchard::ProtocolVersionForHeight(params, nHeight)},
