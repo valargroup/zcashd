@@ -52,6 +52,7 @@
 #include <boost/thread.hpp>
 
 #include <rust/ed25519.h>
+#include <rust/ffi_guard.h>
 #include <rust/metrics.h>
 
 using namespace std;
@@ -1014,6 +1015,7 @@ bool ContextualCheckTransaction(
     bool nu6point2Active = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6_2);
     bool nu6point3Active = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6_3);
     bool nu7Active = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU7);
+    bool nu8Active = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU8);
     bool futureActive = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_ZFUTURE);
 
     assert(!saplingActive || overwinterActive); // Sapling cannot be active unless Overwinter is
@@ -1025,7 +1027,8 @@ bool ContextualCheckTransaction(
     assert(!nu6point2Active || nu6point1Active); // NU6.2 cannot be active unless NU6.1 is
     assert(!nu6point3Active || nu6point2Active); // NU6.3 cannot be active unless NU6.2 is
     assert(!nu7Active || nu6point3Active);      // NU7 cannot be active unless NU6.3 is
-    assert(!futureActive || nu7Active);         // ZFUTURE must include consensus rules for all supported network upgrades.
+    assert(!nu8Active || nu7Active);            // NU8 cannot be active unless NU7 is
+    assert(!futureActive || nu8Active);         // ZFUTURE must include consensus rules for all supported network upgrades.
 
     auto& orchard_bundle = tx.GetOrchardBundle();
 
@@ -1668,7 +1671,7 @@ bool ContextualCheckShieldedInputs(
 }
 
 
-bool CheckTransaction(const CTransaction& tx, CValidationState &state,
+static bool CheckTransactionUnguarded(const CTransaction& tx, CValidationState &state,
                       ProofVerifier& verifier)
 {
     // Don't count coinbase transactions because mining skews the count
@@ -1694,6 +1697,14 @@ bool CheckTransaction(const CTransaction& tx, CValidationState &state,
 
         return true;
     }
+}
+
+bool CheckTransaction(const CTransaction& tx, CValidationState &state,
+                      ProofVerifier& verifier)
+{
+    return MapRustPanicToError("CheckTransaction", state, [&] {
+        return CheckTransactionUnguarded(tx, state, verifier);
+    });
 }
 
 /**
@@ -2178,7 +2189,7 @@ static void RemoveMempoolTxsForOtherBranches(const Consensus::Params& consensus)
     }
 }
 
-bool AcceptToMemoryPool(
+static bool AcceptToMemoryPoolUnguarded(
         const CChainParams& chainparams,
         CTxMemPool& pool, CValidationState &state, const CTransaction &tx, bool fLimitFree,
         bool* pfMissingInputs, bool fRejectAbsurdFee)
@@ -2514,6 +2525,17 @@ bool AcceptToMemoryPool(
         "poolsize", poolsz.c_str());
 
     return true;
+}
+
+bool AcceptToMemoryPool(
+        const CChainParams& chainparams,
+        CTxMemPool& pool, CValidationState &state, const CTransaction &tx, bool fLimitFree,
+        bool* pfMissingInputs, bool fRejectAbsurdFee)
+{
+    return MapRustPanicToError("AcceptToMemoryPool", state, [&] {
+        return AcceptToMemoryPoolUnguarded(
+            chainparams, pool, state, tx, fLimitFree, pfMissingInputs, fRejectAbsurdFee);
+    });
 }
 
 bool GetTimestampIndex(unsigned int high, unsigned int low, bool fActiveOnly,
@@ -3701,7 +3723,7 @@ static std::optional<CAmount> NextNSMValueBalance(
     return *parentBalance + consensusParams.GetBlockSubsidy(nHeight) - chainSupplyDelta;
 }
 
-bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pindex,
+static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, CBlockIndex* pindex,
                   CCoinsViewCache& view, const CChainParams& chainparams,
                   bool fJustCheck, CheckAs blockChecks)
 {
@@ -4774,6 +4796,15 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     }
 
     return true;
+}
+
+bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pindex,
+                  CCoinsViewCache& view, const CChainParams& chainparams,
+                  bool fJustCheck, CheckAs blockChecks)
+{
+    return MapRustPanicToError("ConnectBlock", state, [&] {
+        return ConnectBlockUnguarded(block, state, pindex, view, chainparams, fJustCheck, blockChecks);
+    });
 }
 
 enum FlushStateMode {
@@ -6526,7 +6557,7 @@ bool ContextualCheckBlockHeader(
     return true;
 }
 
-bool ContextualCheckBlock(
+static bool ContextualCheckBlockUnguarded(
     const CBlock& block, CValidationState& state,
     const CChainParams& chainparams, CBlockIndex * const pindexPrev,
     bool fCheckTransactions)
@@ -6624,6 +6655,16 @@ bool ContextualCheckBlock(
     }
 
     return true;
+}
+
+bool ContextualCheckBlock(
+    const CBlock& block, CValidationState& state,
+    const CChainParams& chainparams, CBlockIndex * const pindexPrev,
+    bool fCheckTransactions)
+{
+    return MapRustPanicToError("ContextualCheckBlock", state, [&] {
+        return ContextualCheckBlockUnguarded(block, state, chainparams, pindexPrev, fCheckTransactions);
+    });
 }
 
 static bool AcceptBlockHeader(const CBlockHeader& block, CValidationState& state, const CChainParams& chainparams, CBlockIndex** ppindex=NULL)

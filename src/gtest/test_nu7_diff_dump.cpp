@@ -66,6 +66,7 @@ std::string UpgradeName(int epoch)
         {Consensus::UPGRADE_HEARTWOOD, "Heartwood"}, {Consensus::UPGRADE_CANOPY, "Canopy"},
         {Consensus::UPGRADE_NU5, "Nu5"}, {Consensus::UPGRADE_NU6, "Nu6"}, {Consensus::UPGRADE_NU6_1, "Nu6_1"},
         {Consensus::UPGRADE_NU6_2, "Nu6_2"}, {Consensus::UPGRADE_NU6_3, "Nu6_3"}, {Consensus::UPGRADE_NU7, "Nu7"},
+        {Consensus::UPGRADE_NU8, "Nu8"},
     };
     auto it = names.find(epoch);
     return it == names.end() ? strprintf("Unknown:%d", epoch) : it->second;

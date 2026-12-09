@@ -10,6 +10,7 @@
 use crate::{
     builder_ffi::shielded_signature_digest,
     bundlecache::init as bundlecache_init,
+    ffi_guard::{test_only_arm_panic, test_only_disarm_panic, test_only_panic_in_guard},
     merkle_frontier::{new_orchard, orchard_empty_root, parse_orchard, Orchard, OrchardWallet},
     note_encryption::{
         try_sapling_note_decryption, try_sapling_output_recovery, DecryptedSaplingOutput,
@@ -36,6 +37,7 @@ use crate::{
         test_only_invalid_sapling_bundle, test_only_replace_sapling_nullifier,
         test_only_replace_sapling_output_parts,
     },
+    v7_ffi::{v7_parse, v7_pq_sigops, v7_precompute, Precomputed, Tx},
     wallet_scanner::{init_batch_scanner, BatchResult, BatchScanner},
 };
 
@@ -265,8 +267,13 @@ pub(crate) mod ffi {
             self: &mut SaplingBatchValidator,
             bundle: Box<SaplingBundle>,
             sighash: [u8; 32],
-        ) -> bool;
-        fn validate(self: &mut SaplingBatchValidator) -> bool;
+        ) -> Result<bool>;
+        fn validate(self: &mut SaplingBatchValidator) -> Result<bool>;
+        fn check_bundle_digests(
+            self: &mut SaplingBatchValidator,
+            bundle: Box<SaplingBundle>,
+            precomputed: &Precomputed,
+        ) -> Result<bool>;
     }
 
     unsafe extern "C++" {
@@ -408,8 +415,73 @@ pub(crate) mod ffi {
             cache_store: bool,
             circuit_version: OrchardCircuitVersion,
         ) -> Box<OrchardBatchValidator>;
-        fn add_bundle(self: &mut OrchardBatchValidator, bundle: Box<Bundle>, sighash: [u8; 32]);
-        fn validate(self: &mut OrchardBatchValidator) -> bool;
+        fn add_bundle(
+            self: &mut OrchardBatchValidator,
+            bundle: Box<Bundle>,
+            sighash: [u8; 32],
+        ) -> Result<()>;
+        fn validate(self: &mut OrchardBatchValidator) -> Result<bool>;
+        fn add_bundle_digests(
+            self: &mut OrchardBatchValidator,
+            bundle: Box<Bundle>,
+            precomputed: &Precomputed,
+            pool: ValuePool,
+        ) -> Result<()>;
+    }
+
+    /// The fields of a v7 transaction that C++ copies into `V7Data`. Lane `codec-1` owns
+    /// the final set.
+    #[namespace = "v7"]
+    struct V7Shape {
+        consensus_branch_id: u32,
+        lock_time: u32,
+        expiry_height: u32,
+        is_coinbase: bool,
+        legacy_input_count: u64,
+        legacy_output_count: u64,
+        pq_input_count: u64,
+        pq_output_count: u64,
+    }
+
+    // The v7 transaction surface, implemented in `v7_ffi.rs`. Each function is a stub
+    // that returns an error until its owning lane fills it in.
+    #[namespace = "v7"]
+    extern "Rust" {
+        type Tx;
+        type Precomputed;
+
+        #[cxx_name = "parse"]
+        fn v7_parse(header: u32, stream: &mut CppStream<'_>) -> Result<Box<Tx>>;
+        fn write(self: &Tx, stream: &mut CppStream<'_>) -> Result<()>;
+        fn box_clone(self: &Tx) -> Result<Box<Tx>>;
+        fn shape(self: &Tx) -> Result<V7Shape>;
+        fn sapling_bundle(self: &Tx) -> Result<Box<SaplingBundle>>;
+        fn orchard_bundle(self: &Tx) -> Result<Box<Bundle>>;
+        fn ironwood_bundle(self: &Tx) -> Result<Box<Bundle>>;
+        fn check_rules(self: &Tx) -> Result<u32>;
+
+        #[cxx_name = "precompute"]
+        fn v7_precompute(tx: &Tx, legacy_spent: &[u8], pq_spent: &[u8])
+            -> Result<Box<Precomputed>>;
+        fn verify_legacy_input(
+            self: &Precomputed,
+            index: u32,
+            script_sig: &[u8],
+            script_pubkey: &[u8],
+            lock_time: u32,
+            is_final: bool,
+        ) -> Result<u32>;
+        fn verify_pq_input(self: &Precomputed, index: u32) -> Result<u32>;
+        #[cxx_name = "pq_sigops"]
+        fn v7_pq_sigops(tx: &Tx, pq_spent: &[u8]) -> Result<u32>;
+    }
+
+    // Test-only hooks for the bridge panic guard (decision D-16).
+    #[namespace = "ffi_guard"]
+    extern "Rust" {
+        fn test_only_arm_panic(entry: &str);
+        fn test_only_disarm_panic();
+        fn test_only_panic_in_guard() -> Result<()>;
     }
 
     #[namespace = "merkle_frontier"]

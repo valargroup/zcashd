@@ -62,8 +62,7 @@ public:
             consensus.vUpgrades[Consensus::UPGRADE_NU6_2].nActivationHeight,
             consensus.vUpgrades[Consensus::UPGRADE_NU6_3].nActivationHeight,
             consensus.vUpgrades[Consensus::UPGRADE_NU7].nActivationHeight,
-            // C++ does not declare NU8 yet, so Rust leaves it unscheduled.
-            -1);
+            consensus.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight);
     }
     const CMessageHeader::MessageStartChars& MessageStart() const { return pchMessageStart; }
     int GetDefaultPort() const { return nDefaultPort; }
