@@ -291,15 +291,19 @@ BOOST_FIXTURE_TEST_SUITE(nu8_link_tests, LinkSetup)
 
 BOOST_AUTO_TEST_CASE(sidecar_stays_connected_across_nu8)
 {
-    // case-137: the epoch protocol version floor never disconnects the sidecar peer,
-    // neither at the handshake nor when the tip reaches the activation height H. Another
-    // peer below the floor is still disconnected. The floor reads the epoch at the tip
-    // height, so moving H to the tip height (0) stands in for the tip reaching H.
-    const auto upgrade = Consensus::UPGRADE_NU7;
+    // case-137: the NU8 protocol version floor never disconnects the sidecar peer, neither
+    // at the handshake nor when the tip reaches the NU8 activation height H. Another peer
+    // below the floor is still disconnected. The floor reads the epoch at the tip height,
+    // so moving H to the tip height (0) stands in for the tip reaching H.
+    const auto upgrade = Consensus::UPGRADE_NU8;
     const int floor = Params().GetConsensus().vUpgrades[upgrade].nProtocolVersion;
-    const int oldVersion = floor - 1;
+    BOOST_REQUIRE_EQUAL(floor, 170200);
+    // A zcashd-compat or Zakura release from before NU8.
+    const int oldVersion = 170190;
+    ActivationGuard nu7(Consensus::UPGRADE_NU7, Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
     ActivationGuard activation(upgrade, 1);
     BOOST_REQUIRE_EQUAL(chainActive.Height(), 0);
+    BOOST_REQUIRE_EQUAL(CurrentEpoch(0, Params().GetConsensus()), Consensus::UPGRADE_NU7);
 
     // Below H, both peers connect with the old version.
     auto sidecar = MakePeer(0xa0b0c001, SIDECAR, 0);
