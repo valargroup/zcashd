@@ -394,6 +394,9 @@ CNode* ConnectNode(CAddress addrConnect, const char *pszDest)
         // Add node
         CNode* pnode = new CNode(hSocket, addrConnect, pszDest ? pszDest : "", false);
         pnode->AddRef();
+        if (pszDest) {
+            MarkSidecarPeer(*pnode, pszDest);
+        }
 
         {
             LOCK(cs_vNodes);
@@ -408,6 +411,18 @@ CNode* ConnectNode(CAddress addrConnect, const char *pszDest)
     }
 
     return NULL;
+}
+
+void MarkSidecarPeer(CNode& node, const std::string& strDest)
+{
+    const std::vector<std::string>& connect = mapMultiArgs["-connect"];
+    if (connect.size() != 1 || connect[0].empty() || connect[0] == "0" || connect[0] != strDest) {
+        return;
+    }
+    node.fSidecarPeer = true;
+    node.fWhitelisted = true;
+    LogPrintf("peer=%d (%s) is the sidecar peer; it is never disconnected or banned for misbehavior\n",
+              node.GetId(), strDest);
 }
 
 static void DumpBanlist()
@@ -2220,6 +2235,7 @@ CNode::CNode(SOCKET hSocketIn, const CAddress& addrIn, const std::string& addrNa
     nVersion = 0;
     strSubVer = "";
     fWhitelisted = false;
+    fSidecarPeer = false;
     fOneShot = false;
     fClient = false; // set by version message
     fInbound = fInboundIn;
