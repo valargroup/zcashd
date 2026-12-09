@@ -28,6 +28,7 @@
 #include <rust/ed25519.h>
 #include <primitives/sapling.h>
 #include <primitives/orchard.h>
+#include <primitives/v7_data.h>
 
 // Overwinter transaction version group id
 static constexpr uint32_t OVERWINTER_VERSION_GROUP_ID = 0x03C48270;
@@ -74,6 +75,17 @@ static_assert(V6_TX_VERSION >= V6_MIN_TX_VERSION,
     "v6 tx version must not be lower than minimum");
 static_assert(V6_TX_VERSION <= V6_MAX_TX_VERSION,
     "v6 tx version must not be higher than maximum");
+
+// v7 transaction version group id (ZIP 248, NU8): SHA-256("zip248")[..4], big-endian.
+static constexpr uint32_t V7_VERSION_GROUP_ID = 0x8787A320;
+static_assert(V7_VERSION_GROUP_ID != 0, "version group id must be non-zero as specified in ZIP 202");
+
+// v7 transaction version
+static const int32_t V7_TX_VERSION = 7;
+static_assert(V7_TX_VERSION >= V7_MIN_TX_VERSION,
+    "v7 tx version must not be lower than minimum");
+static_assert(V7_TX_VERSION <= V7_MAX_TX_VERSION,
+    "v7 tx version must not be higher than maximum");
 
 // Future transaction version group id
 static constexpr uint32_t ZFUTURE_VERSION_GROUP_ID = 0xFFFFFFFF;
@@ -474,10 +486,15 @@ private:
     SaplingBundle saplingBundle;
     OrchardBundle orchardBundle;
     OrchardBundle ironwoodBundle;
+    /// The parsed form of a v7 transaction, and nothing for earlier versions.
+    std::optional<V7Data> v7Data;
 
     /** Memory only. */
     const WTxId wtxid;
     void UpdateHash() const;
+
+    /** Stores a parsed v7 transaction, and copies its legacy view into the fields. */
+    void SetV7(V7Data&& data);
 
 protected:
     /** Developer testing only.  Set evilDeveloperFlag to true.
@@ -601,11 +618,31 @@ public:
             nVersionGroupId == ZFUTURE_VERSION_GROUP_ID &&
             nVersion == ZFUTURE_TX_VERSION;
 
-        if (fOverwintered && !(isOverwinterV3 || isSaplingV4 || isZip225V5 || isV6 || isFuture)) {
+        bool isV7 =
+            fOverwintered &&
+            nVersionGroupId == V7_VERSION_GROUP_ID &&
+            nVersion == V7_TX_VERSION;
+
+        if (fOverwintered && !(isOverwinterV3 || isSaplingV4 || isZip225V5 || isV6 || isV7 || isFuture)) {
             throw std::ios_base::failure("Unknown transaction format");
         }
 
-        if (isZip225V5 || isV6) {
+        if (ser_action.ForRead()) {
+            v7Data.reset();
+        }
+
+        if (isV7) {
+            // ZIP 248 v7 (NU8): Common reads and writes everything after the header and
+            // the version group ID (src/primitives/v7_data.h).
+            if (ser_action.ForRead()) {
+                SetV7(V7Data::Read(s, header));
+            } else {
+                if (!v7Data) {
+                    throw std::ios_base::failure("v7 transaction has no parsed form");
+                }
+                v7Data->Write(s);
+            }
+        } else if (isZip225V5 || isV6) {
             // Common Transaction Fields (plus version bytes above)
             uint32_t consensusBranchId;
             if (ser_action.ForRead()) {
@@ -683,7 +720,7 @@ public:
     CTransaction(deserialize_type, Stream& s) : CTransaction(CMutableTransaction(deserialize, s)) {}
 
     bool IsNull() const {
-        return vin.empty() && vout.empty();
+        return !v7Data && vin.empty() && vout.empty();
     }
 
     const uint256& GetHash() const {
@@ -788,9 +825,28 @@ public:
     // <https://zips.z.cash/zip-0317#fee-calculation>.
     size_t GetLogicalActionCount() const;
 
+    /**
+     * Returns true for a coinbase transaction. A v7 transaction is one exactly when it has a
+     * coinbase bundle; it has no coinbase input (ZIP 248).
+     */
     bool IsCoinBase() const
     {
+        if (v7Data) {
+            return v7Data->GetShape().is_coinbase;
+        }
         return (vin.size() == 1 && vin[0].prevout.IsNull());
+    }
+
+    /** Returns true for a v7 transaction (ZIP 248). */
+    bool IsV7() const
+    {
+        return v7Data.has_value();
+    }
+
+    /** Returns the parsed form of a v7 transaction. Requires IsV7(). */
+    const V7Data& GetV7() const
+    {
+        return v7Data.value();
     }
 
     friend bool operator==(const CTransaction& a, const CTransaction& b)
@@ -825,9 +881,17 @@ struct CMutableTransaction
     std::vector<JSDescription> vJoinSplit;
     ed25519::VerificationKey joinSplitPubKey;
     ed25519::Signature joinSplitSig;
+    /// The parsed form of a v7 transaction, and nothing for earlier versions. A v7
+    /// transaction serializes from it alone: the fields above are a copy of its legacy
+    /// view, and changing them changes nothing. Tests build v7 transactions with
+    /// `v7_test::new_builder()` instead.
+    std::optional<V7Data> v7Data;
 
     CMutableTransaction();
     CMutableTransaction(const CTransaction& tx);
+
+    /** Stores a parsed v7 transaction, and copies its legacy view into the fields. */
+    void SetV7(V7Data&& data);
 
     ADD_SERIALIZE_METHODS;
 
@@ -872,11 +936,30 @@ struct CMutableTransaction
             fOverwintered &&
             nVersionGroupId == ZFUTURE_VERSION_GROUP_ID &&
             nVersion == ZFUTURE_TX_VERSION;
-        if (fOverwintered && !(isOverwinterV3 || isSaplingV4 || isZip225V5 || isV6 || isFuture)) {
+        bool isV7 =
+            fOverwintered &&
+            nVersionGroupId == V7_VERSION_GROUP_ID &&
+            nVersion == V7_TX_VERSION;
+        if (fOverwintered && !(isOverwinterV3 || isSaplingV4 || isZip225V5 || isV6 || isV7 || isFuture)) {
             throw std::ios_base::failure("Unknown transaction format");
         }
 
-        if (isZip225V5 || isV6) {
+        if (ser_action.ForRead()) {
+            v7Data.reset();
+        }
+
+        if (isV7) {
+            // ZIP 248 v7 (NU8): Common reads and writes everything after the header and
+            // the version group ID. The fields above are a read-only view of v7Data.
+            if (ser_action.ForRead()) {
+                SetV7(V7Data::Read(s, header));
+            } else {
+                if (!v7Data) {
+                    throw std::ios_base::failure("v7 transaction has no parsed form");
+                }
+                v7Data->Write(s);
+            }
+        } else if (isZip225V5 || isV6) {
             // Common Transaction Fields (plus version bytes above)
             uint32_t consensusBranchId;
             if (ser_action.ForRead()) {
