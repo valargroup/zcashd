@@ -343,6 +343,16 @@ BOOST_AUTO_TEST_CASE(sidecar_stays_connected_across_nu8)
     }
 }
 
+BOOST_AUTO_TEST_CASE(advertises_no_zakura_only_service_bits)
+{
+    // case-139: zcashd-compat never advertises Zakura's bit 24 (NODE_P2P_V2), 25
+    // (NODE_PRUNED) or 26 (NODE_BLOCK_PUSH). Zakura pushes full blocks without `inv` to a
+    // peer with bit 26 and offers the v2 upgrade to a peer with bit 24.
+    const uint64_t zakuraOnly = (uint64_t(1) << 24) | (uint64_t(1) << 25) | (uint64_t(1) << 26);
+    BOOST_CHECK_EQUAL(nLocalServices & zakuraOnly, 0u);
+    BOOST_CHECK(nLocalServices & NODE_NETWORK);
+}
+
 BOOST_AUTO_TEST_CASE(rejections_never_punish_the_sidecar)
 {
     // case-143: zcashd-compat rejects a transaction that the sidecar relays, logs the
