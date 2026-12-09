@@ -320,11 +320,17 @@ pub extern "C" fn zcash_transaction_zip244_signature_digest(
         }
     };
 
-    let sighash = signature_hash(
+    let sighash = match signature_hash(
         &precomputed_tx.tx,
         &signable_input,
         &precomputed_tx.txid_parts,
-    );
+    ) {
+        Ok(sighash) => sighash,
+        Err(e) => {
+            error!("Failed to compute the signature digest: {}", e);
+            return false;
+        }
+    };
 
     // `signature_hash` output is always 32 bytes.
     *unsafe { &mut *sighash_ret } = *sighash.as_ref();

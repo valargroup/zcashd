@@ -330,15 +330,22 @@ pub(crate) fn shielded_signature_digest(
                 ironwood,
             )
         } else {
+            // zcashd builds no v7 transactions yet, so this transaction has no
+            // post-quantum parts.
+            if tx.pq_parts().is_some() {
+                return Err("v7 transactions are not supported".to_string());
+            }
             tx.into_data().map_bundles(
                 |b| b.map(|b| b.map_authorization(f_transparent)),
                 |_| sapling_bundle.bundle.clone(),
                 |_| orchard_bundle.cloned(),
+                |_| None,
             )
         };
     let txid_parts = txdata.digest(TxIdDigester);
 
-    let sighash = signature_hash(&txdata, &SignableInput::Shielded, &txid_parts);
+    let sighash = signature_hash(&txdata, &SignableInput::Shielded, &txid_parts)
+        .map_err(|e| format!("Failed to compute the shielded signature digest: {}", e))?;
 
     Ok(*sighash.as_ref())
 }

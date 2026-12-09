@@ -686,8 +686,10 @@ impl BatchValidator {
                 // Compute the cache entry for this bundle.
                 let cache_entry = {
                     let bundle_commitment = bundle.commitment(TxIdDigester).unwrap();
-                    let bundle_authorizing_commitment =
-                        bundle.commitment(BlockTxCommitmentDigester);
+                    // The digest is `None` only for an absent bundle (Common #752).
+                    let bundle_authorizing_commitment = bundle
+                        .commitment(BlockTxCommitmentDigester)
+                        .expect("bundle is present");
                     cache.compute_entry(
                         bundle_commitment.as_bytes().try_into().unwrap(),
                         bundle_authorizing_commitment.as_bytes().try_into().unwrap(),
