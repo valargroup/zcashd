@@ -214,9 +214,9 @@ void UpdateRegtestPow(
     bool noRetargeting);
 
 /**
- * Allows modifying the regtest funding stream parameters.
+ * Allows modifying the regtest funding stream parameters; `std::nullopt` removes the stream.
  */
-void UpdateFundingStreamParameters(Consensus::FundingStreamIndex idx, Consensus::FundingStream fs);
+void UpdateFundingStreamParameters(Consensus::FundingStreamIndex idx, std::optional<Consensus::FundingStream> fs);
 
 /**
  * Allows modifying the regtest one-time lockbox disbursement parameters.

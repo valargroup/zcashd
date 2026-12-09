@@ -557,10 +557,12 @@ TEST(NU8Diff, DISABLED_Dump) {
     for (int idx = Consensus::BASE_SPROUT; idx < Consensus::MAX_NETWORK_UPGRADES; idx++) {
         regtestHeights.push_back(Params(CBaseChainParams::REGTEST).GetConsensus().vUpgrades[idx].nActivationHeight);
     }
+    const auto regtestDeferred = Params(CBaseChainParams::REGTEST).GetConsensus().vFundingStreams[Consensus::FS_DEFERRED];
     auto restoreRegtest = [&]() {
         for (int idx = Consensus::BASE_SPROUT + 1; idx < Consensus::MAX_NETWORK_UPGRADES; idx++) {
             UpdateNetworkUpgradeParameters(Consensus::UpgradeIndex(idx), regtestHeights[idx]);
         }
+        UpdateFundingStreamParameters(Consensus::FS_DEFERRED, regtestDeferred);
         UpdateRegtestNSMReissuanceHeightForTesting(std::nullopt);
     };
 
