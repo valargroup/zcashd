@@ -158,3 +158,472 @@ pub(crate) fn test_only_replace_sapling_output_parts(
         .expect("Prior bundle was valid");
     }
 }
+
+/// Builds v7 transactions (ZIP 248) for tests from their parts, through Common's
+/// `TransactionData::from_parts_v7_with_pq`, and returns their encoding.
+///
+/// Every value pool delta follows from the parts, as Common's builder derives it: the
+/// transparent delta is the value of the spent legacy and PQ coins less the legacy and
+/// PQ outputs, the fee delta is the negated fee, and the NSM delta is the negated ZIP 233
+/// amount. A v7 coinbase transaction's coinbase delta is its subsidy less its deposits
+/// and the ZIP 235 contribution, its fee delta is the fees it collects, and it expires
+/// at its block height. `set_delta` overrides any of them, for invalid cases.
+///
+/// Scripts are given as bytes, so a test can spend coins whose scripts need no
+/// signature. Shielded bundles have valid encodings and random contents: they parse,
+/// but their proofs and signatures do not verify. Combine this with
+/// `test_only_v7_mutate` for transactions that do not parse.
+pub(crate) struct V7TestBuilder {
+    consensus_branch_id: u32,
+    expiry_height: u32,
+    lock_time: u32,
+    legacy_inputs: Vec<(transparent::bundle::OutPoint, Vec<u8>, u32, u64)>,
+    legacy_outputs: Vec<(u64, Vec<u8>)>,
+    pq_inputs: Vec<(transparent::bundle::OutPoint, Vec<u8>, u32, u64)>,
+    pq_outputs: Vec<(u64, [u8; 32])>,
+    fee: u64,
+    zip233_amount: u64,
+    sapling: Option<(usize, usize, i64)>,
+    orchard: Option<(usize, i64)>,
+    ironwood: Option<(usize, i64)>,
+    coinbase: Option<V7TestCoinbase>,
+    delta_overrides: Vec<(u32, i64)>,
+}
+
+struct V7TestCoinbase {
+    block_height: u32,
+    block_subsidy: u64,
+    deposits: Vec<(u32, u64)>,
+    fees: u64,
+    coinbase_data: Vec<u8>,
+}
+
+pub(crate) fn test_only_v7_builder() -> Box<V7TestBuilder> {
+    Box::new(V7TestBuilder {
+        consensus_branch_id: u32::from(zcash_protocol::consensus::BranchId::Nu8),
+        expiry_height: 0,
+        lock_time: 0,
+        legacy_inputs: vec![],
+        legacy_outputs: vec![],
+        pq_inputs: vec![],
+        pq_outputs: vec![],
+        fee: 0,
+        zip233_amount: 0,
+        sapling: None,
+        orchard: None,
+        ironwood: None,
+        coinbase: None,
+        delta_overrides: vec![],
+    })
+}
+
+/// Returns the commitment of the single-key PQ script of the Bonsai test key `index`.
+pub(crate) fn test_only_v7_pq_commitment(index: u32) -> [u8; 32] {
+    use transparent::pq::{single_key, ParameterSet};
+    let key = test_pq_signing_key(index);
+    single_key::commitment(ParameterSet::Bonsai, &key.public_key())
+        .expect("a Bonsai public key has the Bonsai length")
+}
+
+/// The Bonsai test key `index`, in regular mode, from a seed in code.
+fn test_pq_signing_key(index: u32) -> transparent::pq::bonsai::SigningKey {
+    use transparent::pq::bonsai::{KeyMode, SigningKey, SEED_BYTES};
+    let mut seed = [0x5a; SEED_BYTES];
+    seed[..4].copy_from_slice(&index.to_le_bytes());
+    // The public seed, the last 20 bytes, differs for each key.
+    seed[SEED_BYTES - 4..].copy_from_slice(&index.to_le_bytes());
+    SigningKey::from_seed(KeyMode::Regular, &seed)
+}
+
+impl V7TestBuilder {
+    pub(crate) fn set_header(&mut self, consensus_branch_id: u32, expiry_height: u32) {
+        self.consensus_branch_id = consensus_branch_id;
+        self.expiry_height = expiry_height;
+    }
+
+    pub(crate) fn set_lock_time(&mut self, lock_time: u32) {
+        self.lock_time = lock_time;
+    }
+
+    pub(crate) fn add_legacy_input(
+        &mut self,
+        prevout_hash: [u8; 32],
+        prevout_n: u32,
+        script_sig: &[u8],
+        sequence: u32,
+        coin_value: u64,
+    ) {
+        self.legacy_inputs.push((
+            transparent::bundle::OutPoint::new(prevout_hash, prevout_n),
+            script_sig.to_vec(),
+            sequence,
+            coin_value,
+        ));
+    }
+
+    pub(crate) fn add_legacy_output(&mut self, value: u64, script_pubkey: &[u8]) {
+        self.legacy_outputs.push((value, script_pubkey.to_vec()));
+    }
+
+    pub(crate) fn add_pq_input(
+        &mut self,
+        prevout_hash: [u8; 32],
+        prevout_n: u32,
+        script_sig: &[u8],
+        sequence: u32,
+        coin_value: u64,
+    ) {
+        self.pq_inputs.push((
+            transparent::bundle::OutPoint::new(prevout_hash, prevout_n),
+            script_sig.to_vec(),
+            sequence,
+            coin_value,
+        ));
+    }
+
+    /// Adds a Bonsai PQ output that commits to `commitment`.
+    pub(crate) fn add_pq_output(&mut self, value: u64, commitment: [u8; 32]) {
+        self.pq_outputs.push((value, commitment));
+    }
+
+    pub(crate) fn set_fee(&mut self, fee: u64) {
+        self.fee = fee;
+    }
+
+    pub(crate) fn set_zip233_amount(&mut self, amount: u64) {
+        self.zip233_amount = amount;
+    }
+
+    /// Adds a Sapling bundle with random contents, whose spends share one anchor.
+    pub(crate) fn set_sapling(&mut self, spends: usize, outputs: usize, value_balance: i64) {
+        self.sapling = Some((spends, outputs, value_balance));
+    }
+
+    /// Adds an Orchard bundle with random contents and `actions` actions.
+    pub(crate) fn set_orchard(&mut self, actions: usize, value_balance: i64) {
+        self.orchard = Some((actions, value_balance));
+    }
+
+    /// Adds an Ironwood bundle with random contents and `actions` actions.
+    pub(crate) fn set_ironwood(&mut self, actions: usize, value_balance: i64) {
+        self.ironwood = Some((actions, value_balance));
+    }
+
+    /// Makes the transaction a v7 coinbase transaction for the block at `block_height`,
+    /// which collects `fees` and deposits `deposit_values[i]` into lockbox
+    /// `deposit_ids[i]`.
+    pub(crate) fn set_coinbase(
+        &mut self,
+        block_height: u32,
+        block_subsidy: u64,
+        deposit_ids: &[u32],
+        deposit_values: &[u64],
+        fees: u64,
+        coinbase_data: &[u8],
+    ) {
+        self.coinbase = Some(V7TestCoinbase {
+            block_height,
+            block_subsidy,
+            deposits: deposit_ids
+                .iter()
+                .copied()
+                .zip(deposit_values.iter().copied())
+                .collect(),
+            fees,
+            coinbase_data: coinbase_data.to_vec(),
+        });
+    }
+
+    /// Sets `mValuePoolDeltas[bundle_type]` to `value`, which 0 removes.
+    pub(crate) fn set_delta(&mut self, bundle_type: u32, value: i64) {
+        self.delta_overrides.push((bundle_type, value));
+    }
+
+    /// Returns the encoding of the transaction, or an error if Common refuses its parts.
+    pub(crate) fn build(&self) -> Result<Vec<u8>, String> {
+        crate::ffi_guard::guard_result("v7_test::build", || self.build_inner())
+    }
+
+    fn build_inner(&self) -> Result<Vec<u8>, String> {
+        use transparent::{
+            address::Script,
+            bundle::{Authorized, Bundle, TxIn, TxOut},
+            pq::ParameterSet,
+        };
+        use zcash_primitives::transaction::{
+            components::orchard as orchard_serialization,
+            v7::{CoinbaseBundle, LockboxDeposit, LockboxId, PqParts, PqTxIn, PqTxOut, V7Fields},
+            TransactionData,
+        };
+        use zcash_protocol::{
+            consensus::{BlockHeight, BranchId},
+            value::Zatoshis,
+        };
+
+        let zats = |v: u64| Zatoshis::from_u64(v).map_err(|_| format!("{} is not an amount", v));
+        let bal = |v: i64| ZatBalance::from_i64(v).map_err(|_| format!("{} is not a balance", v));
+        let script = |bytes: &[u8]| {
+            let mut encoded = vec![];
+            zcash_encoding::Vector::write(&mut encoded, bytes, |w, b| {
+                std::io::Write::write_all(w, &[*b])
+            })
+            .expect("writing to a Vec cannot fail");
+            Script::read(&encoded[..]).expect("a length-prefixed script reads back")
+        };
+
+        let branch = BranchId::try_from(self.consensus_branch_id)
+            .map_err(|_| format!("unknown branch ID {:#010x}", self.consensus_branch_id))?;
+
+        let vin = self
+            .legacy_inputs
+            .iter()
+            .map(|(prevout, sig, seq, _)| TxIn::from_parts(prevout.clone(), script(sig), *seq))
+            .collect::<Vec<_>>();
+        let vout = self
+            .legacy_outputs
+            .iter()
+            .map(|(value, spk)| Ok(TxOut::new(zats(*value)?, script(spk))))
+            .collect::<Result<Vec<_>, String>>()?;
+        let transparent_bundle = Some(Bundle {
+            vin,
+            vout,
+            authorization: Authorized,
+        });
+        let pq = PqParts::from_parts(
+            self.pq_inputs
+                .iter()
+                .map(|(prevout, sig, seq, _)| {
+                    PqTxIn::from_parts(prevout.clone(), script(sig), *seq)
+                })
+                .collect(),
+            self.pq_outputs
+                .iter()
+                .map(|(value, commitment)| {
+                    Ok(PqTxOut::new(zats(*value)?, ParameterSet::Bonsai, *commitment))
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+        );
+
+        let spent: u64 = self
+            .legacy_inputs
+            .iter()
+            .chain(self.pq_inputs.iter())
+            .map(|i| i.3)
+            .sum();
+        let created: u64 = self
+            .legacy_outputs
+            .iter()
+            .map(|o| o.0)
+            .chain(self.pq_outputs.iter().map(|o| o.0))
+            .sum();
+        let mut fields = V7Fields::default();
+        fields.value_deltas.transparent = bal(spent as i64 - created as i64)?;
+        fields.value_deltas.nsm = bal(-(self.zip233_amount as i64))?;
+        let mut expiry_height = self.expiry_height;
+        if let Some(cb) = &self.coinbase {
+            let deposits = cb
+                .deposits
+                .iter()
+                .map(|(id, value)| {
+                    Ok(LockboxDeposit {
+                        lockbox_id: LockboxId::new(*id).ok_or("lockbox ID out of range")?,
+                        value: zats(*value)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let deposited: u64 = cb.deposits.iter().map(|d| d.1).sum();
+            fields.coinbase_bundle = Some(
+                CoinbaseBundle::new(
+                    BlockHeight::from_u32(cb.block_height),
+                    zats(cb.block_subsidy)?,
+                    deposits,
+                    cb.coinbase_data.clone(),
+                    None,
+                )
+                .map_err(|e| e.to_string())?,
+            );
+            // ZIP 235 removes 60% of the collected fees, rounded down.
+            let contribution = cb.fees * 6 / 10;
+            fields.value_deltas.coinbase =
+                bal(cb.block_subsidy as i64 - deposited as i64 - contribution as i64)?;
+            fields.value_deltas.fee = bal(cb.fees as i64)?;
+            expiry_height = cb.block_height;
+        } else {
+            fields.value_deltas.fee = bal(-(self.fee as i64))?;
+        }
+
+        // The shielded bundles carry their deltas as their value balances.
+        let mut balances = [
+            self.sapling.map(|s| s.2),
+            self.orchard.map(|o| o.1),
+            self.ironwood.map(|i| i.1),
+        ];
+        for (bundle_type, value) in &self.delta_overrides {
+            match *bundle_type {
+                0 => fields.value_deltas.transparent = bal(*value)?,
+                1 => fields.value_deltas.coinbase = bal(*value)?,
+                2..=4 => {
+                    let balance = &mut balances[*bundle_type as usize - 2];
+                    if balance.is_none() {
+                        return Err(format!("bundle type {} has no bundle", bundle_type));
+                    }
+                    *balance = Some(*value);
+                }
+                5 => fields.value_deltas.fee = bal(*value)?,
+                6 => fields.value_deltas.nsm = bal(*value)?,
+                _ => return Err(format!("no value pool delta for bundle type {}", bundle_type)),
+            }
+        }
+
+        let mut rng = thread_rng();
+        let sapling_bundle = self
+            .sapling
+            .zip(balances[0])
+            .and_then(|((spends, outputs, _), value_balance)| {
+                test_only_invalid_sapling_bundle(spends, outputs, value_balance).0
+            })
+            .map(share_first_anchor);
+        let orchard_version = |pool| {
+            orchard_serialization::bundle_version_for_branch(branch, pool)
+                .ok_or("the Orchard-protocol pool is not active in this branch")
+        };
+        let orchard_bundle = self
+            .orchard
+            .zip(balances[1])
+            .map(|((actions, _), v)| {
+                random_orchard_bundle(&mut rng, actions, v, orchard_version(orchard::ValuePool::Orchard)?)
+            })
+            .transpose()?;
+        let ironwood_bundle = self
+            .ironwood
+            .zip(balances[2])
+            .map(|((actions, _), v)| {
+                random_orchard_bundle(&mut rng, actions, v, orchard_version(orchard::ValuePool::Ironwood)?)
+            })
+            .transpose()?;
+
+        let data = TransactionData::from_parts_v7_with_pq(
+            branch,
+            self.lock_time,
+            BlockHeight::from_u32(expiry_height),
+            transparent_bundle,
+            sapling_bundle,
+            orchard_bundle,
+            ironwood_bundle,
+            fields,
+            Some(pq),
+        )
+        .map_err(|e| e.to_string())?;
+        let tx = data.freeze().map_err(|e| e.to_string())?;
+        let mut bytes = vec![];
+        tx.write(&mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
+}
+
+/// Gives every spend of `bundle` the anchor of its first spend, as v7 requires.
+fn share_first_anchor(
+    bundle: sapling::Bundle<sapling::bundle::Authorized, ZatBalance>,
+) -> sapling::Bundle<sapling::bundle::Authorized, ZatBalance> {
+    let Some(anchor) = bundle.shielded_spends().first().map(|s| *s.anchor()) else {
+        return bundle;
+    };
+    sapling::Bundle::from_parts(
+        bundle
+            .shielded_spends()
+            .iter()
+            .map(|spend| {
+                sapling::bundle::SpendDescription::from_parts(
+                    spend.cv().clone(),
+                    anchor,
+                    *spend.nullifier(),
+                    *spend.rk(),
+                    *spend.zkproof(),
+                    *spend.spend_auth_sig(),
+                )
+            })
+            .collect(),
+        bundle.shielded_outputs().to_vec(),
+        *bundle.value_balance(),
+        *bundle.authorization(),
+    )
+    .expect("the bundle had spends")
+}
+
+/// An Orchard-protocol bundle of `version` whose fields have valid encodings and random
+/// values, with spends and outputs enabled and cross-address transfers disabled.
+fn random_orchard_bundle<R: RngExt>(
+    rng: &mut R,
+    actions: usize,
+    value_balance: i64,
+    version: orchard::bundle::BundleVersion,
+) -> Result<orchard::Bundle<orchard::bundle::Authorized, ZatBalance>, String> {
+    use group::ff::PrimeField;
+    use orchard::{
+        note::{ExtractedNoteCommitment, Nullifier, TransmittedNoteCiphertext},
+        primitives::redpallas,
+        value::ValueCommitment,
+        Action, Anchor, Proof,
+    };
+    use pasta_curves::pallas;
+
+    fn bytes<R: RngExt, const N: usize>(rng: &mut R) -> [u8; N] {
+        let mut tmp = [0; N];
+        rng.fill(&mut tmp[..]);
+        tmp
+    }
+    let point = |rng: &mut R| pallas::Point::random(&mut *rng).to_bytes();
+    let base = |rng: &mut R| pallas::Base::random(&mut *rng).to_repr();
+
+    let actions = (0..actions)
+        .map(|_| {
+            Action::from_parts(
+                Nullifier::from_bytes(&base(rng)).unwrap(),
+                redpallas::VerificationKey::try_from(point(rng)).unwrap(),
+                ExtractedNoteCommitment::from_bytes(&base(rng)).unwrap(),
+                TransmittedNoteCiphertext {
+                    epk_bytes: point(rng),
+                    enc_ciphertext: bytes(rng),
+                    out_ciphertext: bytes(rng),
+                },
+                ValueCommitment::from_bytes(&point(rng)).unwrap(),
+                redpallas::Signature::from(bytes::<_, 64>(rng)),
+            )
+            .map_err(|e| format!("{:?}", e))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let actions = nonempty::NonEmpty::from_vec(actions).ok_or("a bundle has an action")?;
+    let n = actions.len();
+    orchard::Bundle::try_from_parts(
+        actions,
+        orchard::bundle::Flags::from_byte(0b011, version).ok_or("flags")?,
+        ZatBalance::from_i64(value_balance).map_err(|_| "value balance")?,
+        Anchor::from_bytes(base(rng)).unwrap(),
+        orchard::bundle::Authorized::from_parts(
+            Proof::new(vec![0; Proof::expected_proof_size(n)]),
+            redpallas::Signature::from(bytes::<_, 64>(rng)),
+        ),
+        version,
+    )
+    .map_err(|e| format!("{:?}", e))
+}
+
+/// Replaces the one occurrence of `from` in the encoded transaction `tx` with `to`, for
+/// encodings that Common never writes. Returns an error unless `from` occurs exactly once.
+pub(crate) fn test_only_v7_mutate(tx: &[u8], from: &[u8], to: &[u8]) -> Result<Vec<u8>, String> {
+    let at = |start: usize| {
+        tx.get(start..)
+            .and_then(|rest| rest.windows(from.len()).position(|w| w == from))
+            .map(|i| start + i)
+    };
+    match (from.is_empty(), at(0)) {
+        (false, Some(i)) if at(i + 1).is_none() => {
+            let mut out = tx[..i].to_vec();
+            out.extend_from_slice(to);
+            out.extend_from_slice(&tx[i + from.len()..]);
+            Ok(out)
+        }
+        (false, Some(_)) => Err("the pattern occurs more than once".into()),
+        _ => Err("the pattern does not occur".into()),
+    }
+}

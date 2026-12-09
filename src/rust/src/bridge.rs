@@ -35,7 +35,8 @@ use crate::{
     },
     test_harness_ffi::{
         test_only_invalid_sapling_bundle, test_only_replace_sapling_nullifier,
-        test_only_replace_sapling_output_parts,
+        test_only_replace_sapling_output_parts, test_only_v7_builder, test_only_v7_mutate,
+        test_only_v7_pq_commitment, V7TestBuilder,
     },
     v7_ffi::{v7_parse, v7_pq_sigops, v7_precompute, Precomputed, Tx},
     wallet_scanner::{init_batch_scanner, BatchResult, BatchScanner},
@@ -512,6 +513,56 @@ pub(crate) mod ffi {
         fn verify_pq_input(self: &Precomputed, index: u32) -> Result<u32>;
         #[cxx_name = "pq_sigops"]
         fn v7_pq_sigops(tx: &Tx, pq_spent: &[u8]) -> Result<u32>;
+    }
+
+    // Test-only v7 transaction builder (`test_harness_ffi.rs`).
+    #[namespace = "v7_test"]
+    extern "Rust" {
+        type V7TestBuilder;
+
+        #[cxx_name = "new_builder"]
+        fn test_only_v7_builder() -> Box<V7TestBuilder>;
+        #[cxx_name = "pq_commitment"]
+        fn test_only_v7_pq_commitment(index: u32) -> [u8; 32];
+        #[cxx_name = "mutate"]
+        fn test_only_v7_mutate(tx: &[u8], from: &[u8], to: &[u8]) -> Result<Vec<u8>>;
+
+        fn set_header(self: &mut V7TestBuilder, consensus_branch_id: u32, expiry_height: u32);
+        fn set_lock_time(self: &mut V7TestBuilder, lock_time: u32);
+        fn add_legacy_input(
+            self: &mut V7TestBuilder,
+            prevout_hash: [u8; 32],
+            prevout_n: u32,
+            script_sig: &[u8],
+            sequence: u32,
+            coin_value: u64,
+        );
+        fn add_legacy_output(self: &mut V7TestBuilder, value: u64, script_pubkey: &[u8]);
+        fn add_pq_input(
+            self: &mut V7TestBuilder,
+            prevout_hash: [u8; 32],
+            prevout_n: u32,
+            script_sig: &[u8],
+            sequence: u32,
+            coin_value: u64,
+        );
+        fn add_pq_output(self: &mut V7TestBuilder, value: u64, commitment: [u8; 32]);
+        fn set_fee(self: &mut V7TestBuilder, fee: u64);
+        fn set_zip233_amount(self: &mut V7TestBuilder, amount: u64);
+        fn set_sapling(self: &mut V7TestBuilder, spends: usize, outputs: usize, value_balance: i64);
+        fn set_orchard(self: &mut V7TestBuilder, actions: usize, value_balance: i64);
+        fn set_ironwood(self: &mut V7TestBuilder, actions: usize, value_balance: i64);
+        fn set_coinbase(
+            self: &mut V7TestBuilder,
+            block_height: u32,
+            block_subsidy: u64,
+            deposit_ids: &[u32],
+            deposit_values: &[u64],
+            fees: u64,
+            coinbase_data: &[u8],
+        );
+        fn set_delta(self: &mut V7TestBuilder, bundle_type: u32, value: i64);
+        fn build(self: &V7TestBuilder) -> Result<Vec<u8>>;
     }
 
     // Test-only hooks for the bridge panic guard (decision D-16).
