@@ -496,6 +496,7 @@ static std::string ReceiverTypeToString(ReceiverType t)
         case ReceiverType::P2SH: return "p2sh";
         case ReceiverType::Sapling: return "sapling";
         case ReceiverType::Orchard: return "orchard";
+        case ReceiverType::PQ: return "pq";
     }
 }
 
@@ -3938,8 +3939,9 @@ UniValue z_listreceivedbyaddress(const UniValue& params, bool fHelp)
                     [&](const libzcash::OrchardRawAddress& addr) {
                         push_orchard_result(addr);
                     },
+                    // The wallet does not track PQ coins yet (im-wallet-3).
+                    [&](const libzcash::PqTransparentReceiver& pq) {},
                     [&](const UnknownReceiver& unknown) {}
-
                 });
             }
         }

@@ -102,6 +102,12 @@ public:
             [&](const libzcash::OrchardRawAddress& addr) {
                 orchard_outputs_total += payment.amount;
                 recipientPools.insert(OutputPool::Orchard);
+            },
+            // ZIP 316 counts a PQ receiver as transparent: a payment to it reveals the
+            // recipient and the amount.
+            [&](const libzcash::PqTransparentReceiver& addr) {
+                t_outputs_total += payment.amount;
+                recipientPools.insert(OutputPool::Transparent);
             }
         });
         payments.push_back(payment);

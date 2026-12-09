@@ -974,6 +974,18 @@ std::pair<PaymentAddress, RecipientType> CWallet::GetPaymentAddressForRecipient(
             }
 
             return std::make_pair(PaymentAddress{UnifiedAddress::ForSingleReceiver(addr)}, RecipientType::CounterpartyAddress);
+        },
+        [&](const PqTransparentReceiver& addr) {
+            auto ua = self->FindUnifiedAddressByReceiver(addr);
+            if (ua.has_value()) {
+                // The wallet issues PQ receivers only in external addresses.
+                return std::make_pair(PaymentAddress{ua.value()}, RecipientType::WalletExternalAddress);
+            }
+            // A foreign PQ receiver is shown as its lookup string: the Revision 2
+            // address that holds it alone.
+            UnifiedAddress single(UnifiedAddressRevision::R2);
+            single.AddReceiver(addr);
+            return std::make_pair(PaymentAddress{single}, RecipientType::CounterpartyAddress);
         }
     });
 
@@ -1029,6 +1041,10 @@ bool CWallet::IsInternalRecipient(const libzcash::RecipientAddress& recipient) c
                     return changeAddr.value() == recipient;
                 }
             }
+            return false;
+        },
+        [&](const PqTransparentReceiver& addr) {
+            // The wallet sends no PQ change yet (im-wallet-4).
             return false;
         }
     });
@@ -2122,6 +2138,8 @@ bool CWallet::SelectorMatchesAddress(
                     [&](const libzcash::OrchardRawAddress& orchardAddr) { return false; },
                     [&](const libzcash::SaplingPaymentAddress& saplingAddr) { return false; },
                     [&](const libzcash::UnknownReceiver& receiver) { return false; },
+                    // A PQ receiver is not a `CTxDestination`.
+                    [&](const libzcash::PqTransparentReceiver& pq) { return false; },
                     [&](const CScriptID& scriptId) {
                         CTxDestination scriptIdDest = scriptId;
                         return address == scriptIdDest;
@@ -7793,6 +7811,14 @@ std::optional<libzcash::ZcashdUnifiedFullViewingKey> UFVKForReceiver::operator()
         return std::nullopt;
     }
 }
+std::optional<libzcash::ZcashdUnifiedFullViewingKey> UFVKForReceiver::operator()(const libzcash::PqTransparentReceiver& pq) const {
+    auto ufvkMeta = wallet.GetUFVKMetadataForReceiver(pq);
+    if (ufvkMeta.has_value()) {
+        return wallet.GetUnifiedFullViewingKey(ufvkMeta.value().GetUFVKId());
+    } else {
+        return std::nullopt;
+    }
+}
 std::optional<libzcash::ZcashdUnifiedFullViewingKey> UFVKForReceiver::operator()(const libzcash::UnknownReceiver& receiver) const {
     return std::nullopt;
 }
@@ -7888,6 +7914,9 @@ std::optional<libzcash::UnifiedAddress> UnifiedAddressForReceiver::operator()(co
         }
     }
 
+    return std::nullopt;
+}
+std::optional<libzcash::UnifiedAddress> UnifiedAddressForReceiver::operator()(const libzcash::PqTransparentReceiver& pq) const {
     return std::nullopt;
 }
 std::optional<libzcash::UnifiedAddress> UnifiedAddressForReceiver::operator()(const libzcash::UnknownReceiver& receiver) const {

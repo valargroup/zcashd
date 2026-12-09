@@ -494,6 +494,10 @@ void TransactionBuilder::SendChangeTo(
         },
         [&](const libzcash::OrchardRawAddress& changeDest) {
             orchardChangeAddr = std::make_pair(ovk, changeDest);
+        },
+        [&](const libzcash::PqTransparentReceiver& changeDest) {
+            // PQ outputs exist only in v7, which Common's builder makes (im-wallet-4).
+            throw std::invalid_argument("TransactionBuilder cannot send change to a PQ receiver");
         }
     });
 }

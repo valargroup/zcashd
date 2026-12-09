@@ -66,6 +66,11 @@ CalcZIP317Fee(
             },
             [&](const libzcash::OrchardRawAddress&) {
                 ++orchardOutputCount;
+            },
+            [&](const libzcash::PqTransparentReceiver&) {
+                // `ResolvePayment` never selects a PQ receiver: the wallet cannot pay one
+                // until im-wallet-4 builds v7 through Common.
+                throw std::logic_error("CalcZIP317Fee: unexpected PQ payment");
             }
         }, payment.address);
     }
@@ -82,7 +87,10 @@ CalcZIP317Fee(
                         vout.emplace_back(0, GetScriptForDestination(taddr));
                     },
                     [&](const libzcash::SaplingPaymentAddress&) { ++saplingOutputCount; },
-                    [&](const libzcash::OrchardRawAddress&) { ++orchardOutputCount; }
+                    [&](const libzcash::OrchardRawAddress&) { ++orchardOutputCount; },
+                    [&](const libzcash::PqTransparentReceiver&) {
+                        throw std::logic_error("CalcZIP317Fee: unexpected PQ change");
+                    }
                 });
             }
         });
@@ -334,6 +342,9 @@ WalletTxBuilder::GetChangeAddress(
                         && (!spendable.orchardNoteMetadata.empty() || strategy.AllowRevealedAmounts())) {
                         result.insert(OutputPool::Orchard);
                     }
+                    break;
+                case ReceiverType::PQ:
+                    // The wallet sends no PQ change yet (im-wallet-4).
                     break;
             }
         }
@@ -1288,6 +1299,9 @@ TransactionBuilderResult TransactionEffects::ApproveAndBuild(
                 {
                     result = TransactionBuilderResult("Failed to add the shielded output.");
                 }
+            },
+            [&](const libzcash::PqTransparentReceiver&) {
+                result = TransactionBuilderResult("The wallet cannot pay a PQ receiver yet.");
             },
         });
         if (result.has_value()) {

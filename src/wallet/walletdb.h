@@ -352,6 +352,10 @@ class CSerializeRecipientAddress {
                 [&](const libzcash::OrchardRawAddress& orchardAddr) {
                     ReceiverTypeSer(libzcash::ReceiverType::Orchard).Serialize(s);
                     s << orchardAddr;
+                },
+                [&](const libzcash::PqTransparentReceiver& pq) {
+                    ReceiverTypeSer(libzcash::ReceiverType::PQ).Serialize(s);
+                    s << pq;
                 }
             });
         }
@@ -383,6 +387,12 @@ class CSerializeRecipientAddress {
                 case libzcash::ReceiverType::Orchard: {
                     auto orchardAddr = libzcash::OrchardRawAddress::Read(s);
                     recipient = orchardAddr;
+                    break;
+                }
+                case libzcash::ReceiverType::PQ: {
+                    libzcash::PqTransparentReceiver pq;
+                    s >> pq;
+                    recipient = pq;
                     break;
                 }
             }
