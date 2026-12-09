@@ -291,25 +291,19 @@ debug_enable_at_height = 0
             assert "Coinbase funds can only be sent to a zaddr" in str(error), error
         else:
             raise AssertionError("Wallet spent coinbase to a transparent address")
-        legacy = wallet("z_shieldcoinbase", mining, sweep, None, 1)
-        legacy_result = result(legacy["opid"])
-        assert legacy_result["status"] == "success", legacy_result
-        historical_id = legacy_result["result"]["txid"]
-        wait_for(lambda: historical_id in zakura("getrawmempool"), "Orchard shield before activation")
-        mine(1)
-        historical = wallet("getrawtransaction", historical_id, 1)
-        assert historical["version"] == 5 and historical["orchard"]["actions"]
-        frozen = -historical["orchard"]["valueBalanceZat"]
-        assert wallet("z_getbalanceforaccount", account)["pools"]["orchard"]["valueZat"] == frozen
-        assert wallet("z_getbalance", sweep) * COIN == frozen
-        private = result(payout([(first, 1)]))
-        assert private["status"] == "failed" and "AllowRevealedRecipients" in private["error"]["message"], private
+        # Common proves Orchard only with the NU6.3 circuit, so the wallet refuses an
+        # Orchard shield before NU6.3 (decision D-19) and holds no historical Orchard note.
+        try:
+            wallet("z_shieldcoinbase", mining, sweep, None, 1)
+        except RpcError:
+            pass
+        else:
+            raise AssertionError("Wallet shielded to Orchard before NU6.3")
+        assert "orchard" not in wallet("z_getbalanceforaccount", account)["pools"]
         mine(NU63_HEIGHT - 1 - zakura("getblockcount"))
         assert wallet("z_getbalance", sweep) == 0
-        unsupported = result(payout([(first, 1)], 1, None, "AllowRevealedRecipients"))
-        assert unsupported["status"] == "failed" and "Historical Orchard" in unsupported["error"]["message"]
         one = wallet("z_shieldcoinbase", mining, sweep, None, 1)
-        assert one["shieldingUTXOs"] == 1 and one["remainingUTXOs"] == NU63_HEIGHT - 103
+        assert one["shieldingUTXOs"] == 1 and one["remainingUTXOs"] == NU63_HEIGHT - 102
         shield = confirm(one["opid"])
         assert not shield["vout"] and len(shield["vin"]) == 1
         received = check_shield(shield, one)
@@ -475,7 +469,7 @@ debug_enable_at_height = 0
         check_payout(spent, [(destination, almost_all)])
         assert balance() == remaining - spent["ironwood"]["valueBalanceZat"]
         pools = wallet("z_getbalanceforaccount", account)["pools"]
-        assert pools["orchard"]["valueZat"] == frozen and pools["sapling"]["valueZat"] == sapling_reserve
+        assert "orchard" not in pools and pools["sapling"]["valueZat"] == sapling_reserve
         # s-nomp moves its whole sweep balance with the 2-argument z_sendmany and leaves
         # 0.0001 ZEC for the fee. That covers the conventional fee for up to ten logical
         # actions, so the default policy pays the conventional fee and keeps the rest as change.
