@@ -53,7 +53,7 @@ impl Action {
 }
 
 #[derive(Clone)]
-pub struct Bundle(Option<orchard::Bundle<Authorized, ZatBalance>>);
+pub struct Bundle(pub(crate) Option<orchard::Bundle<Authorized, ZatBalance>>);
 
 pub(crate) fn none_orchard_bundle() -> Box<Bundle> {
     Box::new(Bundle(None))

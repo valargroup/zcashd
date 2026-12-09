@@ -429,18 +429,55 @@ pub(crate) mod ffi {
         ) -> Result<()>;
     }
 
-    /// The fields of a v7 transaction that C++ copies into `V7Data`. Lane `codec-1` owns
-    /// the final set.
+    /// A post-quantum input of a v7 transaction's transparent bundle (ZIP 248 bundle
+    /// type 0): the PQ output it spends and its sequence number. Its `scriptSig` stays in
+    /// the Rust transaction, which verifies it.
+    #[namespace = "v7"]
+    struct PqInput {
+        prevout_hash: [u8; 32],
+        prevout_n: u32,
+        sequence: u32,
+    }
+
+    /// A post-quantum output of a v7 transaction's transparent bundle. `script` holds the
+    /// 34 raw bytes `format || scheme || commitment` that a PQ coin stores.
+    #[namespace = "v7"]
+    struct PqOutput {
+        value: i64,
+        script: [u8; 34],
+    }
+
+    /// One `mLockboxDeposits` entry of a v7 coinbase bundle.
+    #[namespace = "v7"]
+    struct LockboxDeposit {
+        lockbox_id: u32,
+        value: i64,
+    }
+
+    /// The fields of a v7 transaction that C++ copies into `V7Data`, beyond the legacy
+    /// inputs and outputs that it copies into `vin` and `vout`.
+    ///
+    /// Each `*_delta` field is the `mValuePoolDeltas` entry of its bundle, or 0 for an
+    /// absent entry. `block_height`, `block_subsidy` and `lockbox_deposits` come from the
+    /// coinbase bundle, and are zero and empty when `is_coinbase` is false.
     #[namespace = "v7"]
     struct V7Shape {
         consensus_branch_id: u32,
         lock_time: u32,
         expiry_height: u32,
         is_coinbase: bool,
-        legacy_input_count: u64,
-        legacy_output_count: u64,
-        pq_input_count: u64,
-        pq_output_count: u64,
+        pq_inputs: Vec<PqInput>,
+        pq_outputs: Vec<PqOutput>,
+        transparent_delta: i64,
+        coinbase_delta: i64,
+        sapling_delta: i64,
+        orchard_delta: i64,
+        ironwood_delta: i64,
+        fee_delta: i64,
+        nsm_delta: i64,
+        block_height: u32,
+        block_subsidy: i64,
+        lockbox_deposits: Vec<LockboxDeposit>,
     }
 
     // The v7 transaction surface, implemented in `v7_ffi.rs`. Each function is a stub
@@ -455,6 +492,7 @@ pub(crate) mod ffi {
         fn write(self: &Tx, stream: &mut CppStream<'_>) -> Result<()>;
         fn box_clone(self: &Tx) -> Result<Box<Tx>>;
         fn shape(self: &Tx) -> Result<V7Shape>;
+        fn legacy_transparent(self: &Tx) -> Result<Vec<u8>>;
         fn sapling_bundle(self: &Tx) -> Result<Box<SaplingBundle>>;
         fn orchard_bundle(self: &Tx) -> Result<Box<Bundle>>;
         fn ironwood_bundle(self: &Tx) -> Result<Box<Bundle>>;
