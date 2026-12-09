@@ -1,0 +1,429 @@
+// Copyright (c) 2026 The Zcash developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or https://www.opensource.org/licenses/mit-license.php .
+
+#include <gtest/gtest.h>
+
+#include "chainparams.h"
+#include "fs.h"
+#include "key_io.h"
+#include "util/strencodings.h"
+#include "util/system.h"
+#include "util/test.h"
+#include "wallet/pq_wallet.h"
+#include "wallet/wallet.h"
+#include "wallet/walletdb.h"
+
+using namespace libzcash;
+
+namespace {
+
+typedef std::pair<UnifiedAddress, diversifier_index_t> AddressAndIndex;
+
+/** Selects Regtest with NU5 active, and restores the default when it goes away. */
+class RegtestNU5 {
+public:
+    RegtestNU5() { (void) RegtestActivateNU5(); }
+    ~RegtestNU5() { RegtestDeactivateNU5(); }
+};
+
+/** Points `-datadir` at a fresh directory, and returns the wallet file name. */
+std::string FreshWalletFile(const std::string& name)
+{
+    fs::path pathTemp = fs::temp_directory_path() / fs::unique_path();
+    fs::create_directories(pathTemp);
+    mapArgs["-datadir"] = pathTemp.string();
+    return name;
+}
+
+AddressAndIndex ExpectAddress(const WalletUAGenerationResult& result)
+{
+    auto ua = std::get_if<AddressAndIndex>(&result);
+    EXPECT_NE(ua, nullptr);
+    return *ua;
+}
+
+std::optional<WalletUAGenerationError> ErrorOf(const WalletUAGenerationResult& result)
+{
+    auto err = std::get_if<WalletUAGenerationError>(&result);
+    if (err == nullptr) return std::nullopt;
+    return *err;
+}
+
+/** Opens the wallet file read-only and exposes its cursor. */
+class WalletFileReader : public CWalletDB {
+public:
+    WalletFileReader(const std::string& walletFile) : CWalletDB(walletFile, "r") {}
+    using CDB::GetCursor;
+    using CDB::ReadAtCursor;
+};
+
+/** The number of `pqkey` and `pqissued` records in the wallet file. */
+std::pair<int, int> CountPqRecords(const std::string& walletFile)
+{
+    int keys = 0, issued = 0;
+    WalletFileReader db(walletFile);
+    Dbc* cursor = db.GetCursor();
+    EXPECT_NE(cursor, nullptr);
+    while (true) {
+        CDataStream ssKey(SER_DISK, CLIENT_VERSION);
+        CDataStream ssValue(SER_DISK, CLIENT_VERSION);
+        if (db.ReadAtCursor(cursor, ssKey, ssValue) != 0) break;
+        std::string type;
+        ssKey >> type;
+        if (type == "pqkey") keys++;
+        if (type == "pqissued") issued++;
+    }
+    cursor->close();
+    return {keys, issued};
+}
+
+int ReadMinVersion(const std::string& walletFile)
+{
+    WalletFileReader db(walletFile);
+    int version = 0;
+    // `minversion` has no reader, so read it from the cursor.
+    Dbc* cursor = db.GetCursor();
+    while (true) {
+        CDataStream ssKey(SER_DISK, CLIENT_VERSION);
+        CDataStream ssValue(SER_DISK, CLIENT_VERSION);
+        if (db.ReadAtCursor(cursor, ssKey, ssValue) != 0) break;
+        std::string type;
+        ssKey >> type;
+        if (type == "minversion") ssValue >> version;
+    }
+    cursor->close();
+    return version;
+}
+
+} // namespace
+
+TEST(WalletPqKeys, CommitsOnlySingleKeyBodies)
+{
+    RegtestNU5 regtest;
+    std::string walletFile = FreshWalletFile("wallet_pq_commit.dat");
+    bool firstRun;
+    CWallet wallet(Params(), walletFile);
+    LOCK(wallet.cs_wallet);
+    ASSERT_EQ(DB_LOAD_OK, wallet.LoadWallet(firstRun));
+    wallet.GenerateNewSeed();
+    auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+    int versionBefore = wallet.GetVersion();
+
+    auto derived = PqDeriveKey(
+        Params().NetworkIDString(),
+        wallet.GetMnemonicSeed().value(),
+        PqKeyOrigin(wallet.GetMnemonicHDChain().value().GetSeedFingerprint(), account, 0),
+        PqKeyMode::Regular);
+    ASSERT_TRUE(std::holds_alternative<PqDerivedKey>(derived));
+    auto key = std::get<PqDerivedKey>(derived);
+    ASSERT_EQ(key.body.size(), 42);
+    EXPECT_EQ(key.body.front(), 0x28);
+    EXPECT_EQ(key.body.back(), 0xba);
+
+    std::vector<uint8_t> pk(key.publicKey.begin(), key.publicKey.end());
+
+    // A raw public key, an OP_CHECKPQSIGVERIFY body, a truncated body and a two-key
+    // threshold body are all refused.
+    std::vector<std::vector<uint8_t>> refused;
+    refused.push_back(pk);
+    auto verify = key.body;
+    verify.back() = 0xbb;
+    refused.push_back(verify);
+    refused.push_back(std::vector<uint8_t>(key.body.begin(), key.body.end() - 1));
+    std::vector<uint8_t> twoKey;
+    twoKey.push_back(0x52); // OP_2
+    for (int i = 0; i < 2; i++) {
+        twoKey.push_back(0x28);
+        twoKey.insert(twoKey.end(), pk.begin(), pk.end());
+    }
+    twoKey.push_back(0x52); // OP_2
+    twoKey.push_back(0xba);
+    refused.push_back(twoKey);
+
+    for (const auto& body : refused) {
+        PqDerivedKey bad = key;
+        bad.body = body;
+        auto added = wallet.AddPqKey(bad);
+        EXPECT_TRUE(std::holds_alternative<PqKeyError>(added)) << HexStr(body);
+        auto commitment = PqCommitSingleKey(key.publicKey, body);
+        EXPECT_TRUE(std::holds_alternative<PqKeyError>(commitment)) << HexStr(body);
+    }
+
+    // The wallet wrote nothing and raised no version.
+    EXPECT_TRUE(wallet.mapPqKeys.empty());
+    EXPECT_TRUE(wallet.mapPqCommitments.empty());
+    EXPECT_EQ(wallet.GetVersion(), versionBefore);
+    EXPECT_EQ(CountPqRecords(walletFile), std::make_pair(0, 0));
+
+    // The single-key body is accepted.
+    auto added = wallet.AddPqKey(key);
+    ASSERT_TRUE(std::holds_alternative<PqKeyRecord>(added));
+    EXPECT_EQ(CountPqRecords(walletFile), std::make_pair(1, 0));
+
+    // No recipient string decodes a raw body to a PQ receiver.
+    KeyIO keyIO(Params());
+    EXPECT_FALSE(keyIO.DecodePaymentAddress(HexStr(key.body)).has_value());
+    EXPECT_FALSE(keyIO.DecodePqLookup(HexStr(key.body)).has_value());
+}
+
+TEST(WalletPqKeys, RecordsModeOnce)
+{
+    RegtestNU5 regtest;
+    CWallet wallet(Params());
+    LOCK(wallet.cs_wallet);
+    wallet.GenerateNewSeed();
+    auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+
+    EXPECT_FALSE(wallet.GetPqAccount(account).has_value());
+    auto first = ExpectAddress(wallet.GenerateUnifiedAddress(
+        account, {ReceiverType::PQ}, std::nullopt, PqKeyMode::HighVolume));
+    ASSERT_TRUE(wallet.GetPqAccount(account).has_value());
+    EXPECT_EQ(wallet.GetPqAccount(account).value().mode, PqKeyMode::HighVolume);
+
+    // A conflicting mode is refused; the recorded mode is unchanged.
+    auto again = wallet.GenerateUnifiedAddress(
+        account, {ReceiverType::PQ}, diversifier_index_t(0), PqKeyMode::Regular);
+    EXPECT_EQ(ErrorOf(again), WalletUAGenerationError::PqModeMismatch);
+    EXPECT_EQ(wallet.GetPqAccount(account).value().mode, PqKeyMode::HighVolume);
+
+    // No mode, or the same mode, shows the same address.
+    auto shown = ExpectAddress(wallet.GenerateUnifiedAddress(
+        account, {ReceiverType::PQ}, diversifier_index_t(0)));
+    EXPECT_EQ(shown.first, first.first);
+    shown = ExpectAddress(wallet.GenerateUnifiedAddress(
+        account, {ReceiverType::PQ}, diversifier_index_t(0), PqKeyMode::HighVolume));
+    EXPECT_EQ(shown.first, first.first);
+
+    // The mode changes the key: a regular account gets a different receiver at index 0.
+    auto other = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto regular = ExpectAddress(wallet.GenerateUnifiedAddress(other, {ReceiverType::PQ}));
+    EXPECT_EQ(wallet.GetPqAccount(other).value().mode, PqKeyMode::Regular);
+    EXPECT_NE(regular.first.GetPqReceiver(), first.first.GetPqReceiver());
+
+    EXPECT_EQ(PqKeyModeFromString("regular"), PqKeyMode::Regular);
+    EXPECT_EQ(PqKeyModeFromString("high-volume"), PqKeyMode::HighVolume);
+    EXPECT_FALSE(PqKeyModeFromString("custody").has_value());
+}
+
+TEST(WalletPqAddress, OrchardOnlyIfUnshown)
+{
+    RegtestNU5 regtest;
+    CWallet wallet(Params());
+    LOCK(wallet.cs_wallet);
+    wallet.GenerateNewSeed();
+    KeyIO keyIO(Params());
+
+    // Account A: index 0 has no address yet, so the PQ address holds Orchard 0.
+    auto [ufvkA, accountA] = wallet.GenerateNewUnifiedSpendingKey();
+    auto withOrchard = ExpectAddress(wallet.GenerateUnifiedAddress(
+        accountA, {ReceiverType::PQ, ReceiverType::Orchard}));
+    EXPECT_EQ(withOrchard.second, diversifier_index_t(0));
+    EXPECT_EQ(withOrchard.first.GetRevision(), UnifiedAddressRevision::R2);
+    ASSERT_TRUE(withOrchard.first.GetOrchardReceiver().has_value());
+    EXPECT_EQ(withOrchard.first.GetOrchardReceiver().value(),
+              ufvkA.GetOrchardKey().value().ToIncomingViewingKey().Address(diversifier_index_t(0)));
+    EXPECT_TRUE(withOrchard.first.GetPqReceiver().has_value());
+    EXPECT_FALSE(withOrchard.first.GetSaplingReceiver().has_value());
+    EXPECT_FALSE(withOrchard.first.GetP2PKHReceiver().has_value());
+    auto encoded = keyIO.EncodePaymentAddress(withOrchard.first);
+    EXPECT_EQ(encoded[0], 't') << encoded;
+
+    // The default path skips index 0, which the PQ address used.
+    auto regular = ExpectAddress(wallet.GenerateUnifiedAddress(accountA, {ReceiverType::Orchard}));
+    EXPECT_NE(regular.second, diversifier_index_t(0));
+    auto explicitZero = wallet.GenerateUnifiedAddress(accountA, {ReceiverType::Orchard}, diversifier_index_t(0));
+    EXPECT_EQ(ErrorOf(explicitZero), WalletUAGenerationError::ExistingAddressMismatch);
+
+    // Both receivers of the PQ address lead back to it.
+    auto byPq = wallet.FindUnifiedAddressByReceiver(withOrchard.first.GetPqReceiver().value());
+    ASSERT_TRUE(byPq.has_value());
+    EXPECT_EQ(byPq.value(), withOrchard.first);
+    auto byOrchard = wallet.FindUnifiedAddressByReceiver(withOrchard.first.GetOrchardReceiver().value());
+    ASSERT_TRUE(byOrchard.has_value());
+    EXPECT_EQ(byOrchard.value(), withOrchard.first);
+
+    // Account B: index 0 already showed Orchard 0, so the PQ address leaves it out.
+    auto accountB = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto shown = ExpectAddress(wallet.GenerateUnifiedAddress(accountB, {ReceiverType::Orchard}));
+    EXPECT_EQ(shown.second, diversifier_index_t(0));
+    auto pqOnly = ExpectAddress(wallet.GenerateUnifiedAddress(
+        accountB, {ReceiverType::PQ, ReceiverType::Orchard}));
+    EXPECT_EQ(pqOnly.second, diversifier_index_t(0));
+    EXPECT_FALSE(pqOnly.first.GetOrchardReceiver().has_value());
+    EXPECT_TRUE(pqOnly.first.GetPqReceiver().has_value());
+
+    // A PQ address never holds Sapling or a legacy transparent receiver.
+    auto accountC = wallet.GenerateNewUnifiedSpendingKey().second;
+    EXPECT_EQ(ErrorOf(wallet.GenerateUnifiedAddress(accountC, {ReceiverType::PQ, ReceiverType::Sapling})),
+              WalletUAGenerationError::PqReceiverTypes);
+    EXPECT_EQ(ErrorOf(wallet.GenerateUnifiedAddress(accountC, {ReceiverType::PQ, ReceiverType::P2PKH})),
+              WalletUAGenerationError::PqReceiverTypes);
+}
+
+TEST(WalletPqAddress, NoNewReceiverBeforeSettlement)
+{
+    RegtestNU5 regtest;
+    CWallet wallet(Params());
+    LOCK(wallet.cs_wallet);
+    wallet.GenerateNewSeed();
+    auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+
+    auto first = ExpectAddress(wallet.GenerateUnifiedAddress(account, {ReceiverType::PQ}));
+    EXPECT_EQ(first.second, diversifier_index_t(0));
+
+    // With W_external = 1 and no settled payment, the window is [0, 1).
+    EXPECT_EQ(ErrorOf(wallet.GenerateUnifiedAddress(account, {ReceiverType::PQ})),
+              WalletUAGenerationError::PqNoNewReceiver);
+    EXPECT_EQ(ErrorOf(wallet.GenerateUnifiedAddress(account, {ReceiverType::PQ}, diversifier_index_t(1))),
+              WalletUAGenerationError::PqIndexNotIssuable);
+
+    // An explicit index shows the issued address again.
+    auto again = ExpectAddress(wallet.GenerateUnifiedAddress(account, {ReceiverType::PQ}, diversifier_index_t(0)));
+    EXPECT_EQ(again.first, first.first);
+
+    // ZIP 333 "Window": the end moves past each settled payment.
+    EXPECT_EQ(PqWindowEnd({}, PQ_ISSUE_SETTLEMENT_DEPTH), 1);
+    EXPECT_EQ(PqWindowEnd({{0, 999}}, PQ_ISSUE_SETTLEMENT_DEPTH), 1);
+    EXPECT_EQ(PqWindowEnd({{0, 1000}}, PQ_ISSUE_SETTLEMENT_DEPTH), 2);
+    EXPECT_EQ(PqWindowEnd({{0, 1000}, {1, 1000}}, PQ_ISSUE_SETTLEMENT_DEPTH), 3);
+    EXPECT_EQ(PqWindowEnd({{0, 1000}, {2, 1000}}, PQ_ISSUE_SETTLEMENT_DEPTH), 2);
+    EXPECT_EQ(PqWindowEnd({{0, 100}}, PQ_WATCH_SETTLEMENT_DEPTH), 2);
+    EXPECT_EQ(PqWindowEnd({{0, 100}, {3, 100}}, PQ_WATCH_SETTLEMENT_DEPTH, 4), 8);
+}
+
+TEST(WalletPqAddress, PersistsBeforeShow)
+{
+    RegtestNU5 regtest;
+    std::string walletFile = FreshWalletFile("wallet_pq_persist.dat");
+    AddressAndIndex shown;
+    libzcash::AccountId account;
+    {
+        bool firstRun;
+        CWallet wallet(Params(), walletFile);
+        LOCK(wallet.cs_wallet);
+        ASSERT_EQ(DB_LOAD_OK, wallet.LoadWallet(firstRun));
+        wallet.GenerateNewSeed();
+        account = wallet.GenerateNewUnifiedSpendingKey().second;
+        shown = ExpectAddress(wallet.GenerateUnifiedAddress(
+            account, {ReceiverType::PQ, ReceiverType::Orchard}, std::nullopt, PqKeyMode::HighVolume));
+        // The records are on disk when the address returns.
+        EXPECT_EQ(CountPqRecords(walletFile), std::make_pair(1, 1));
+    }
+
+    bool firstRun;
+    CWallet reloaded(Params(), walletFile);
+    LOCK(reloaded.cs_wallet);
+    ASSERT_EQ(DB_LOAD_OK, reloaded.LoadWallet(firstRun));
+    EXPECT_EQ(reloaded.GetPqAccount(account).value().mode, PqKeyMode::HighVolume);
+    auto issued = reloaded.GetIssuedPqAddresses(account);
+    ASSERT_EQ(issued.size(), 1);
+    EXPECT_EQ(issued.at(0), shown.first);
+    auto found = reloaded.FindUnifiedAddressByReceiver(shown.first.GetPqReceiver().value());
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(found.value(), shown.first);
+    found = reloaded.FindUnifiedAddressByReceiver(shown.first.GetOrchardReceiver().value());
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(found.value(), shown.first);
+
+    // The reloaded wallet issues no second receiver and shows the first again.
+    EXPECT_EQ(ErrorOf(reloaded.GenerateUnifiedAddress(account, {ReceiverType::PQ})),
+              WalletUAGenerationError::PqNoNewReceiver);
+    auto again = ExpectAddress(reloaded.GenerateUnifiedAddress(account, {ReceiverType::PQ}, diversifier_index_t(0)));
+    EXPECT_EQ(again.first, shown.first);
+}
+
+TEST(WalletDb, OldWalletOpensUnchanged)
+{
+    RegtestNU5 regtest;
+    std::string walletFile = FreshWalletFile("wallet_pq_old.dat");
+    int version;
+    {
+        bool firstRun;
+        CWallet wallet(Params(), walletFile);
+        LOCK(wallet.cs_wallet);
+        ASSERT_EQ(DB_LOAD_OK, wallet.LoadWallet(firstRun));
+        wallet.SetMinVersion(FEATURE_LATEST);
+        wallet.GenerateNewSeed();
+        auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+        ExpectAddress(wallet.GenerateUnifiedAddress(account, {ReceiverType::Orchard, ReceiverType::P2PKH}));
+        version = wallet.GetVersion();
+    }
+    EXPECT_LT(version, FEATURE_PQ);
+
+    // Without a PQ derivation the wallet keeps its version and holds no PQ record, so an
+    // older binary still opens it.
+    bool firstRun;
+    CWallet reloaded(Params(), walletFile);
+    LOCK(reloaded.cs_wallet);
+    ASSERT_EQ(DB_LOAD_OK, reloaded.LoadWallet(firstRun));
+    EXPECT_EQ(reloaded.GetVersion(), version);
+    EXPECT_EQ(ReadMinVersion(walletFile), version);
+    EXPECT_EQ(CountPqRecords(walletFile), std::make_pair(0, 0));
+    EXPECT_TRUE(reloaded.mapPqKeys.empty());
+}
+
+TEST(WalletDb, PqRaisesMinVersion)
+{
+    RegtestNU5 regtest;
+    std::string walletFile = FreshWalletFile("wallet_pq_minversion.dat");
+    {
+        bool firstRun;
+        CWallet wallet(Params(), walletFile);
+        LOCK(wallet.cs_wallet);
+        ASSERT_EQ(DB_LOAD_OK, wallet.LoadWallet(firstRun));
+        wallet.SetMinVersion(FEATURE_LATEST);
+        wallet.GenerateNewSeed();
+        auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+        EXPECT_LT(wallet.GetVersion(), FEATURE_PQ);
+        ExpectAddress(wallet.GenerateUnifiedAddress(account, {ReceiverType::PQ}));
+        EXPECT_EQ(wallet.GetVersion(), FEATURE_PQ);
+    }
+    EXPECT_EQ(ReadMinVersion(walletFile), FEATURE_PQ);
+
+    bool firstRun;
+    CWallet reloaded(Params(), walletFile);
+    LOCK(reloaded.cs_wallet);
+    ASSERT_EQ(DB_LOAD_OK, reloaded.LoadWallet(firstRun));
+    EXPECT_EQ(reloaded.GetVersion(), FEATURE_PQ);
+}
+
+TEST(WalletPqAddress, RevisionTwoRoundTrips)
+{
+    // Common decides validity; zcashd carries the revision, the PQ receiver and every
+    // metadata item through decode and encode unchanged.
+    RegtestNU5 regtest;
+    KeyIO keyIO(Params());
+
+    PqTransparentReceiver pq(PQ_SCHEME_BONSAI, uint256S("11"));
+    UnifiedAddress pqOnly(UnifiedAddressRevision::R2);
+    pqOnly.AddReceiver(pq);
+    auto encoded = keyIO.EncodePaymentAddress(pqOnly);
+    // Common picks the `tu` prefix for an address with a PQ receiver.
+    EXPECT_EQ(encoded[0], 't') << encoded;
+    auto decoded = keyIO.DecodePaymentAddress(encoded);
+    ASSERT_TRUE(decoded.has_value());
+    auto decodedUa = std::get<UnifiedAddress>(decoded.value());
+    EXPECT_EQ(decodedUa, pqOnly);
+    EXPECT_EQ(decodedUa.GetRevision(), UnifiedAddressRevision::R2);
+
+    // A PQ lookup string is the canonical Revision 2 address of one PQ receiver.
+    auto lookup = keyIO.EncodePqLookup(pq);
+    EXPECT_EQ(lookup, encoded);
+    EXPECT_EQ(keyIO.DecodePqLookup(lookup), pq);
+
+    // Expiry metadata survives the round trip and reads back.
+    UnifiedAddress expiring(UnifiedAddressRevision::R2);
+    expiring.AddReceiver(pq);
+    std::vector<uint8_t> height = {0x40, 0x42, 0x0f, 0x00};
+    ASSERT_TRUE(expiring.AddMetadataItem(UnifiedMetadataItem(ZCASH_UA_TYPECODE_EXPIRY_HEIGHT, height)));
+    auto expiringEncoded = keyIO.EncodePaymentAddress(expiring);
+    auto expiringDecoded = keyIO.DecodePaymentAddress(expiringEncoded);
+    ASSERT_TRUE(expiringDecoded.has_value());
+    auto expiringUa = std::get<UnifiedAddress>(expiringDecoded.value());
+    EXPECT_EQ(expiringUa, expiring);
+    EXPECT_EQ(expiringUa.GetExpiryHeight(), 1000000);
+    EXPECT_FALSE(expiringUa.GetExpiryTime().has_value());
+    // A lookup string ignores Address Expiry items.
+    EXPECT_EQ(keyIO.DecodePqLookup(expiringEncoded), pq);
+}
