@@ -13,7 +13,16 @@ fn nu8_branch_id_round_trips() {
 
     // NU8 follows NU7, and the network parameters select it from its height on.
     let params = network("regtest", 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 10).unwrap();
-    assert_eq!(params.activation_height(NetworkUpgrade::Nu8), Some(BlockHeight::from(10)));
-    assert_eq!(BranchId::for_height(params.as_ref(), 9.into()), BranchId::Nu7);
-    assert_eq!(BranchId::for_height(params.as_ref(), 10.into()), BranchId::Nu8);
+    assert_eq!(
+        params.activation_height(NetworkUpgrade::Nu8),
+        Some(BlockHeight::from(10))
+    );
+    assert_eq!(
+        BranchId::for_height(params.as_ref(), 9.into()),
+        BranchId::Nu7
+    );
+    assert_eq!(
+        BranchId::for_height(params.as_ref(), 10.into()),
+        BranchId::Nu8
+    );
 }

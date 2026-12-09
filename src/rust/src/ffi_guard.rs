@@ -57,9 +57,7 @@ fn payload_message(payload: &(dyn Any + Send)) -> &str {
 
 fn panic_if_armed(entry: &'static str) {
     if TEST_PANIC_ARMED.load(Ordering::Acquire) {
-        let armed = TEST_PANIC_ENTRY
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let armed = TEST_PANIC_ENTRY.lock().unwrap_or_else(|e| e.into_inner());
         if *armed == entry {
             panic!("test-only panic at {}", entry);
         }
@@ -70,9 +68,7 @@ fn panic_if_armed(entry: &'static str) {
 /// [`test_only_disarm_panic`] runs. Tests use it to check that every entry point
 /// returns an error instead of aborting.
 pub(crate) fn test_only_arm_panic(entry: &str) {
-    *TEST_PANIC_ENTRY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = entry.to_owned();
+    *TEST_PANIC_ENTRY.lock().unwrap_or_else(|e| e.into_inner()) = entry.to_owned();
     TEST_PANIC_ARMED.store(true, Ordering::Release);
 }
 

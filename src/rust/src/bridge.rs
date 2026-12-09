@@ -461,11 +461,8 @@ pub(crate) mod ffi {
         fn check_rules(self: &Tx) -> Result<u32>;
 
         #[cxx_name = "precompute"]
-        fn v7_precompute(
-            tx: &Tx,
-            legacy_spent: &[u8],
-            pq_spent: &[u8],
-        ) -> Result<Box<Precomputed>>;
+        fn v7_precompute(tx: &Tx, legacy_spent: &[u8], pq_spent: &[u8])
+            -> Result<Box<Precomputed>>;
         fn verify_legacy_input(
             self: &Precomputed,
             index: u32,

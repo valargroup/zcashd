@@ -19,7 +19,7 @@
 //! in keeps the guard.
 
 use crate::{
-    bridge::ffi::{ValuePool as OrchardValuePool, V7Shape},
+    bridge::ffi::{V7Shape, ValuePool as OrchardValuePool},
     ffi_guard::guard_result,
     orchard_bundle::Bundle as OrchardBundle,
     orchard_ffi::BatchValidator as OrchardBatchValidator,
@@ -150,7 +150,10 @@ mod tests {
     #[test]
     fn stubs_return_errors() {
         let tx = Tx(());
-        assert!(tx.check_rules().unwrap_err().contains("v7::Tx::check_rules"));
+        assert!(tx
+            .check_rules()
+            .unwrap_err()
+            .contains("v7::Tx::check_rules"));
         assert!(tx.shape().is_err());
         assert!(super::v7_precompute(&tx, &[], &[]).is_err());
         assert!(Precomputed(()).verify_pq_input(0).is_err());

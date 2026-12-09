@@ -65,7 +65,11 @@ impl BatchValidator {
     /// Adds an Orchard bundle to this batch.
     ///
     /// Returns an error if adding the bundle panics.
-    pub(crate) fn add_bundle(&mut self, bundle: Box<Bundle>, sighash: [u8; 32]) -> Result<(), String> {
+    pub(crate) fn add_bundle(
+        &mut self,
+        bundle: Box<Bundle>,
+        sighash: [u8; 32],
+    ) -> Result<(), String> {
         guard("orchard::BatchValidator::add_bundle", || {
             self.add_bundle_inner(bundle, sighash)
         })
@@ -155,7 +159,9 @@ impl BatchValidator {
     ///
     /// Returns an error if the validation panics.
     pub(crate) fn validate(&mut self) -> Result<bool, String> {
-        guard("orchard::BatchValidator::validate", || self.validate_inner())
+        guard("orchard::BatchValidator::validate", || {
+            self.validate_inner()
+        })
     }
 
     fn validate_inner(&mut self) -> bool {

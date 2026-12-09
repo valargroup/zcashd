@@ -39,8 +39,8 @@ use super::{
 };
 use crate::params::Network;
 use crate::{
-    ffi_guard::{guard, guard_result},
     bundlecache::{sapling_bundle_validity_cache, sapling_bundle_validity_cache_mut, CacheEntries},
+    ffi_guard::{guard, guard_result},
     streams::CppStream,
 };
 
@@ -753,7 +753,9 @@ impl BatchValidator {
     ///
     /// Returns an error if the validation panics.
     pub(crate) fn validate(&mut self) -> Result<bool, String> {
-        guard("sapling::BatchValidator::validate", || self.validate_inner())
+        guard("sapling::BatchValidator::validate", || {
+            self.validate_inner()
+        })
     }
 
     fn validate_inner(&mut self) -> bool {
