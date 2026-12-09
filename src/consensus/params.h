@@ -45,6 +45,7 @@ enum UpgradeIndex : uint32_t {
     UPGRADE_NU6_2,
     UPGRADE_NU6_3,
     UPGRADE_NU7,
+    UPGRADE_NU8,
     // Add new network upgrades before this line.
     // NOTE: Also add new upgrades to NetworkUpgradeInfo in upgrades.cpp
     UPGRADE_ZFUTURE,

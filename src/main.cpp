@@ -1014,6 +1014,7 @@ bool ContextualCheckTransaction(
     bool nu6point2Active = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6_2);
     bool nu6point3Active = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6_3);
     bool nu7Active = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU7);
+    bool nu8Active = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU8);
     bool futureActive = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_ZFUTURE);
 
     assert(!saplingActive || overwinterActive); // Sapling cannot be active unless Overwinter is
@@ -1025,7 +1026,8 @@ bool ContextualCheckTransaction(
     assert(!nu6point2Active || nu6point1Active); // NU6.2 cannot be active unless NU6.1 is
     assert(!nu6point3Active || nu6point2Active); // NU6.3 cannot be active unless NU6.2 is
     assert(!nu7Active || nu6point3Active);      // NU7 cannot be active unless NU6.3 is
-    assert(!futureActive || nu7Active);         // ZFUTURE must include consensus rules for all supported network upgrades.
+    assert(!nu8Active || nu7Active);            // NU8 cannot be active unless NU7 is
+    assert(!futureActive || nu8Active);         // ZFUTURE must include consensus rules for all supported network upgrades.
 
     auto& orchard_bundle = tx.GetOrchardBundle();
 
