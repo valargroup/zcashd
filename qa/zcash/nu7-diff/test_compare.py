@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for compare.py: in particular, a dump that leaves values out must not pass."""
+"""Tests for compare.py, with NU7 and NU8 rows: in particular, a dump that leaves values out must
+not pass."""
 import os
 import tempfile
 import unittest
@@ -90,6 +91,32 @@ class CompareTest(unittest.TestCase):
         diffs, _ = compare(a, b)
         self.assertEqual(len(diffs), 2)
         self.assertTrue(any("regtest-R branch_id" in d for d in diffs))
+
+    def test_a_missing_nu8_branch_id_change_differs(self):
+        a = dump(("regtest-R", "branch_id", "", 290, "0x77190ad9"))
+        b = dump(("regtest-R", "branch_id", "", 290, "0x77190ad9"), ("regtest-R", "branch_id", "", 300, "0x42e13092"))
+        diffs, _ = compare(a, b)
+        self.assertEqual(len(diffs), 1)
+        self.assertIn("h=300: zcashd=0x77190ad9 zakura=0x42e13092", diffs[0])
+
+    def test_lockbox_values_compare_per_lockbox(self):
+        a = dump(("testnet-B1", "lockbox_value", "0", 4479990, "6249999"),
+                 ("testnet-B1", "lockbox_value", "1", 4479990, "0"))
+        b = dump(("testnet-B1", "lockbox_value", "0", 4479990, "6249999"),
+                 ("testnet-B1", "lockbox_value", "1", 4479990, "0"), ("testnet-B1", "lockbox_value", "1", 4480000, "4166666"))
+        diffs, _ = compare(a, b)
+        self.assertEqual(len(diffs), 1)
+        self.assertIn("lockbox_value [1]", diffs[0])
+
+    def test_missing_v7_version_rule_is_noted_not_counted(self):
+        a = dump(("testnet-real", "tx_version_allowed", "v7", 4726000, "true"))
+        b = dump(("testnet-real", "tx_version_allowed", "v7", 4726000, "MISSING:no public function"))
+        self.assertEqual(tuple(map(len, compare(a, b))), (0, 1))
+
+    def test_missing_v7_coinbase_delta_differs(self):
+        a = dump(("testnet-real", "v7_coinbase_delta", "10", 4726000, "MISSING:no v7 coinbase"))
+        b = dump(("testnet-real", "v7_coinbase_delta", "10", 4726000, "26041660"))
+        self.assertEqual(tuple(map(len, compare(a, b))), (1, 0))
 
 
 if __name__ == "__main__":
