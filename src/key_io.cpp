@@ -490,6 +490,27 @@ std::optional<T1> DecodeAny(
     return std::nullopt;
 }
 
+std::optional<libzcash::PqTransparentReceiver> KeyIO::DecodePqLookup(const std::string& str) const
+{
+    unsigned char receiver[33];
+    if (!zcash_address_parse_pq_lookup(str.c_str(), keyConstants.NetworkIDString().c_str(), receiver)) {
+        return std::nullopt;
+    }
+    uint256 commitment;
+    std::copy(receiver + 1, receiver + 33, commitment.begin());
+    return libzcash::PqTransparentReceiver(receiver[0], commitment);
+}
+
+std::string KeyIO::EncodePqLookup(const libzcash::PqTransparentReceiver& receiver) const
+{
+    auto bytes = receiver.ToBytes();
+    auto encoded = zcash_address_encode_pq_lookup(keyConstants.NetworkIDString().c_str(), bytes.data());
+    assert(encoded != nullptr);
+    std::string res(encoded);
+    zcash_address_string_free(encoded);
+    return res;
+}
+
 std::optional<libzcash::PaymentAddress> KeyIO::DecodePaymentAddress(const std::string& str) const
 {
     // Try parsing as a Unified Address.

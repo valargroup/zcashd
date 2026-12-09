@@ -59,6 +59,19 @@ char* zcash_address_serialize_unified(
     get_receiver_len_t metadata_len_cb,
     get_receiver_t metadata_cb);
 
+/// Parses a PQ lookup string: a Revision 2 `tu` address whose only data item is one
+/// post-quantum receiver. Writes the receiver's 33 bytes to `receiver_out`.
+bool zcash_address_parse_pq_lookup(
+    const char* str,
+    const char* network,
+    unsigned char* receiver_out);
+
+/// Encodes the canonical PQ lookup string for the receiver whose 33 bytes are at
+/// `receiver`. Free the result with `zcash_address_string_free`.
+char* zcash_address_encode_pq_lookup(
+    const char* network,
+    const unsigned char* receiver);
+
 /// Frees a string returned by `zcash_address_serialize_unified`.
 void zcash_address_string_free(char* str);
 

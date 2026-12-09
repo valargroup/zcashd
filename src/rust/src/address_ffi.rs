@@ -336,6 +336,56 @@ pub extern "C" fn zcash_address_serialize_unified(
     CString::new(addr.to_string()).unwrap().into_raw()
 }
 
+/// Parses a PQ lookup string (Common `pq_lookup::parse`): a Revision 2 `tu` address for
+/// `network` whose only data item is one post-quantum receiver. Writes the receiver's 33
+/// bytes to `receiver_out`.
+#[no_mangle]
+pub extern "C" fn zcash_address_parse_pq_lookup(
+    encoded: *const c_char,
+    network: *const c_char,
+    receiver_out: *mut u8,
+) -> bool {
+    let network = match network_from_cstr(network) {
+        Some(net) => net,
+        None => return false,
+    };
+    let encoded = match unsafe { CStr::from_ptr(encoded) }.to_str() {
+        Ok(encoded) => encoded,
+        Err(_) => return false,
+    };
+    match unified::pq_lookup::parse(encoded, network) {
+        Ok(lookup) => {
+            let receiver_out =
+                unsafe { std::slice::from_raw_parts_mut(receiver_out, PQ_RECEIVER_BYTES) };
+            receiver_out.copy_from_slice(lookup.receiver().as_bytes());
+            true
+        }
+        Err(e) => {
+            tracing::debug!("{}", e);
+            false
+        }
+    }
+}
+
+/// Encodes the canonical PQ lookup string (Common `pq_lookup::encode`) for the receiver
+/// whose 33 bytes are at `receiver`.
+#[no_mangle]
+pub extern "C" fn zcash_address_encode_pq_lookup(
+    network: *const c_char,
+    receiver: *const u8,
+) -> *mut c_char {
+    let network = match network_from_cstr(network) {
+        Some(net) => net,
+        None => return ptr::null_mut(),
+    };
+    let bytes: [u8; PQ_RECEIVER_BYTES] =
+        unsafe { std::slice::from_raw_parts(receiver, PQ_RECEIVER_BYTES) }
+            .try_into()
+            .expect("the slice has PQ_RECEIVER_BYTES bytes");
+    let encoded = unified::pq_lookup::encode(network, PqReceiver::from_bytes(bytes));
+    CString::new(encoded).unwrap().into_raw()
+}
+
 #[no_mangle]
 pub extern "C" fn zcash_address_string_free(encoded: *mut c_char) {
     let _ = unsafe { CString::from_raw(encoded) };
