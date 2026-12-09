@@ -117,7 +117,12 @@ version = "0.3.20"
 default-features = false
 features = ["ansi", "env-filter", "fmt", "time"]
 
-# Zakura pins Common by git rev (zakura-core/zakura Cargo.toml [patch.crates-io]).
+[profile.release]
+lto = 'thin'
+panic = 'abort'
+codegen-units = 1
+
+# Zakura pins Common by git rev in the crates.io patch section of its Cargo.toml.
 # zcashd-compat pins the same rev, so both nodes run the same consensus code.
 # Move this rev only when Zakura moves its pin.
 [patch.crates-io]
@@ -151,8 +156,3 @@ zakura-sinsemilla = { git = "https://github.com/zakura-core/common.git", rev = "
 zakura-transparent = { git = "https://github.com/zakura-core/common.git", rev = "38ce631413d609bbd5878c7c848d622db301ddf2" }
 zakura-udon = { git = "https://github.com/zakura-core/common.git", rev = "38ce631413d609bbd5878c7c848d622db301ddf2" }
 zakura-zcash-script = { git = "https://github.com/zakura-core/common.git", rev = "38ce631413d609bbd5878c7c848d622db301ddf2" }
-
-[profile.release]
-lto = 'thin'
-panic = 'abort'
-codegen-units = 1
