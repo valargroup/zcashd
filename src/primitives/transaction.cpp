@@ -407,7 +407,7 @@ std::string CTransaction::ToString() const
                 orchardBundle.GetValueBalance(),
                 orchardBundle.GetNumActions());
         }
-        if (nVersion >= ZIP248_TX_VERSION) {
+        if (nVersion >= V6_TX_VERSION) {
             str += strprintf(", valueBalanceIronwood=%u, vIronwoodAction.size=%u",
                 ironwoodBundle.GetValueBalance(),
                 ironwoodBundle.GetNumActions());

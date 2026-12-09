@@ -304,7 +304,7 @@ void TxToJSON(const CTransaction& tx, const uint256 hashBlock, UniValue& entry)
         if (tx.nVersion >= ZIP225_TX_VERSION) {
             entry.pushKV("orchard", OrchardBundleToJSON(tx.GetOrchardBundle()));
         }
-        if (tx.nVersion >= ZIP248_MIN_TX_VERSION) {
+        if (tx.nVersion >= V6_MIN_TX_VERSION) {
             entry.pushKV("ironwood", OrchardBundleToJSON(tx.GetIronwoodBundle()));
         }
     }

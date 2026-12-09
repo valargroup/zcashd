@@ -63,17 +63,17 @@ static_assert(ZIP225_TX_VERSION >= ZIP225_MIN_TX_VERSION,
 static_assert(ZIP225_TX_VERSION <= ZIP225_MAX_TX_VERSION,
     "ZIP225 tx version must not be higher than maximum");
 
-// ZIP248 transaction version group id
-// Defined in ZIP 248.
-static constexpr uint32_t ZIP248_VERSION_GROUP_ID = 0xD884B698;
-static_assert(ZIP248_VERSION_GROUP_ID != 0, "version group id must be non-zero as specified in ZIP 202");
+// v6 transaction version group id (NU6.3).
+// zcashd-compat used to call v6 "ZIP248", which collides with ZIP 248's v7 format.
+static constexpr uint32_t V6_VERSION_GROUP_ID = 0xD884B698;
+static_assert(V6_VERSION_GROUP_ID != 0, "version group id must be non-zero as specified in ZIP 202");
 
-// ZIP248 transaction version
-static const int32_t ZIP248_TX_VERSION = 6;
-static_assert(ZIP248_TX_VERSION >= ZIP248_MIN_TX_VERSION,
-    "ZIP248 tx version must not be lower than minimum");
-static_assert(ZIP248_TX_VERSION <= ZIP248_MAX_TX_VERSION,
-    "ZIP248 tx version must not be higher than maximum");
+// v6 transaction version
+static const int32_t V6_TX_VERSION = 6;
+static_assert(V6_TX_VERSION >= V6_MIN_TX_VERSION,
+    "v6 tx version must not be lower than minimum");
+static_assert(V6_TX_VERSION <= V6_MAX_TX_VERSION,
+    "v6 tx version must not be higher than maximum");
 
 // Future transaction version group id
 static constexpr uint32_t ZFUTURE_VERSION_GROUP_ID = 0xFFFFFFFF;
@@ -524,7 +524,7 @@ public:
                     NU5_MAX_CURRENT_VERSION >= NU5_MIN_CURRENT_VERSION),
                   "standard rule for tx version should be consistent with network rule");
 
-    static_assert( (NU6_3_MAX_CURRENT_VERSION <= ZIP248_MAX_TX_VERSION &&
+    static_assert( (NU6_3_MAX_CURRENT_VERSION <= V6_MAX_TX_VERSION &&
                     NU6_3_MAX_CURRENT_VERSION >= NU6_3_MIN_CURRENT_VERSION),
                   "standard rule for tx version should be consistent with network rule");
 
@@ -586,10 +586,10 @@ public:
             nVersionGroupId == ZIP225_VERSION_GROUP_ID &&
             nVersion == ZIP225_TX_VERSION;
 
-        bool isZip248V6 =
+        bool isV6 =
             fOverwintered &&
-            nVersionGroupId == ZIP248_VERSION_GROUP_ID &&
-            nVersion == ZIP248_TX_VERSION;
+            nVersionGroupId == V6_VERSION_GROUP_ID &&
+            nVersion == V6_TX_VERSION;
 
         // It is not possible to make the transaction's serialized form vary on
         // a per-enabled-feature basis. The approach here is that all
@@ -601,11 +601,11 @@ public:
             nVersionGroupId == ZFUTURE_VERSION_GROUP_ID &&
             nVersion == ZFUTURE_TX_VERSION;
 
-        if (fOverwintered && !(isOverwinterV3 || isSaplingV4 || isZip225V5 || isZip248V6 || isFuture)) {
+        if (fOverwintered && !(isOverwinterV3 || isSaplingV4 || isZip225V5 || isV6 || isFuture)) {
             throw std::ios_base::failure("Unknown transaction format");
         }
 
-        if (isZip225V5 || isZip248V6) {
+        if (isZip225V5 || isV6) {
             // Common Transaction Fields (plus version bytes above)
             uint32_t consensusBranchId;
             if (ser_action.ForRead()) {
@@ -625,15 +625,15 @@ public:
             // Sapling Transaction Fields
             READWRITE(saplingBundle);
 
-            orchard::BundleFormat orchardFormat = isZip248V6 ? orchard::BundleFormat::V6Orchard : orchard::BundleFormat::V5;
+            orchard::BundleFormat orchardFormat = isV6 ? orchard::BundleFormat::V6Orchard : orchard::BundleFormat::V5;
             if (ser_action.ForRead()) {
                 orchardBundle.Unserialize(s, consensusBranchId, orchardFormat);
-                if (isZip248V6) {
+                if (isV6) {
                     ironwoodBundle.Unserialize(s, consensusBranchId, orchard::BundleFormat::V6Ironwood);
                 }
             } else {
                 orchardBundle.Serialize(s, orchardFormat);
-                if (isZip248V6) {
+                if (isV6) {
                     ironwoodBundle.Serialize(s, orchard::BundleFormat::V6Ironwood);
                 }
             }
@@ -864,19 +864,19 @@ struct CMutableTransaction
             fOverwintered &&
             nVersionGroupId == ZIP225_VERSION_GROUP_ID &&
             nVersion == ZIP225_TX_VERSION;
-        bool isZip248V6 =
+        bool isV6 =
             fOverwintered &&
-            nVersionGroupId == ZIP248_VERSION_GROUP_ID &&
-            nVersion == ZIP248_TX_VERSION;
+            nVersionGroupId == V6_VERSION_GROUP_ID &&
+            nVersion == V6_TX_VERSION;
         bool isFuture =
             fOverwintered &&
             nVersionGroupId == ZFUTURE_VERSION_GROUP_ID &&
             nVersion == ZFUTURE_TX_VERSION;
-        if (fOverwintered && !(isOverwinterV3 || isSaplingV4 || isZip225V5 || isZip248V6 || isFuture)) {
+        if (fOverwintered && !(isOverwinterV3 || isSaplingV4 || isZip225V5 || isV6 || isFuture)) {
             throw std::ios_base::failure("Unknown transaction format");
         }
 
-        if (isZip225V5 || isZip248V6) {
+        if (isZip225V5 || isV6) {
             // Common Transaction Fields (plus version bytes above)
             uint32_t consensusBranchId;
             if (ser_action.ForRead()) {
@@ -896,15 +896,15 @@ struct CMutableTransaction
             // Sapling Transaction Fields
             READWRITE(saplingBundle);
 
-            orchard::BundleFormat orchardFormat = isZip248V6 ? orchard::BundleFormat::V6Orchard : orchard::BundleFormat::V5;
+            orchard::BundleFormat orchardFormat = isV6 ? orchard::BundleFormat::V6Orchard : orchard::BundleFormat::V5;
             if (ser_action.ForRead()) {
                 orchardBundle.Unserialize(s, consensusBranchId, orchardFormat);
-                if (isZip248V6) {
+                if (isV6) {
                     ironwoodBundle.Unserialize(s, consensusBranchId, orchard::BundleFormat::V6Ironwood);
                 }
             } else {
                 orchardBundle.Serialize(s, orchardFormat);
-                if (isZip248V6) {
+                if (isV6) {
                     ironwoodBundle.Serialize(s, orchard::BundleFormat::V6Ironwood);
                 }
             }

@@ -1269,7 +1269,7 @@ bool ContextualCheckTransaction(
         if (!futureActive) {
             if (!(tx.nVersionGroupId == SAPLING_VERSION_GROUP_ID ||
                   tx.nVersionGroupId == ZIP225_VERSION_GROUP_ID ||
-                  (nu6point3Active && tx.nVersionGroupId == ZIP248_VERSION_GROUP_ID))) {
+                  (nu6point3Active && tx.nVersionGroupId == V6_VERSION_GROUP_ID))) {
                 return state.DoS(
                     dosLevelPotentiallyRelaxing,
                     error("ContextualCheckTransaction(): invalid NU5 tx version"),
@@ -1338,18 +1338,18 @@ bool ContextualCheckTransaction(
         }
 
         // Reject transactions with invalid version
-        if (tx.nVersionGroupId == ZIP248_VERSION_GROUP_ID) {
-            if (tx.nVersion < ZIP248_MIN_TX_VERSION) {
+        if (tx.nVersionGroupId == V6_VERSION_GROUP_ID) {
+            if (tx.nVersion < V6_MIN_TX_VERSION) {
                 return state.DoS(
                     dosLevelConstricting,
-                    error("ContextualCheckTransaction(): ZIP248 version too low"),
+                    error("ContextualCheckTransaction(): v6 version too low"),
                     REJECT_INVALID, "bad-tx-zip248-version-too-low");
             }
 
-            if (tx.nVersion > ZIP248_MAX_TX_VERSION) {
+            if (tx.nVersion > V6_MAX_TX_VERSION) {
                 return state.DoS(
                     dosLevelPotentiallyRelaxing,
-                    error("ContextualCheckTransaction(): ZIP248 version too high"),
+                    error("ContextualCheckTransaction(): v6 version too high"),
                     REJECT_INVALID, "bad-tx-zip248-version-too-high");
             }
 
@@ -1378,7 +1378,7 @@ bool ContextualCheckTransaction(
             if (!(tx.vJoinSplit.empty())) {
                 return state.DoS(
                     dosLevelPotentiallyRelaxing,
-                    error("ContextualCheckTransaction(): Sprout JoinSplits not allowed in ZIP248 transactions"),
+                    error("ContextualCheckTransaction(): Sprout JoinSplits not allowed in v6 transactions"),
                     REJECT_INVALID, "bad-tx-has-joinsplits");
             }
         }
@@ -1560,7 +1560,7 @@ bool ContextualCheckTransaction(
             case ZIP225_VERSION_GROUP_ID:
                 // Allow V5 transactions while futureActive
                 break;
-            case ZIP248_VERSION_GROUP_ID:
+            case V6_VERSION_GROUP_ID:
                 // Allow V6 transactions while futureActive
                 break;
             default:
@@ -1752,7 +1752,7 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         if (tx.nVersionGroupId != OVERWINTER_VERSION_GROUP_ID &&
                 tx.nVersionGroupId != SAPLING_VERSION_GROUP_ID &&
                 tx.nVersionGroupId != ZIP225_VERSION_GROUP_ID &&
-                tx.nVersionGroupId != ZIP248_VERSION_GROUP_ID &&
+                tx.nVersionGroupId != V6_VERSION_GROUP_ID &&
                 tx.nVersionGroupId != ZFUTURE_VERSION_GROUP_ID) {
             return state.DoS(100, error("CheckTransaction(): unknown tx version group id"),
                     REJECT_INVALID, "bad-tx-version-group-id");
