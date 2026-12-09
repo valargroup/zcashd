@@ -4,9 +4,10 @@ linker = "aarch64-linux-gnu-gcc"
 [source.crates-io]
 replace-with = "vendored-sources"
 
-[source."https://github.com/zcash/librustzcash.git"]
-git = "https://github.com/zcash/librustzcash.git"
-rev = "67e6a774fd41a2ed55174bd9c413c023c5b67cc8"
+# Zakura's Common, at the rev that `[patch.crates-io]` in Cargo.toml pins.
+[source."https://github.com/zakura-core/common.git"]
+git = "https://github.com/zakura-core/common.git"
+rev = "38ce631413d609bbd5878c7c848d622db301ddf2"
 replace-with = "vendored-sources"
 
 [source.vendored-sources]
