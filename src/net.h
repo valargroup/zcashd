@@ -303,6 +303,7 @@ public:
     CCriticalSection cs_SubVer; // used for both cleanSubVer and strSubVer
     bool fWhitelisted; // This peer can bypass DoS banning.
     bool fSidecarPeer; // This peer is the single -connect peer: the Zakura node on the sidecar link.
+    int nSidecarFloorLogged; // The last epoch protocol version floor logged for this sidecar peer, or 0.
     bool fOneShot;
     bool fClient;
     bool fInbound;

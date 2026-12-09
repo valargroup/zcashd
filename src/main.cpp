@@ -8648,6 +8648,41 @@ void static ProcessOrphanTx(const CChainParams& chainparams, std::set<uint256>& 
     }
 }
 
+/**
+ * Whether the current epoch's protocol version floor disconnects `pfrom`, which uses
+ * protocol version `nVersion`. If it does, this sends `reject` and marks `pfrom` for
+ * disconnection.
+ *
+ * The floor never disconnects the sidecar peer (D-11). zcashd-compat logs the version once
+ * per floor and stays connected: Zakura, not zcashd-compat, decides which protocol
+ * versions the sidecar link carries.
+ */
+static bool EpochFloorDisconnects(const CChainParams& chainparams, CNode* pfrom, const std::string& strCommand, int nVersion)
+{
+    const Consensus::Params& consensusParams = chainparams.GetConsensus();
+    const int floor = consensusParams.vUpgrades[CurrentEpoch(GetHeight(), consensusParams)].nProtocolVersion;
+    if (nVersion >= floor ||
+        (chainparams.NetworkIDString() == "regtest" &&
+         !GetBoolArg("-nurejectoldversions", DEFAULT_NU_REJECT_OLD_VERSIONS))) {
+        return false;
+    }
+
+    if (pfrom->fSidecarPeer) {
+        if (pfrom->nSidecarFloorLogged != floor) {
+            LogPrintf("peer=%d is the sidecar peer and uses version %i, below the current epoch's %i; staying connected\n",
+                      pfrom->id, nVersion, floor);
+            pfrom->nSidecarFloorLogged = floor;
+        }
+        return false;
+    }
+
+    LogPrintf("peer=%d using obsolete version %i; disconnecting\n", pfrom->id, nVersion);
+    pfrom->PushMessage("reject", strCommand, REJECT_OBSOLETE,
+                       strprintf("Version must be %d or greater", floor));
+    pfrom->fDisconnect = true;
+    return true;
+}
+
 bool static ProcessMessage(const CChainParams& chainparams, CNode* pfrom, string strCommand, CDataStream& vRecv, int64_t nTimeReceived)
 {
     LogPrint("net", "received: %s (%u bytes) peer=%d\n", SanitizeString(strCommand), vRecv.size(), pfrom->id);
@@ -8704,19 +8739,7 @@ bool static ProcessMessage(const CChainParams& chainparams, CNode* pfrom, string
             }
 
             // Reject incoming connections from nodes that don't know about the current epoch
-            const Consensus::Params& consensusParams = chainparams.GetConsensus();
-            auto currentEpoch = CurrentEpoch(GetHeight(), consensusParams);
-            if (nVersion < consensusParams.vUpgrades[currentEpoch].nProtocolVersion &&
-                !(
-                    chainparams.NetworkIDString() == "regtest" &&
-                    !GetBoolArg("-nurejectoldversions", DEFAULT_NU_REJECT_OLD_VERSIONS)
-                )
-            ) {
-                LogPrintf("peer=%d using obsolete version %i; disconnecting\n", pfrom->id, nVersion);
-                pfrom->PushMessage("reject", strCommand, REJECT_OBSOLETE,
-                                   strprintf("Version must be %d or greater",
-                                   consensusParams.vUpgrades[currentEpoch].nProtocolVersion));
-                pfrom->fDisconnect = true;
+            if (EpochFloorDisconnects(chainparams, pfrom, strCommand, nVersion)) {
                 return false;
             }
 
@@ -8869,19 +8892,7 @@ bool static ProcessMessage(const CChainParams& chainparams, CNode* pfrom, string
     // Disconnect existing peer connection when:
     // 1. The version message has been received
     // 2. Peer version is below the minimum version for the current epoch
-    else if (pfrom->nVersion < chainparams.GetConsensus().vUpgrades[
-        CurrentEpoch(GetHeight(), chainparams.GetConsensus())].nProtocolVersion &&
-        !(
-            chainparams.NetworkIDString() == "regtest" &&
-            !GetBoolArg("-nurejectoldversions", DEFAULT_NU_REJECT_OLD_VERSIONS)
-        )
-    ) {
-        LogPrintf("peer=%d using obsolete version %i; disconnecting\n", pfrom->id, pfrom->nVersion);
-        pfrom->PushMessage("reject", strCommand, REJECT_OBSOLETE,
-                            strprintf("Version must be %d or greater",
-                            chainparams.GetConsensus().vUpgrades[
-                                CurrentEpoch(GetHeight(), chainparams.GetConsensus())].nProtocolVersion));
-        pfrom->fDisconnect = true;
+    else if (EpochFloorDisconnects(chainparams, pfrom, strCommand, pfrom->nVersion)) {
         return false;
     }
 

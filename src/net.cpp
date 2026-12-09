@@ -2236,6 +2236,7 @@ CNode::CNode(SOCKET hSocketIn, const CAddress& addrIn, const std::string& addrNa
     strSubVer = "";
     fWhitelisted = false;
     fSidecarPeer = false;
+    nSidecarFloorLogged = 0;
     fOneShot = false;
     fClient = false; // set by version message
     fInbound = fInboundIn;
