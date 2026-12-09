@@ -42,6 +42,7 @@ mod bridge;
 mod address_ffi;
 mod builder_ffi;
 mod bundlecache;
+mod ffi_guard;
 mod history;
 mod incremental_merkle_tree;
 mod init;

@@ -10,6 +10,7 @@
 use crate::{
     builder_ffi::shielded_signature_digest,
     bundlecache::init as bundlecache_init,
+    ffi_guard::{test_only_arm_panic, test_only_disarm_panic, test_only_panic_in_guard},
     merkle_frontier::{new_orchard, orchard_empty_root, parse_orchard, Orchard, OrchardWallet},
     note_encryption::{
         try_sapling_note_decryption, try_sapling_output_recovery, DecryptedSaplingOutput,
@@ -265,8 +266,8 @@ pub(crate) mod ffi {
             self: &mut SaplingBatchValidator,
             bundle: Box<SaplingBundle>,
             sighash: [u8; 32],
-        ) -> bool;
-        fn validate(self: &mut SaplingBatchValidator) -> bool;
+        ) -> Result<bool>;
+        fn validate(self: &mut SaplingBatchValidator) -> Result<bool>;
     }
 
     unsafe extern "C++" {
@@ -408,8 +409,20 @@ pub(crate) mod ffi {
             cache_store: bool,
             circuit_version: OrchardCircuitVersion,
         ) -> Box<OrchardBatchValidator>;
-        fn add_bundle(self: &mut OrchardBatchValidator, bundle: Box<Bundle>, sighash: [u8; 32]);
-        fn validate(self: &mut OrchardBatchValidator) -> bool;
+        fn add_bundle(
+            self: &mut OrchardBatchValidator,
+            bundle: Box<Bundle>,
+            sighash: [u8; 32],
+        ) -> Result<()>;
+        fn validate(self: &mut OrchardBatchValidator) -> Result<bool>;
+    }
+
+    // Test-only hooks for the bridge panic guard (decision D-16).
+    #[namespace = "ffi_guard"]
+    extern "Rust" {
+        fn test_only_arm_panic(entry: &str);
+        fn test_only_disarm_panic();
+        fn test_only_panic_in_guard() -> Result<()>;
     }
 
     #[namespace = "merkle_frontier"]

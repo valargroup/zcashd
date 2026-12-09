@@ -12,6 +12,7 @@
 #include "util/strencodings.h"
 #include "zip317.h"
 
+#include <rust/ffi_guard.h>
 #include <rust/transaction.h>
 
 std::string COutPoint::ToString() const
@@ -102,19 +103,35 @@ CMutableTransaction::CMutableTransaction(const CTransaction& tx) : nVersion(tx.n
 {
 }
 
+/**
+ * Throws if `zcash_transaction_digests` returned anything but ZCASH_TX_DIGESTS_OK.
+ * An invalid transaction throws std::ios_base::failure, as deserialization errors do.
+ * A Rust panic throws RustPanicError, so the caller cannot mistake it for invalid data.
+ */
+static void CheckTransactionDigests(const char* caller, uint8_t status)
+{
+    switch (status) {
+    case ZCASH_TX_DIGESTS_OK:
+        return;
+    case ZCASH_TX_DIGESTS_PANICKED:
+        throw RustPanicError(strprintf("%s: Rust panic in zcash_transaction_digests", caller));
+    default:
+        throw std::ios_base::failure(strprintf("%s: Invalid transaction format", caller));
+    }
+}
+
 uint256 CMutableTransaction::GetHash() const
 {
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
     ss << *this;
     uint256 hash;
-    if (!zcash_transaction_digests(
-        reinterpret_cast<const unsigned char*>(ss.data()),
-        ss.size(),
-        hash.begin(),
-        nullptr))
-    {
-        throw std::ios_base::failure("CMutableTransaction::GetHash: Invalid transaction format");
-    }
+    CheckTransactionDigests(
+        "CMutableTransaction::GetHash",
+        zcash_transaction_digests(
+            reinterpret_cast<const unsigned char*>(ss.data()),
+            ss.size(),
+            hash.begin(),
+            nullptr));
     return hash;
 }
 
@@ -123,14 +140,13 @@ uint256 CMutableTransaction::GetAuthDigest() const
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
     ss << *this;
     uint256 authDigest;
-    if (!zcash_transaction_digests(
-        reinterpret_cast<const unsigned char*>(ss.data()),
-        ss.size(),
-        nullptr,
-        authDigest.begin()))
-    {
-        throw std::ios_base::failure("CMutableTransaction::GetAuthDigest: Invalid transaction format");
-    }
+    CheckTransactionDigests(
+        "CMutableTransaction::GetAuthDigest",
+        zcash_transaction_digests(
+            reinterpret_cast<const unsigned char*>(ss.data()),
+            ss.size(),
+            nullptr,
+            authDigest.begin()));
     return authDigest;
 }
 
@@ -145,14 +161,13 @@ void CTransaction::UpdateHash() const
     // transaction_ffi.rs). This runs on construction of every CTransaction, so the throw
     // below is how those rules reject a malformed transaction. Do not weaken this throw or
     // skip the reparse on the assumption it is only computing hashes.
-    if (!zcash_transaction_digests(
-        reinterpret_cast<const unsigned char*>(ss.data()),
-        ss.size(),
-        const_cast<uint256*>(&wtxid.hash)->begin(),
-        const_cast<uint256*>(&wtxid.authDigest)->begin()))
-    {
-        throw std::ios_base::failure("CTransaction::UpdateHash: Invalid transaction format");
-    }
+    CheckTransactionDigests(
+        "CTransaction::UpdateHash",
+        zcash_transaction_digests(
+            reinterpret_cast<const unsigned char*>(ss.data()),
+            ss.size(),
+            const_cast<uint256*>(&wtxid.hash)->begin(),
+            const_cast<uint256*>(&wtxid.authDigest)->begin()));
 }
 
 CTransaction::CTransaction() : nVersion(CTransaction::SPROUT_MIN_CURRENT_VERSION),
