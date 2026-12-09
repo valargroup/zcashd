@@ -62,8 +62,9 @@ fn dispatch<S, T>(
         | BranchId::Heartwood
         | BranchId::Canopy => v1(input),
         BranchId::Nu5 | BranchId::Nu6 | BranchId::Nu6_1 | BranchId::Nu6_2 => v2(input),
-        // Listed explicitly so that a new upgrade must choose its node format.
-        BranchId::Nu6_3 | BranchId::Nu7 => v3(input),
+        // Listed explicitly so that a new upgrade must choose its node format. NU8 keeps
+        // the V3 format, as Zakura does (`zakura-chain/src/history_tree.rs`).
+        BranchId::Nu6_3 | BranchId::Nu7 | BranchId::Nu8 => v3(input),
     }
 }
 
@@ -260,5 +261,12 @@ mod tests {
     #[test]
     fn nu7_history_nodes_use_v3() {
         assert_eq!(dispatch(0x7719_0ad9, (), |_| 1, |_| 2, |_| 3), 3);
+    }
+
+    /// NU8 adds no shielded pool either. Zakura starts the NU8 history tree with V3 nodes
+    /// (`zakura-chain/src/history_tree.rs:164,263`), so zcashd-compat must too.
+    #[test]
+    fn nu8_history_nodes_use_v3() {
+        assert_eq!(dispatch(0x42e1_3092, (), |_| 1, |_| 2, |_| 3), 3);
     }
 }
