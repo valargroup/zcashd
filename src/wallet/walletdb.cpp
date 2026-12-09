@@ -882,8 +882,13 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
 
             auto ua = libzcash::UnifiedAddress::Parse(Params(), rawUa);
             if (!ua.has_value()) {
-                strErr = "Error in wallet database: non-UnifiedAddress in recipientmapping";
-                return false;
+                // Common refuses a Revision 0 address that holds typecode 0x04, which
+                // Common 2.2.0 kept as an unknown receiver (D-18). The mapping only
+                // names the address a payment was sent to, and the transaction stays,
+                // so the wallet skips the mapping without a load error.
+                LogPrintf("LoadWallet: skipping recipientmapping for %s: Unified Address does not parse\n",
+                    txid.GetHex());
+                return true;
             }
 
             auto recipientReceiver = libzcash::RecipientAddressToReceiver(recipient);
