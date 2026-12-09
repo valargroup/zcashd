@@ -1263,13 +1263,25 @@ bool ContextualCheckTransaction(
             REJECT_INVALID, "bad-tx-v4-after-nu7");
     }
 
+    // ZIP 248: v7 transactions are valid from NU8. Their decoder (Common's
+    // `Transaction::read`) already rejected a v7 transaction whose consensus branch ID is not
+    // NU8's, so a decoded v7 transaction reaches this check only before NU8 or with NU8's
+    // branch ID.
+    if (tx.IsV7() && !nu8Active) {
+        return state.DoS(
+            dosLevelPotentiallyRelaxing,
+            error("ContextualCheckTransaction(): v7 transactions are invalid before NU8"),
+            REJECT_INVALID, "bad-tx-v7-before-nu8");
+    }
+
     // Rules that apply to NU5 or later:
     if (nu5Active) {
         // Reject transactions with invalid version group id
         if (!futureActive) {
             if (!(tx.nVersionGroupId == SAPLING_VERSION_GROUP_ID ||
                   tx.nVersionGroupId == ZIP225_VERSION_GROUP_ID ||
-                  (nu6point3Active && tx.nVersionGroupId == V6_VERSION_GROUP_ID))) {
+                  (nu6point3Active && tx.nVersionGroupId == V6_VERSION_GROUP_ID) ||
+                  (nu8Active && tx.IsV7()))) {
                 return state.DoS(
                     dosLevelPotentiallyRelaxing,
                     error("ContextualCheckTransaction(): invalid NU5 tx version"),
@@ -1335,6 +1347,17 @@ bool ContextualCheckTransaction(
                     error("ContextualCheckTransaction(): Sprout JoinSplits not allowed in ZIP225 transactions"),
                     REJECT_INVALID, "bad-tx-has-joinsplits");
             }
+        }
+
+        // The v7 decoder accepts only version 7 with V7_VERSION_GROUP_ID, and only NU8's
+        // consensus branch ID. The branch ID must also be the current one, as for v5 and v6.
+        if (tx.IsV7() && tx.GetConsensusBranchId() != consensusBranchId) {
+            return state.DoS(
+                dosLevelPotentiallyRelaxing,
+                error(
+                    "ContextualCheckTransaction(): transaction's consensus branch id (%08x) does not match the current consensus branch (%08x)",
+                    tx.GetConsensusBranchId().value_or(0), consensusBranchId),
+                REJECT_INVALID, "bad-tx-consensus-branch-id-mismatch");
         }
 
         // Reject transactions with invalid version
@@ -1563,6 +1586,9 @@ bool ContextualCheckTransaction(
             case V6_VERSION_GROUP_ID:
                 // Allow V6 transactions while futureActive
                 break;
+            case V7_VERSION_GROUP_ID:
+                // Allow V7 transactions while futureActive
+                break;
             default:
                 return state.DoS(
                     dosLevelPotentiallyRelaxing,
@@ -1753,6 +1779,7 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
                 tx.nVersionGroupId != SAPLING_VERSION_GROUP_ID &&
                 tx.nVersionGroupId != ZIP225_VERSION_GROUP_ID &&
                 tx.nVersionGroupId != V6_VERSION_GROUP_ID &&
+                tx.nVersionGroupId != V7_VERSION_GROUP_ID &&
                 tx.nVersionGroupId != ZFUTURE_VERSION_GROUP_ID) {
             return state.DoS(100, error("CheckTransaction(): unknown tx version group id"),
                     REJECT_INVALID, "bad-tx-version-group-id");
