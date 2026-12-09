@@ -57,6 +57,7 @@ mod streams;
 mod transaction_ffi;
 mod unified_keys_ffi;
 mod wallet;
+mod wallet_pq_keys;
 mod wallet_scanner;
 mod zip339_ffi;
 

@@ -1191,6 +1191,7 @@ dependencies = [
  "zakura-redjubjub",
  "zakura-sapling-crypto",
  "zakura-transparent",
+ "zakura-zcash-script",
  "zcash_encoding",
  "zcash_history",
  "zeroize",
