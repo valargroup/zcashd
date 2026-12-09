@@ -484,6 +484,8 @@ static std::optional<ReceiverType> ReceiverTypeFromString(const std::string& p)
         return ReceiverType::Sapling;
     } else if (p == "orchard") {
         return ReceiverType::Orchard;
+    } else if (p == "pq") {
+        return ReceiverType::PQ;
     } else {
         return std::nullopt;
     }
@@ -936,6 +938,17 @@ UniValue listaddresses(const UniValue& params, bool fHelp)
         // here, we want to use the information in mapUfvkAddressMetadata to report all the unified addresses
         UniValue unified_groups(UniValue::VARR);
         auto hdChain = pwalletMain->GetMnemonicHDChain();
+        // PQ addresses have no unifiedaddrmeta record, so they come from the PQ records.
+        std::set<libzcash::AccountId> pqListed;
+        auto addPqAddresses = [&](libzcash::AccountId account, UniValue& unified_addrs) {
+            for (const auto& [index, ua] : pwalletMain->GetIssuedPqAddresses(account)) {
+                UniValue addrEntry(UniValue::VOBJ);
+                addrEntry.pushKV("diversifier_index", uint64_t(index));
+                addrEntry.pushKV("receiver_types", ReceiverTypesToJSON(ua.GetKnownReceiverTypes()));
+                addrEntry.pushKV("address", keyIO.EncodePaymentAddress(ua));
+                unified_addrs.push_back(addrEntry);
+            }
+        };
         for (const auto& [ufvkid, addrmeta] : pwalletMain->mapUfvkAddressMetadata) {
             auto account = pwalletMain->GetUnifiedAccountId(ufvkid);
             if (account.has_value() && hdChain.has_value()) {
@@ -968,9 +981,28 @@ UniValue listaddresses(const UniValue& params, bool fHelp)
                         addrEntry.pushKV("address", keyIO.EncodePaymentAddress(addr.first));
                         unified_addrs.push_back(addrEntry);
                     }
+                    addPqAddresses(account.value(), unified_addrs);
+                    pqListed.insert(account.value());
                     unified_group.pushKV("addresses", unified_addrs);
                     unified_groups.push_back(unified_group);
                 }
+            }
+        }
+
+        // An account whose only addresses are PQ addresses.
+        if (hdChain.has_value()) {
+            for (const auto& [acctKey, ufvkid] : pwalletMain->mapUnifiedAccountKeys) {
+                if (acctKey.first != hdChain.value().GetSeedFingerprint() || pqListed.count(acctKey.second) > 0) {
+                    continue;
+                }
+                UniValue unified_addrs(UniValue::VARR);
+                addPqAddresses(acctKey.second, unified_addrs);
+                if (unified_addrs.empty()) continue;
+                UniValue unified_group(UniValue::VOBJ);
+                unified_group.pushKV("account", uint64_t(acctKey.second));
+                unified_group.pushKV("seedfp", hdChain.value().GetSeedFingerprint().GetHex());
+                unified_group.pushKV("addresses", unified_addrs);
+                unified_groups.push_back(unified_group);
             }
         }
 
@@ -3291,9 +3323,9 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
 {
     if (!EnsureWalletIsAvailable(fHelp))
         return NullUniValue;
-    if (fHelp || params.size() < 1 || params.size() > 3)
+    if (fHelp || params.size() < 1 || params.size() > 4)
         throw runtime_error(
-            "z_getaddressforaccount account ( [\"receiver_type\", ...] diversifier_index )\n"
+            "z_getaddressforaccount account ( [\"receiver_type\", ...] diversifier_index \"pq_key_mode\" )\n"
             "\nFor the given account number, derives a Unified Address in accordance"
             "\nwith the remaining arguments:\n"
             "\n- If no list of receiver types is given (or the empty list \"[]\"), the best"
@@ -3308,17 +3340,33 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
             "\nsame account and index) will produce the same address with the same list"
             "\nof receiver types. An error will be returned if a different list of receiver"
             "\ntypes is requested.\n"
+            "\nThe \"pq\" receiver type derives a ZIP 333 post-quantum (PQ) transparent key and"
+            "\nreturns a Revision 2 Unified Address that holds its receiver. A PQ address may"
+            "\nalso hold \"orchard\", and never \"p2pkh\" or \"sapling\". The Orchard receiver at the"
+            "\nsame diversifier index joins only if no other address has shown it, so check"
+            "\n\"receiver_types\" in the result. The wallet issues a new PQ receiver only after a"
+            "\npayment to the previous one settles; until then this returns an error. Passing the"
+            "\ndiversifier_index of an issued PQ address shows that address again. Reusing one"
+            "\nPQ address links its payments publicly on the chain.\n"
+            "\nArguments:\n"
+            "1. account            (numeric, required) The account number.\n"
+            "2. receiver_types     (json array of string, optional) The receiver types: \"p2pkh\", \"sapling\","
+            "\n                     \"orchard\" or \"pq\".\n"
+            "3. diversifier_index  (numeric, optional) The diversifier index.\n"
+            "4. pq_key_mode        (string, optional, default=\"regular\") The ZIP 274 key mode, \"regular\" or"
+            "\n                     \"high-volume\", fixed at the account's first PQ address. Only with \"pq\".\n"
             "\nResult:\n"
             "{\n"
             "  \"account\": n,                          (numeric) the specified account number\n"
             "  \"diversifier_index\": n,                (numeric) the index specified or chosen\n"
-            "  \"receiver_types\": [\"orchard\",...]\",   (json array of string) the receiver types that the UA contains (valid values are \"p2pkh\", \"sapling\", \"orchard\")\n"
+            "  \"receiver_types\": [\"orchard\",...]\",   (json array of string) the receiver types that the UA contains (valid values are \"p2pkh\", \"sapling\", \"orchard\", \"pq\")\n"
             "  \"address\"                              (string) The corresponding address\n"
             "}\n"
             "\nExamples:\n"
             + HelpExampleCli("z_getaddressforaccount", "4")
             + HelpExampleCli("z_getaddressforaccount", "4 '[]' 1")
             + HelpExampleCli("z_getaddressforaccount", "4 '[\"p2pkh\",\"sapling\",\"orchard\"]' 1")
+            + HelpExampleCli("z_getaddressforaccount", "4 '[\"pq\",\"orchard\"]'")
             + HelpExampleRpc("z_getaddressforaccount", "4")
         );
 
@@ -3339,7 +3387,7 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
                 throw JSONRPCError(
                         RPC_INVALID_PARAMETER,
                         strprintf(
-                            "%s %s. Arguments must be “p2pkh”, “sapling”, or “orchard”",
+                            "%s %s. Arguments must be “p2pkh”, “sapling”, “orchard”, or “pq”",
                             FormatList(
                                     invalidReceivers,
                                     "and",
@@ -3373,10 +3421,21 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
         j = libzcash::diversifier_index_t(parsed_diversifier_index);
     }
 
+    std::optional<PqKeyMode> pqMode;
+    if (params.size() >= 4 && !params[3].isNull()) {
+        if (receiverTypes.count(ReceiverType::PQ) == 0) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "pq_key_mode applies only to a \"pq\" address.");
+        }
+        pqMode = PqKeyModeFromString(params[3].get_str());
+        if (!pqMode.has_value()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "pq_key_mode must be \"regular\" or \"high-volume\".");
+        }
+    }
+
     EnsureWalletIsUnlocked();
     EnsureWalletIsBackedUp(Params());
 
-    auto res = pwalletMain->GenerateUnifiedAddress(account, receiverTypes, j);
+    auto res = pwalletMain->GenerateUnifiedAddress(account, receiverTypes, j, pqMode);
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("account", (uint64_t)account);
@@ -3387,6 +3446,8 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
             UniValue j;
             j.setNumStr(ArbitraryIntStr(std::vector(addr.second.begin(), addr.second.end())));
             result.pushKV("diversifier_index", j);
+            // A PQ address may leave out a requested Orchard receiver.
+            receiverTypes = addr.first.GetKnownReceiverTypes();
         },
         [&](WalletUAGenerationError err) {
             std::string strErr;
@@ -3413,7 +3474,8 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
                     break;
                 case WalletUAGenerationError::PqIndexNotIssuable:
                     strErr = tfm::format(
-                        "Error: diversifier index %s is not an issuable PQ index.",
+                        "Error: diversifier index %s is not an issued PQ index, and the wallet issues "
+                        "no new PQ receiver at it before a payment to the previous one settles.",
                         params[2].getValStr());
                     break;
                 case WalletUAGenerationError::PqModeMismatch:
@@ -3527,6 +3589,14 @@ UniValue z_listaccounts(const UniValue& params, bool fHelp)
 
             addresses.push_back(addrEntry);
         }
+        if (hdChain.has_value() && acctKey.first == hdChain.value().GetSeedFingerprint()) {
+            for (const auto& [index, ua] : pwalletMain->GetIssuedPqAddresses(acctKey.second)) {
+                UniValue addrEntry(UniValue::VOBJ);
+                addrEntry.pushKV("diversifier_index", uint64_t(index));
+                addrEntry.pushKV("ua", keyIO.EncodePaymentAddress(ua));
+                addresses.push_back(addrEntry);
+            }
+        }
         account.pushKV("addresses", addresses);
 
         ret.push_back(account);
@@ -3615,8 +3685,10 @@ UniValue z_listunifiedreceivers(const UniValue& params, bool fHelp)
             "{\n"
             "  \"TRANSPARENT_TYPE\": \"address\", (string) The legacy transparent address (\"p2pkh\" or \"p2sh\", never both)\n"
             "  \"sapling\": \"address\",          (string) The legacy Sapling address\n"
-            "  \"orchard\": \"address\"           (string) A single-receiver Unified Address containing the Orchard receiver\n"
+            "  \"orchard\": \"address\",          (string) A single-receiver Unified Address containing the Orchard receiver\n"
+            "  \"pq\": \"address\"                (string) The PQ lookup string of the post-quantum transparent receiver\n"
             "}\n"
+            "\nAn address that carries an expiry is refused: the receivers alone never expire.\n"
             "\nExamples:\n"
             + HelpExampleCli("z_listunifiedreceivers", "")
             + HelpExampleRpc("z_listunifiedreceivers", "")
@@ -3631,6 +3703,10 @@ UniValue z_listunifiedreceivers(const UniValue& params, bool fHelp)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Address is not a unified address");
     }
     auto ua = std::get<libzcash::UnifiedAddress>(decoded.value());
+    // Like Zakura, refuse rather than return receivers that never expire.
+    if (ua.GetExpiryHeight().has_value() || ua.GetExpiryTime().has_value()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Unified Address must not carry an expiry");
+    }
 
     UniValue result(UniValue::VOBJ);
     for (const auto& receiver : ua) {
@@ -3649,6 +3725,9 @@ UniValue z_listunifiedreceivers(const UniValue& params, bool fHelp)
             },
             [&](const CKeyID& addr) {
                 result.pushKV("p2pkh", keyIO.EncodePaymentAddress(addr));
+            },
+            [&](const libzcash::PqTransparentReceiver& pq) {
+                result.pushKV("pq", keyIO.EncodePqLookup(pq));
             },
             [](auto rest) {},
         });
