@@ -415,7 +415,12 @@ CNode* ConnectNode(CAddress addrConnect, const char *pszDest)
 
 void MarkSidecarPeer(CNode& node, const std::string& strDest)
 {
-    const std::vector<std::string>& connect = mapMultiArgs["-connect"];
+    // find() rather than operator[], which would insert into the shared map.
+    const auto it = mapMultiArgs.find("-connect");
+    if (it == mapMultiArgs.end()) {
+        return;
+    }
+    const std::vector<std::string>& connect = it->second;
     if (connect.size() != 1 || connect[0].empty() || connect[0] == "0" || connect[0] != strDest) {
         return;
     }
