@@ -1384,7 +1384,7 @@ TEST(ChecktransactionTests, InvalidOrchardShieldedCoinbase) {
     // transaction is a stored fixture, because Common proves Orchard only with the NU6.3
     // circuit (zakura-core/common #553).
     CTransaction tx;
-    ASSERT_TRUE(DecodeHexTx(tx, txdataOrchardDummyCoinbaseNU5));
+    ASSERT_NO_THROW(DecodeHexTx(tx, txdataOrchardDummyCoinbaseNU5));
     EXPECT_TRUE(tx.IsCoinBase());
 
     // Before NU5, v5 transactions are rejected.
@@ -1410,7 +1410,7 @@ TEST(ChecktransactionTests, NU5AcceptsOrchardShieldedCoinbase) {
     // transaction is a stored fixture, because Common proves Orchard only with the NU6.3
     // circuit (zakura-core/common #553).
     CTransaction tx;
-    ASSERT_TRUE(DecodeHexTx(tx, txdataOrchardCoinbaseNU5));
+    ASSERT_NO_THROW(DecodeHexTx(tx, txdataOrchardCoinbaseNU5));
     EXPECT_TRUE(tx.IsCoinBase());
 
     // Write the transaction bytes out so we can modify them to test failure cases.
@@ -1525,7 +1525,7 @@ TEST(ChecktransactionTests, NU5EnforcesOrchardRulesOnShieldedCoinbase) {
     // all-zeroes ovk recovers. The transaction is a stored fixture, because Common proves
     // Orchard only with the NU6.3 circuit (zakura-core/common #553).
     CTransaction tx;
-    ASSERT_TRUE(DecodeHexTx(tx, txdataOrchardCoinbaseWithScriptSigNU5));
+    ASSERT_NO_THROW(DecodeHexTx(tx, txdataOrchardCoinbaseWithScriptSigNU5));
     EXPECT_TRUE(tx.IsCoinBase());
 
     // Write the transaction bytes out so we can modify them to test failure cases.
