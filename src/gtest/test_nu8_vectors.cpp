@@ -1420,3 +1420,39 @@ TEST_F(NU8Vectors, CoinbaseWireHeightConsensus) {
     NU8_VECTORS_NEED("coinbase-1");
     FAIL() << "coinbase-1: mine the (e) coinbases of CoinbaseWireTable and expect bad-cb-height";
 }
+
+// case-24 (tab:sapling-layout): (a) anchorSapling with nSpendsSapling = 0 is a parse error;
+// (c) a v7 coinbase with a Sapling spend is a parse error ([Zcodec]:615); (d) an invalid
+// cv encoding decodes in both decoders, and verification of the spend then fails
+// (nu8-303). (b), two spends with different anchors, has no v7 encoding: v7 carries one
+// anchorSapling for every spend.
+TEST_F(NU8Vectors, SaplingLayoutTable) {
+    // (a) An outputs-only Sapling bundle with an anchor in front of its auth.
+    {
+        auto builder = LegacyBuilder(100000, 0);
+        builder->set_sapling(0, 1, -1000);
+        builder->set_fee(1000);
+        const Bytes valid = Build(builder);
+        ExpectDecodes(valid, "(a) control");
+        Wire w = Wire::Decode(valid);
+        Bytes& auth = w.Get(AUTHS, 2).payload;
+        auth.insert(auth.begin(), 32, 0x00);
+        ExpectParseError(w.Encode(), "(a)");
+    }
+    // (c) A coinbase with the Sapling spend of B3.
+    {
+        Wire spend = Wire::Decode(ShieldedTx());
+        Wire w = Wire::Decode(CoinbaseTx());
+        w.Insert(EFFECTS, spend.Get(EFFECTS, 2));
+        w.Insert(AUTHS, spend.Get(AUTHS, 2));
+        w.Insert(DELTAS, spend.Get(DELTAS, 2));
+        ExpectParseError(w.Encode(), "(c)");
+    }
+    // (d) A cv that is not a point.
+    {
+        Wire w = Wire::Decode(ShieldedTx());
+        Bytes& p = w.Get(EFFECTS, 2).payload;
+        std::fill(p.begin() + 1, p.begin() + 1 + 32, 0xff);
+        ExpectDecodes(w.Encode(), "(d)");
+    }
+}
