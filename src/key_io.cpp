@@ -162,6 +162,9 @@ public:
             GetTypecode,
             GetReceiverLen,
             GetReceiver);
+        if (encoded == nullptr) {
+            return "";
+        }
         // Copy the C-string into C++.
         std::string res(encoded);
         // Free the C-string.

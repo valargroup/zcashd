@@ -145,7 +145,7 @@ impl OrchardBatchValidator {
 #[cfg(test)]
 mod tests {
     use super::{stub, Precomputed, Tx};
-    use crate::ffi_guard::{test_only_arm_panic, test_only_disarm_panic, PANIC_PREFIX};
+    use crate::ffi_guard::{ArmedPanicGuard, PANIC_PREFIX};
 
     #[test]
     fn stubs_return_errors() {
@@ -161,9 +161,8 @@ mod tests {
 
     #[test]
     fn stubs_run_under_the_guard() {
-        test_only_arm_panic("v7::test_stub");
+        let _armed = ArmedPanicGuard::arm("v7::test_stub");
         let err = stub::<()>("v7::test_stub").unwrap_err();
-        test_only_disarm_panic();
         assert!(err.starts_with(PANIC_PREFIX));
     }
 }
