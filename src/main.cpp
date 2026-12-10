@@ -2496,14 +2496,24 @@ static bool AcceptToMemoryPoolUnguarded(
         // Check against previous transactions
         // This is done near the end to help prevent CPU exhaustion denial-of-service attacks.
         std::vector<CTxOut> allPrevOutputs;
+        std::vector<CTxOut> pqPrevOutputs;
         try {
             for (const auto& input : tx.vin) {
                 allPrevOutputs.push_back(view.GetOutputFor(input));
             }
+            for (const auto& pqPrevout : tx.GetPqPrevouts()) {
+                pqPrevOutputs.push_back(view.GetOutputFor(pqPrevout));
+            }
         } catch (const std::runtime_error& e) {
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-input-value-out-of-range");
         }
-        PrecomputedTransactionData txdata(tx, allPrevOutputs);
+        std::optional<PrecomputedTransactionData> txdataOpt;
+        try {
+            txdataOpt.emplace(tx, allPrevOutputs, pqPrevOutputs);
+        } catch (const rust::Error& e) {
+            return state.Error(strprintf("AcceptToMemoryPool(): v7 signature digests: %s", e.what()));
+        }
+        PrecomputedTransactionData& txdata = txdataOpt.value();
         if (!ContextualCheckInputs(tx, state, view, true, STANDARD_SCRIPT_VERIFY_FLAGS, true, txdata, chainparams.GetConsensus(), consensusBranchId))
         {
             return false;
@@ -4232,6 +4242,8 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
         // transactions; this is handled in ZIP 244 by having the coinbase sighash be the
         // txid.
         std::vector<CTxOut> allPrevOutputs;
+        // The coins that the PQ inputs of a v7 transaction spend, in input order.
+        std::vector<CTxOut> pqPrevOutputs;
 
         // Are the shielded spends' requirements met?
         if (!Consensus::CheckTxShieldedInputs(tx, state, view, 100)) {
@@ -4264,7 +4276,8 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
             const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
             for (const COutPoint& pqPrevout : pqPrevouts) {
                 try {
-                    transparentValueDelta -= view.GetOutputFor(pqPrevout).nValue;
+                    pqPrevOutputs.push_back(view.GetOutputFor(pqPrevout));
+                    transparentValueDelta -= pqPrevOutputs.back().nValue;
                 } catch (const std::runtime_error& e) {
                     return state.DoS(100, error("%s: %s", __func__, e.what()),
                         REJECT_INVALID, "bad-txns-input-value-out-of-range");
@@ -4333,7 +4346,14 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                                  REJECT_INVALID, "bad-blk-sigops");
         }
 
-        txdata.emplace_back(tx, allPrevOutputs);
+        // Every block computes the v7 digests. Only the batch validators, which are
+        // absent below the last checkpoint, read the shielded ones.
+        try {
+            txdata.emplace_back(tx, allPrevOutputs, pqPrevOutputs);
+        } catch (const rust::Error& e) {
+            return state.Error(strprintf("%s: v7 signature digests of %s: %s",
+                __func__, tx.GetHash().ToString(), e.what()));
+        }
 
         if (tx.IsCoinBase())
         {
