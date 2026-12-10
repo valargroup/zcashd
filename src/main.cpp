@@ -3675,6 +3675,8 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
     std::vector<CAddressIndexDbEntry> addressIndex;
     std::vector<CAddressUnspentDbEntry> addressUnspentIndex;
     std::vector<CSpentIndexDbEntry> spentIndex;
+    std::vector<CPqAddressIndexDbEntry> pqAddressIndex;
+    std::vector<CPqAddressUnspentDbEntry> pqAddressUnspentIndex;
 
     // undo transactions in reverse order
     for (int i = block.vtx.size() - 1; i >= 0; i--) {
@@ -3700,6 +3702,19 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
                         CAddressUnspentKey(scriptType, addrHash, hash, k),
                         CAddressUnspentValue()));
                 }
+            }
+
+            // Undo the PQ address index rows of the PQ outputs (nu8-338).
+            const std::vector<CTxOut> pqOutputs = tx.GetPqOutputs();
+            for (size_t j = pqOutputs.size(); j-- > 0;) {
+                const CPqLookupKey key = PqLookupKeyOf(pqOutputs[j].scriptPubKey);
+                const uint32_t n = tx.vout.size() + j;
+                pqAddressIndex.push_back(make_pair(
+                    CPqAddressIndexKey(key, pindex->nHeight, i, hash, n, false),
+                    pqOutputs[j].nValue));
+                pqAddressUnspentIndex.push_back(make_pair(
+                    CPqAddressUnspentKey(key, hash, n),
+                    CAddressUnspentValue()));
             }
         }
 
@@ -3734,7 +3749,7 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
                 return DISCONNECT_FAILED;
             }
             // The undo data lists the legacy inputs, then the PQ inputs, so restore the PQ
-            // inputs first. The insight indexes hold no PQ coins (lane rpc-1 adds them).
+            // inputs first. The PQ address index rows follow below.
             for (unsigned int j = pqPrevouts.size(); j-- > 0;) {
                 if (!ApplyTxInUndo(txundo.vprevout[tx.vin.size() + j], view, pqPrevouts[j]))
                     fClean = false;
@@ -3778,6 +3793,32 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
                     spentIndex.push_back(make_pair(
                         CSpentIndexKey(input.prevout.hash, input.prevout.n),
                         CSpentIndexValue()));
+                }
+            }
+
+            // Undo the PQ address index rows of the PQ inputs, and restore the spent coins'
+            // unspent rows, zero-value coins included (nu8-338; zakura #2927). A PQ input's
+            // index follows the legacy inputs.
+            if (fAddressIndex && updateIndices) {
+                for (unsigned int j = pqPrevouts.size(); j-- > 0;) {
+                    const COutPoint& out = pqPrevouts[j];
+                    CTxOut prevout;
+                    int coinHeight;
+                    try {
+                        prevout = view.GetOutputFor(out);
+                        coinHeight = view.AccessCoins(out.hash)->nHeight;
+                    } catch (const std::runtime_error& e) {
+                        error("DisconnectBlock(): %s", e.what());
+                        return DISCONNECT_FAILED;
+                    }
+                    const CPqLookupKey key = PqLookupKeyOf(prevout.scriptPubKey);
+                    assert(MoneyRange(prevout.nValue));
+                    pqAddressIndex.push_back(make_pair(
+                        CPqAddressIndexKey(key, pindex->nHeight, i, hash, tx.vin.size() + j, true),
+                        prevout.nValue * -1));
+                    pqAddressUnspentIndex.push_back(make_pair(
+                        CPqAddressUnspentKey(key, out.hash, out.n),
+                        CAddressUnspentValue(prevout.nValue, CScript(), coinHeight)));
                 }
             }
         }
@@ -3863,6 +3904,14 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
         }
         if (!pblocktree->UpdateAddressUnspentIndex(addressUnspentIndex)) {
             AbortNode(state, "Failed to write address unspent index");
+            return DISCONNECT_FAILED;
+        }
+        if (!pblocktree->ErasePqAddressIndex(pqAddressIndex)) {
+            AbortNode(state, "Failed to delete PQ address index");
+            return DISCONNECT_FAILED;
+        }
+        if (!pblocktree->UpdatePqAddressUnspentIndex(pqAddressUnspentIndex)) {
+            AbortNode(state, "Failed to write PQ address unspent index");
             return DISCONNECT_FAILED;
         }
     }
@@ -4503,6 +4552,8 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     std::vector<CAddressIndexDbEntry> addressIndex;
     std::vector<CAddressUnspentDbEntry> addressUnspentIndex;
     std::vector<CSpentIndexDbEntry> spentIndex;
+    std::vector<CPqAddressIndexDbEntry> pqAddressIndex;
+    std::vector<CPqAddressUnspentDbEntry> pqAddressUnspentIndex;
 
     // Construct the incremental merkle tree at the current
     // block position,
@@ -4687,6 +4738,21 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                 }
             }
 
+            // Record each PQ input's spend under its coin's lookup key, and remove the coin's
+            // unspent row (nu8-338). A PQ input's index follows the legacy inputs.
+            if (fAddressIndex) {
+                for (size_t j = 0; j < pqPrevouts.size(); j++) {
+                    const CTxOut& prevout = view.GetOutputFor(pqPrevouts[j]);
+                    const CPqLookupKey key = PqLookupKeyOf(prevout.scriptPubKey);
+                    pqAddressIndex.push_back(make_pair(
+                        CPqAddressIndexKey(key, pindex->nHeight, i, hash, tx.vin.size() + j, true),
+                        prevout.nValue * -1));
+                    pqAddressUnspentIndex.push_back(make_pair(
+                        CPqAddressUnspentKey(key, pqPrevouts[j].hash, pqPrevouts[j].n),
+                        CAddressUnspentValue()));
+                }
+            }
+
             // Add in sigops done by pay-to-script-hash inputs;
             // this is to prevent a "rogue miner" from creating
             // an incredibly-expensive-to-validate block.
@@ -4803,6 +4869,21 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                         CAddressUnspentKey(scriptType, addrHash, hash, k),
                         CAddressUnspentValue(out.nValue, out.scriptPubKey, pindex->nHeight)));
                 }
+            }
+
+            // Index each PQ output under its lookup key, zero-value outputs included, as
+            // Zakura does (nu8-338; zakura #2915, #2927). A PQ coin has no script, so its
+            // unspent row holds an empty one.
+            const std::vector<CTxOut> pqOutputs = tx.GetPqOutputs();
+            for (size_t j = 0; j < pqOutputs.size(); j++) {
+                const CPqLookupKey key = PqLookupKeyOf(pqOutputs[j].scriptPubKey);
+                const uint32_t n = tx.vout.size() + j;
+                pqAddressIndex.push_back(make_pair(
+                    CPqAddressIndexKey(key, pindex->nHeight, i, hash, n, false),
+                    pqOutputs[j].nValue));
+                pqAddressUnspentIndex.push_back(make_pair(
+                    CPqAddressUnspentKey(key, hash, n),
+                    CAddressUnspentValue(pqOutputs[j].nValue, CScript(), pindex->nHeight)));
             }
         }
 
@@ -5253,6 +5334,12 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
         }
         if (!pblocktree->UpdateAddressUnspentIndex(addressUnspentIndex)) {
             return AbortNode(state, "Failed to write address unspent index");
+        }
+        if (!pblocktree->WritePqAddressIndex(pqAddressIndex)) {
+            return AbortNode(state, "Failed to write PQ address index");
+        }
+        if (!pblocktree->UpdatePqAddressUnspentIndex(pqAddressUnspentIndex)) {
+            return AbortNode(state, "Failed to write PQ address unspent index");
         }
     }
     if (fSpentIndex) {
