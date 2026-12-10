@@ -107,8 +107,9 @@ enum WalletFeature
     // that first writes `pqaccount`, `pqkey` and `pqissued` records, so an older binary
     // refuses the wallet (DB_TOO_NEW) instead of hiding its PQ funds. `-upgradewallet`
     // never sets it; only a PQ derivation does.
-    FEATURE_PQ = CLIENT_VERSION
+    FEATURE_PQ = 6200250
 };
+static_assert(FEATURE_PQ <= CLIENT_VERSION, "FEATURE_PQ must not exceed CLIENT_VERSION");
 
 
 /** A key pool entry */
@@ -1901,8 +1902,9 @@ public:
     //!
     //! If the receiver types include `ReceiverType::PQ`, this issues a ZIP 333 PQ
     //! address instead: a Revision 2 address that holds the PQ receiver of key j, where j
-    //! is the diversifier index, and the Orchard receiver at j only if no address has
-    //! shown it. `pqMode` sets the account's key mode at its first PQ derivation.
+    //! is the diversifier index, and always pairs with the account's Orchard receiver at j
+    //! unless another address at j has already shown Orchard. `pqMode` sets the account's
+    //! key mode at its first PQ derivation.
     WalletUAGenerationResult GenerateUnifiedAddress(
         const libzcash::AccountId& accountId,
         const std::set<libzcash::ReceiverType>& receivers,

@@ -161,6 +161,9 @@ public:
         mode = static_cast<PqKeyMode>(modeByte);
         s.read(reinterpret_cast<char*>(publicKey.data()), publicKey.size());
         ::Unserialize(s, commitment);
+        if (commitment.IsNull()) {
+            throw std::ios_base::failure("Invalid pqkey record: null commitment");
+        }
     }
 };
 
