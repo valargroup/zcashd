@@ -141,7 +141,7 @@ public:
     CScript GetFoundersRewardScriptAtHeight(int height) const;
     std::string GetFoundersRewardAddressAtIndex(int i) const;
     /** Enforce coinbase consensus rule in regtest mode */
-    void SetRegTestCoinbaseMustBeShielded() { consensus.fCoinbaseMustBeShielded = true; }
+    void SetRegTestCoinbaseMustBeShielded(bool mustBeShielded = true) { consensus.fCoinbaseMustBeShielded = mustBeShielded; }
 protected:
     CChainParams() {}
 
