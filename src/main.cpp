@@ -2071,13 +2071,21 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         }
     }
 
-    // Check for duplicate inputs
+    // Check for duplicate inputs, within and across the legacy and PQ inputs, which spend
+    // from one coin set (ZIP 273 "Outpoints and coin kinds"). Common's DuplicatePrevout
+    // rejects the same transactions; this check also keeps UpdateCoins from spending one
+    // coin twice.
     set<COutPoint> vInOutPoints;
     for (const CTxIn& txin : tx.vin)
     {
         if (vInOutPoints.count(txin.prevout))
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputs-duplicate");
         vInOutPoints.insert(txin.prevout);
+    }
+    for (const COutPoint& prevout : tx.GetPqPrevouts())
+    {
+        if (!vInOutPoints.insert(prevout).second)
+            return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputs-duplicate");
     }
 
     // Check for duplicate joinsplit nullifiers in this transaction
