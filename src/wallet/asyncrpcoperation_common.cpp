@@ -267,6 +267,49 @@ void ThrowInputSelectionError(
                 "From NU8, ZIP 219 forbids a transaction with Sapling outputs, change included, "
                 "and inputs from outside the Sapling pool. Send to a receiver in another pool, "
                 "or spend only Sapling notes.");
+        },
+        [](const PqSendError& err) {
+            switch (err) {
+                case PqSendError::BeforeNU8:
+                    throw JSONRPCError(
+                        RPC_INVALID_PARAMETER,
+                        "A transaction with a PQ input or a PQ output needs NU8 to be active at "
+                        "the next block height.");
+                case PqSendError::UnknownScheme:
+                    throw JSONRPCError(
+                        RPC_INVALID_PARAMETER,
+                        "The recipient's PQ receiver names a signature scheme that this wallet "
+                        "does not know.");
+                case PqSendError::PaymentBelowDust:
+                    throw JSONRPCError(
+                        RPC_INVALID_PARAMETER,
+                        strprintf("A payment to a PQ receiver must be at least %d zatoshis.",
+                                  PQ_WALLET_DUST_LIMIT));
+                case PqSendError::CoinbaseToTransparent:
+                    throw JSONRPCError(
+                        RPC_INVALID_PARAMETER,
+                        "PQ coinbase coins may only be sent to shielded recipients.");
+                case PqSendError::UnsupportedPool:
+                    throw JSONRPCError(
+                        RPC_INVALID_PARAMETER,
+                        "A transaction with a PQ input or a PQ output cannot spend Orchard or "
+                        "Ironwood notes or pay an Orchard receiver yet.");
+            }
+        },
+        [](const TransactionTooLargeError& err) {
+            throw JSONRPCError(
+                RPC_INVALID_PARAMETER,
+                strprintf("The transaction would be %d bytes, more than the %d bytes that the "
+                          "mempool admits. Send a smaller amount, or merge coins first.",
+                          err.size, err.limit));
+        },
+        [](const PackageLimitError& err) {
+            throw JSONRPCError(
+                RPC_WALLET_ERROR,
+                strprintf("The transaction would spend unconfirmed coins of a mempool group "
+                          "that already holds %d transactions, the most the mempool admits. "
+                          "Wait for a block, or raise minconf.",
+                          err.transactions));
         }
     });
 }

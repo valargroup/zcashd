@@ -129,6 +129,16 @@ public:
         return recipientPools.count(OutputPool::Orchard) > 0;
     }
 
+    /** Returns true if a payment, change included, goes to a PQ receiver. */
+    bool HasPqRecipient() const {
+        for (const auto& payment : payments) {
+            if (std::holds_alternative<libzcash::PqTransparentReceiver>(payment.address)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     const std::vector<ResolvedPayment>& GetResolvedPayments() const {
         return payments;
     }
@@ -171,6 +181,8 @@ private:
     //       preparation and the time of approval.
     int anchorHeight;
     bool useIronwood;
+    //! Makes the v7 build deterministic; set only by `BuildWalletTransactionForFuzz`.
+    std::optional<std::array<uint8_t, 32>> v7RngSeed;
 
 public:
     TransactionEffects(
@@ -232,6 +244,23 @@ public:
             const CWallet& wallet,
             const CChain& chain,
             const TransactionStrategy& strategy) const;
+
+    /** Seeds the randomness of a v7 build, so one request gives one transaction. */
+    void SetV7RngSeed(const std::array<uint8_t, 32>& seed) {
+        v7RngSeed = seed;
+    }
+
+    /** Returns true if the transaction has a PQ input or a PQ output, so it is v7 (wd-9). */
+    bool HasPqPart() const {
+        return spendable.HasPqInputs() || payments.HasPqRecipient();
+    }
+
+private:
+    /** Builds the v7 transaction through Common's `Builder` (`wallet_v7_builder.rs`). */
+    TransactionBuilderResult BuildV7(
+            const CChainParams& params,
+            const CWallet& wallet,
+            const CChain& chain) const;
 };
 
 enum class AddressResolutionError {
@@ -396,6 +425,38 @@ public:
         actions(actions), limit(limit), ironwood(ironwood) { }
 };
 
+/// Why the wallet refuses a transaction with a PQ part.
+enum class PqSendError {
+    //! NU8 is not active at the next height, so no transaction may have a PQ part.
+    BeforeNU8,
+    //! The PQ receiver names a signature scheme the wallet does not know.
+    UnknownScheme,
+    //! The payment to a PQ receiver is below `PQ_WALLET_DUST_LIMIT` (wd-12).
+    PaymentBelowDust,
+    //! Outside Regtest, a PQ coinbase coin pays only shielded outputs (wd-18).
+    CoinbaseToTransparent,
+    //! The v7 builder spends no Orchard or Ironwood notes and pays no Orchard receiver yet.
+    UnsupportedPool,
+};
+
+/// Error when the transaction would be larger than Zakura's mempool admits (D-14).
+class TransactionTooLargeError {
+public:
+    size_t size;
+    size_t limit;
+
+    TransactionTooLargeError(size_t size, size_t limit): size(size), limit(limit) { }
+};
+
+/// Error when the transaction would join a mempool dependency group that already holds
+/// `WALLET_MAX_PACKAGE_TRANSACTIONS` transactions, which Zakura refuses (D-14).
+class PackageLimitError {
+public:
+    size_t transactions;
+
+    PackageLimitError(size_t transactions): transactions(transactions) { }
+};
+
 /// Error when a transaction from NU8 would have a Sapling output, change included, and an
 /// input from outside the Sapling pool. ZIP 219 "Requirements for wallets and node
 /// software" forbids it even when the Sapling pool balance stays nonnegative.
@@ -415,7 +476,10 @@ typedef std::variant<
     IronwoodUnsupportedError,
     SproutUnsupportedError,
     ExcessShieldedActionsError,
-    Zip219SaplingOutputError> InputSelectionError;
+    Zip219SaplingOutputError,
+    PqSendError,
+    TransactionTooLargeError,
+    PackageLimitError> InputSelectionError;
 
 class InputSelection {
 private:
