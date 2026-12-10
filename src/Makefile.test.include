@@ -95,6 +95,7 @@ BITCOIN_TESTS =\
   test/nu8_coinbase_tests.cpp \
   test/nu8_coins_tests.cpp \
   test/nu8_gate_tests.cpp \
+  test/nu8_mempool_tests.cpp \
   test/nu8_pools_tests.cpp \
   test/nu8_pq_spend.h \
   test/nu8_rules_tests.cpp \
