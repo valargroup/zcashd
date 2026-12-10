@@ -1,4 +1,5 @@
 #include "test/nu8_chain_setup.h"
+#include "test/nu8_pq_spend.h"
 
 #include "coins.h"
 #include "primitives/block.h"
@@ -11,8 +12,9 @@
 
 // Lane coins-1: PQ coins on a regtest chain mined across the NU8 height H. Blocks spend
 // PQ coins in chains, twice, and across reorgs, and DisconnectBlock restores each coin with
-// its kind (decision D-10, representation A). Legacy inputs spend P2SH(OP_TRUE) coins and
-// PQ inputs carry an OP_TRUE scriptSig, which nothing verifies before lane scripts-1.
+// its kind (decision D-10, representation A). Legacy inputs spend P2SH(OP_TRUE) coins. PQ
+// coins commit to the body OP_1, which a PQ input spends by revealing it with no signature
+// (decision sc-3), so these tests stay about coins.
 
 #ifdef ENABLE_MINING
 
@@ -50,9 +52,16 @@ struct Spent {
     CAmount value;
 };
 
+/** The PQ body that any PQ input spends by revealing it. */
+const CScript& OpOneBody()
+{
+    static const CScript script = CScript() << OP_1;
+    return script;
+}
+
 /**
  * A v7 transaction with the NU8 branch ID and no fee. Legacy outputs pay P2SH(OP_TRUE);
- * PQ output j commits to v7_test::pq_commitment(j).
+ * PQ outputs commit to OpOneBody().
  */
 CMutableTransaction V7(
     const std::vector<Spent>& legacyInputs,
@@ -61,7 +70,8 @@ CMutableTransaction V7(
     const std::vector<CAmount>& pqOutputs)
 {
     const auto legacySig = ToBytes(CScript() << ToByteVector(OpTrue()));
-    const auto pqSig = ToBytes(OpTrue());
+    const auto pqSig = ToBytes(nu8_pq::InputScript({}, OpOneBody()));
+    const auto pqCommitment = nu8_pq::CommitmentTo(OpOneBody());
     const auto p2sh = ToBytes(P2shOpTrue());
 
     auto builder = v7_test::new_builder();
@@ -77,8 +87,8 @@ CMutableTransaction V7(
     for (CAmount value : legacyOutputs) {
         builder->add_legacy_output(value, {p2sh.data(), p2sh.size()});
     }
-    for (size_t j = 0; j < pqOutputs.size(); j++) {
-        builder->add_pq_output(pqOutputs[j], v7_test::pq_commitment(j));
+    for (CAmount value : pqOutputs) {
+        builder->add_pq_output(value, pqCommitment);
     }
 
     const auto bytes = builder->build();

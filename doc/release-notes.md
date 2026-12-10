@@ -51,6 +51,67 @@ The sidecar now fetches headers through its peer's tip after block announcements
 arrive while a header request is pending. Out-of-order announcements could
 previously leave it one or more blocks behind until another block was announced.
 
+NU8 consensus support on Testnet
+--------------------------------
+
+This release adds consensus support for the NU8 network upgrade (the ZIP 280
+set, consensus branch ID `0x42e13092`). NU8 activates on Testnet at height
+4,726,000, the height in Zakura (zakura-core/zakura #2956) and in Zakura's
+Common (zakura-core/common #853). Earlier sidecars cannot follow Testnet past
+that height: at 4,726,000 Zakura disconnects a sidecar that does not support
+NU8, and that sidecar stalls. Upgrade before Testnet reaches 4,726,000, and run
+this release behind a Zakura version that activates NU8 on Testnet. Mainnet has
+no NU8 height.
+
+The protocol version is now 170200, the NU8 Testnet version that ZIP 280
+assigns and that Zakura advertises.
+
+From NU8:
+
+- **v7 transactions (ZIP 248).** Blocks may contain v7 transactions, which
+  carry their value balances as value pool deltas. v5 and v6 transactions
+  stay valid and must commit to the NU8 branch ID.
+- **Post-quantum transparent outputs (ZIP 273, ZIP 274).** v7 transactions
+  may create and spend PQ outputs, which Bonsai signatures authorize.
+- **Explicit fees (ZIP 2002).** A v7 transaction states its fee as a value
+  pool delta.
+- **NSM removals (ZIP 233).** A v7 transaction may remove value from
+  circulation into the Network Sustainability Mechanism balance.
+- **No new Sapling value (ZIP 219).** No transaction may move value into the
+  Sapling pool, and a coinbase may not create Sapling outputs. Sapling funds
+  can still be spent out of the pool.
+- **Dev fund lockbox (ZIP 1018).** From NU8 the grants funding stream pays the
+  FDLDF lockbox instead of its addresses.
+
+Deployment conditions: ZIP 273 makes NU8 deployment depend on an independent
+security review of the Bonsai signature scheme, and ZIP 274 makes it depend on
+the outcome of an external audit. Neither had published a result when this
+release was prepared. NU8 activates on Testnet without them; a Mainnet NU8
+height waits for both.
+
+Wallet changes from NU8:
+
+- The wallet refuses a transaction that moves value into Sapling from another
+  pool (ZIP 219). This covers `z_sendmany`, and `z_shieldcoinbase` and
+  `z_mergetoaddress` to a Sapling address.
+- When a transaction spends from another pool, the wallet does not send change
+  to Sapling. It sends change to a transparent address if the privacy policy
+  allows revealing recipients, and otherwise refuses the transaction.
+- `z_getaddressforaccount` leaves the Sapling receiver out of new unified
+  addresses by default.
+
+Known limits of this release, which a later release addresses:
+
+- The wallet cannot hold, receive or spend PQ funds, and it does not build v7
+  transactions. `signrawtransaction` refuses v7 transactions.
+- The mempool refuses v7 transactions as non-standard. The node still
+  validates them in blocks.
+- `gettxout` and the insight address and spent indexes do not cover PQ
+  outputs.
+- Before NU6.3, `z_shieldcoinbase` to an Orchard-only unified address fails
+  with a misleading `AllowRevealedRecipients` error instead of saying that
+  Orchard needs NU6.3.
+
 NU7 consensus support
 ---------------------
 
@@ -341,6 +402,11 @@ inbound to zcashd.
 
 After publishing this sidecar release, update Zakura's pinned compatibility
 manifest and installer checksums to this build.
+
+Configured Testnet options (testing only)
+-----------------------------------------
+
+With `-testnet`, the new `-testnetmagic=<8 hex digits>` option joins a private fork of Testnet, such as a Zakura configured Testnet, and enables `-nuparams` and `-allowunshieldedcoinbase` on Testnet; without `-testnetmagic`, zcashd refuses both. The fork writes its magic into `testnet3` block files, so give it a `-datadir` of its own.
 
 Compatibility support policy
 ----------------------------

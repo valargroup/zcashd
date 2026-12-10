@@ -610,18 +610,10 @@ version = "1.0.9"
 criteria = "safe-to-deploy"
 
 [[exemptions.secp256k1]]
-version = "0.29.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.secp256k1]]
 version = "0.33.1"
 criteria = "safe-to-deploy"
 suggest = false
 notes = "Introduced by the move to the Common rev Zakura pins (38ce631413); retain this exact-version exemption pending dedicated review."
-
-[[exemptions.secp256k1-sys]]
-version = "0.10.1"
-criteria = "safe-to-deploy"
 
 [[exemptions.secp256k1-sys]]
 version = "0.14.1"
