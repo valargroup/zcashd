@@ -8,8 +8,10 @@
 #include "coins.h"
 #include "key_io.h"
 #include "primitives/block.h"
+#include "rpc/server.h"
 #include "script/standard.h"
 #include "streams.h"
+#include "test/test_util.h"
 #include "txdb.h"
 #include "txmempool.h"
 
@@ -575,6 +577,22 @@ BOOST_AUTO_TEST_CASE(fdldf_pool_tracks_deposits)
         BOOST_CHECK_EQUAL(after.transparent - before.transparent, consensus.GetBlockSubsidy(height) - deposit);
     }
     BOOST_CHECK(expected > 0);
+
+    // getblock and getblockchaininfo report the pool under the id "fdldf", as Zakura does.
+    auto fdldfPool = [](const UniValue& result) {
+        const UniValue& pools = find_value(result, "valuePools");
+        for (size_t i = 0; i < pools.size(); i++) {
+            if (find_value(pools[i], "id").get_str() == "fdldf") return pools[i];
+        }
+        BOOST_FAIL("no fdldf value pool");
+        return UniValue();
+    };
+    const CBlockIndex* last = chainActive[A + 14];
+    const UniValue block = fdldfPool(CallRPC("getblock " + last->GetBlockHash().GetHex() + " 1"));
+    BOOST_CHECK_EQUAL(find_value(block, "chainValueZat").get_int64(), last->nChainFdldfValue.value());
+    BOOST_CHECK_EQUAL(find_value(block, "valueDeltaZat").get_int64(), consensus.GetBlockSubsidy(A + 14) * 8 / 100);
+    const UniValue tip = fdldfPool(CallRPC("getblockchaininfo"));
+    BOOST_CHECK_EQUAL(find_value(tip, "chainValueZat").get_int64(), expected);
 }
 
 // case-133 (nu8-8, nu8-143, nu8-177): chain A holds H - 1, H and H + 1, with a PQ coin, an
