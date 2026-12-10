@@ -383,25 +383,29 @@ BOOST_AUTO_TEST_CASE(failed_block_does_not_stop_reload)
 
 BOOST_AUTO_TEST_CASE(mempool_refuses_what_zakura_would_reject)
 {
-    // Zakura may be up to RELAY_HEIGHT_MARGIN blocks ahead, so from next height
-    // NU7_HEIGHT - 3 a transaction committing to NU6.3 could reach Zakura after it has
-    // activated NU7. (Without an expiry, it is not refused as expiring soon.)
-    MineTo(NU7_HEIGHT - 5);
+    // As in Zakura, the mempool checks a transaction for the next block only (decision
+    // D-14): a transaction committing to NU6.3 is accepted while the next block is before
+    // NU7. (Without an expiry, its expiry is not capped at NU7_HEIGHT - 1.)
+    MineTo(NU7_HEIGHT - 2);
     BOOST_CHECK(Submit(FeeTransaction(1, FEE, 0)) == std::nullopt);
     MineBlock();
-    BOOST_CHECK(Submit(FeeTransaction(2, FEE, 0)) == std::string("tx-invalid-at-relay-height"));
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_CHECK(!AcceptToMemoryPool(Params(), mempool, state, CTransaction(FeeTransaction(2, FEE, 0)), false, nullptr));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-tx-consensus-branch-id-mismatch");
+    }
 
-    // From NU7, transactions committing to NU7 are accepted again.
+    // From NU7, transactions committing to NU7 are accepted.
     MineTo(NU7_HEIGHT);
     BOOST_CHECK(Submit(FeeTransaction(3, FEE)) == std::nullopt);
 }
 
 BOOST_AUTO_TEST_CASE(mempool_drops_what_zakura_would_reject)
 {
-    // With the next block at NU7_HEIGHT - 4 a transaction committing to NU6.3 is still
-    // valid at the relay height, NU7_HEIGHT - 1. Assemble that block before submitting the
-    // transaction, so it stays in the mempool.
-    MineTo(NU7_HEIGHT - 5);
+    // With the next block at NU7_HEIGHT - 1 a transaction committing to NU6.3 is valid.
+    // Assemble that block before submitting the transaction, so it stays in the mempool.
+    MineTo(NU7_HEIGHT - 2);
     auto tmpl = TemplateWithCoinbaseDelta(0);
     const CTransaction tx(FeeTransaction(1, FEE, 0));
     BOOST_REQUIRE(Submit(CMutableTransaction(tx)) == std::nullopt);
@@ -409,8 +413,8 @@ BOOST_AUTO_TEST_CASE(mempool_drops_what_zakura_would_reject)
     Announce(*peer, tx);
     BOOST_CHECK(ServesTx(*peer, tx));
 
-    // Once the block raises the relay height to NU7, Zakura could reject the transaction,
-    // so the mempool drops it and a getdata for it gets notfound.
+    // Once the next block is NU7's, Zakura resets its mempool for NU7, so the mempool drops
+    // the transaction and a getdata for it gets notfound.
     CBlock& block = tmpl->block;
     Solve(block);
     CValidationState state;
@@ -419,9 +423,8 @@ BOOST_AUTO_TEST_CASE(mempool_drops_what_zakura_would_reject)
     BOOST_CHECK(!mempool.exists(tx.GetHash()));
     BOOST_CHECK(!ServesTx(*peer, tx));
 
-    // Invalidating the block lowers the relay height again (the invalid best header it
-    // leaves behind is not Zakura's), so the mempool readmits the transaction and serves it
-    // to a peer it is announced to.
+    // Invalidating the block moves the next block before NU7 again, so the mempool
+    // readmits the transaction and serves it to a peer it is announced to.
     {
         LOCK(cs_main);
         CValidationState invalidState;
@@ -433,15 +436,14 @@ BOOST_AUTO_TEST_CASE(mempool_drops_what_zakura_would_reject)
     BOOST_CHECK(ServesTx(*otherPeer, tx));
 }
 
-BOOST_AUTO_TEST_CASE(best_header_drops_what_zakura_would_reject)
+BOOST_AUTO_TEST_CASE(best_header_keeps_what_zakura_keeps)
 {
-    MineTo(NU7_HEIGHT - 5);
+    MineTo(NU7_HEIGHT - 2);
     const CTransaction tx(FeeTransaction(1, FEE, 0));
     BOOST_REQUIRE(Submit(CMutableTransaction(tx)) == std::nullopt);
 
-    // Zakura's header for NU7_HEIGHT - 4 raises the relay height RELAY_HEIGHT_MARGIN blocks
-    // past its next block, to NU7, before the block arrives, even when a later header in
-    // the same message is rejected.
+    // A header for NU7_HEIGHT - 1 moves neither the tip nor the next block, so the mempool
+    // keeps the transaction, as Zakura does.
     CBlock block;
     block.nVersion = CBlockHeader::CURRENT_VERSION;
     block.hashPrevBlock = chainActive.Tip()->GetBlockHash();
@@ -449,9 +451,7 @@ BOOST_AUTO_TEST_CASE(best_header_drops_what_zakura_would_reject)
     block.nTime = chainActive.Tip()->nTime + 1;
     block.nBits = chainActive.Tip()->nBits;
     Solve(block);
-    CBlockHeader stray = block.GetBlockHeader();
-    stray.hashPrevBlock = uint256();
-    const std::vector<CBlockHeader> headers{block.GetBlockHeader(), stray};
+    const std::vector<CBlockHeader> headers{block.GetBlockHeader()};
 
     auto peer = MakePeer(0xa0b0c003);
     CDataStream payload(SER_NETWORK, PROTOCOL_VERSION);
@@ -462,16 +462,16 @@ BOOST_AUTO_TEST_CASE(best_header_drops_what_zakura_would_reject)
     }
     ReceiveRawMessage(*peer, "headers", payload);
     ProcessMessages(Params(), peer.get());
-    BOOST_REQUIRE_EQUAL(pindexBestHeader->nHeight, NU7_HEIGHT - 4);
-    BOOST_CHECK_EQUAL(chainActive.Height(), NU7_HEIGHT - 5);
-    BOOST_CHECK(!mempool.exists(tx.GetHash()));
+    BOOST_REQUIRE_EQUAL(pindexBestHeader->nHeight, NU7_HEIGHT - 1);
+    BOOST_CHECK_EQUAL(chainActive.Height(), NU7_HEIGHT - 2);
+    BOOST_CHECK(mempool.exists(tx.GetHash()));
 }
 
 BOOST_AUTO_TEST_CASE(relay_map_checks_the_branch)
 {
-    // A transaction the mempool lost some other way before the relay height reached NU7 is
+    // A transaction the mempool lost some other way before the next block reached NU7 is
     // still in the relay map, but getdata no longer serves it.
-    MineTo(NU7_HEIGHT - 5);
+    MineTo(NU7_HEIGHT - 2);
     auto tmpl = TemplateWithCoinbaseDelta(0);
     const CTransaction tx(FeeTransaction(1, FEE, 0));
     BOOST_REQUIRE(Submit(CMutableTransaction(tx)) == std::nullopt);
