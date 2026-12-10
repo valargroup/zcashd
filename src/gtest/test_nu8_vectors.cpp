@@ -1879,3 +1879,51 @@ TEST(NU8VectorsLink, ServiceBitsOfZakura) {
     NU8_VECTORS_NEED("link-1");
     FAIL() << "link-1: accept the sidecar's version message with NODE_NETWORK and with bits 24, 25 and 26";
 }
+
+// ---------------------------------------------------------------------------------------
+// Small stacks.
+
+namespace {
+
+/** Runs `job` on a new thread with a stack of `stackSize` bytes, and waits for it. */
+void RunOnStack(size_t stackSize, std::function<void()> job)
+{
+    pthread_attr_t attr;
+    ASSERT_EQ(pthread_attr_init(&attr), 0);
+    ASSERT_EQ(pthread_attr_setstacksize(&attr, stackSize), 0);
+    pthread_t thread;
+    auto run = [](void* arg) -> void* {
+        (*static_cast<std::function<void()>*>(arg))();
+        return nullptr;
+    };
+    ASSERT_EQ(pthread_create(&thread, &attr, run, &job), 0);
+    ASSERT_EQ(pthread_join(thread, nullptr), 0);
+    pthread_attr_destroy(&attr);
+}
+
+} // namespace
+
+// case-179 (tab:small-stack): decoding, re-encoding and digesting each [TV] vector and B3
+// does not overflow a 256 KiB stack. The script-check threads use the default stack;
+// 256 KiB is below it. The script and Bonsai jobs join this table with scripts-1.
+TEST_F(NU8Vectors, SmallStackDecode) {
+    std::vector<Bytes> inputs{ShieldedTx(), CoinbaseTx()};
+    for (const auto& v : PqVectors()) inputs.push_back(v.tx);
+    for (const auto& tx : inputs) {
+        std::optional<std::string> txid;
+        RunOnStack(256 * 1024, [&]() {
+            auto parsed = ParseTx(tx);
+            if (parsed.tx) {
+                txid = parsed.tx->GetHash().GetHex();
+            }
+        });
+        EXPECT_TRUE(txid.has_value());
+    }
+}
+
+// case-179: v7 legacy CHECKMULTISIG with 20 keys, Bonsai verify and PQ bodies at the
+// operation and stack limits, on a 256 KiB stack.
+TEST_F(NU8Vectors, SmallStackScripts) {
+    NU8_VECTORS_NEED("scripts-1");
+    FAIL() << "scripts-1: run the case-179 script jobs through RunOnStack(256 * 1024, ...)";
+}
