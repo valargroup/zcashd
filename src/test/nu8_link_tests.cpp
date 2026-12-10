@@ -261,7 +261,77 @@ struct MockTimeGuard {
     ~MockTimeGuard() { SystemClock::SetGlobal(); }
 
     void Set(int64_t nTime) { FixedClock::Instance()->Set(std::chrono::seconds(nTime)); }
+
+    void Advance(int64_t seconds) { Set(GetTime() + seconds); }
 };
+
+/** The number of queued messages to `node` with command `command`. */
+size_t CountOutbound(CNode& node, const std::string& command)
+{
+    size_t count = 0;
+    LOCK(node.cs_vSend);
+    for (const CSerializeData& msg : node.vSendMsg) {
+        CDataStream ss(msg, SER_NETWORK, PROTOCOL_VERSION);
+        CMessageHeader hdr(Params().MessageStart());
+        ss >> hdr;
+        count += hdr.GetCommand() == command;
+    }
+    return count;
+}
+
+/** How a liveness timeout left a peer: whether it was disconnected, and the requests sent. */
+struct TimeoutOutcome {
+    bool disconnected;
+    size_t getheaders;
+    size_t getdata;
+};
+
+/**
+ * A peer dialled as `dest` never answers getheaders. Runs SendMessages through
+ * MAX_HEADERS_SYNC_RETRIES + 1 response timeouts.
+ */
+TimeoutOutcome HeadersTimeout(const std::string& dest)
+{
+    MockTimeGuard clock;
+    auto peer = MakePeer(0xa0b0c001, dest);
+    BOOST_REQUIRE(SendMessages(Params().GetConsensus(), peer.get()));
+    BOOST_REQUIRE_EQUAL(CountOutbound(*peer, "getheaders"), 1u);
+    for (int i = 0; i <= MAX_HEADERS_SYNC_RETRIES && !peer->fDisconnect; i++) {
+        clock.Advance(HEADERS_RESPONSE_TIMEOUT + 1);
+        SendMessages(Params().GetConsensus(), peer.get());
+    }
+    return {peer->fDisconnect, CountOutbound(*peer, "getheaders"), CountOutbound(*peer, "getdata")};
+}
+
+/**
+ * A peer dialled as `dest` announces the header of the next block and never sends the
+ * block. With `stall`, the peer is marked as stalling block download before the block
+ * download timeout; otherwise the block download timeout passes.
+ */
+TimeoutOutcome BlockTimeout(const std::string& dest, bool stall)
+{
+    MockTimeGuard clock;
+    const CBlock block = NextBlock();
+    auto peer = MakePeer(0xa0b0c001, dest);
+    CDataStream payload(SER_NETWORK, PROTOCOL_VERSION);
+    WriteCompactSize(payload, 1);
+    payload << block.GetBlockHeader();
+    WriteCompactSize(payload, 0);
+    ReceiveRawMessage(*peer, "headers", payload);
+    Process(*peer);
+    BOOST_REQUIRE_EQUAL(CountOutbound(*peer, "getdata"), 1u);
+
+    if (stall) {
+        TestSetStallingSince(peer->GetId(), GetTimeMicros() - 1000000 * (BLOCK_STALLING_TIMEOUT + 1));
+    } else {
+        // With nothing else in flight, `GetBlockTimeout` gives the block two target spacings.
+        clock.Advance(2 * Params().GetConsensus().PoWTargetSpacing(1) + 1);
+    }
+    SendMessages(Params().GetConsensus(), peer.get());
+    // The re-request restarts the timers, so the next round sends nothing new.
+    SendMessages(Params().GetConsensus(), peer.get());
+    return {peer->fDisconnect, CountOutbound(*peer, "getheaders"), CountOutbound(*peer, "getdata")};
+}
 
 const CScript& OpTrue()
 {
@@ -523,6 +593,48 @@ BOOST_AUTO_TEST_CASE(trailing_bytes_after_tx_and_block)
 }
 
 #ifdef ENABLE_MINING
+BOOST_AUTO_TEST_CASE(sidecar_survives_headers_timeout)
+{
+    // The sidecar peer that never answers getheaders stays connected. zcashd-compat keeps
+    // re-sending getheaders past MAX_HEADERS_SYNC_RETRIES instead of reconnecting.
+    const auto outcome = HeadersTimeout(SIDECAR);
+    BOOST_CHECK(!outcome.disconnected);
+    BOOST_CHECK_EQUAL(outcome.getheaders, size_t(MAX_HEADERS_SYNC_RETRIES + 2));
+}
+
+BOOST_AUTO_TEST_CASE(sidecar_survives_block_download_timeout)
+{
+    // After the block download timeout the sidecar peer stays connected, and zcashd-compat
+    // requests the block from it again.
+    const auto outcome = BlockTimeout(SIDECAR, false);
+    BOOST_CHECK(!outcome.disconnected);
+    BOOST_CHECK_EQUAL(outcome.getdata, 2u);
+}
+
+BOOST_AUTO_TEST_CASE(sidecar_survives_stalling)
+{
+    // A sidecar peer that stalls block download stays connected, and zcashd-compat
+    // requests its blocks in flight from it again.
+    const auto outcome = BlockTimeout(SIDECAR, true);
+    BOOST_CHECK(!outcome.disconnected);
+    BOOST_CHECK_EQUAL(outcome.getdata, 2u);
+}
+
+BOOST_AUTO_TEST_CASE(other_peers_are_still_dropped_on_timeouts)
+{
+    // Every peer that is not the sidecar is still disconnected for each liveness timeout,
+    // without a new request.
+    const std::string other = "other.test:18344";
+    const auto headers = HeadersTimeout(other);
+    BOOST_CHECK(headers.disconnected);
+    BOOST_CHECK_EQUAL(headers.getheaders, size_t(MAX_HEADERS_SYNC_RETRIES + 1));
+    for (bool stall : {false, true}) {
+        const auto outcome = BlockTimeout(other, stall);
+        BOOST_CHECK(outcome.disconnected);
+        BOOST_CHECK_EQUAL(outcome.getdata, 1u);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(time_too_new_block_is_fetched_again)
 {
     // case-174: a block whose time is too far ahead of the local clock is rejected but not
