@@ -221,8 +221,8 @@ std::optional<std::string> ParseNetworkUpgradeParam(
  * Applies the test-only configured-Testnet options to the Testnet parameters, as Zakura
  * builds a configured Testnet (zakura-chain parameters/network/testnet.rs):
  *
- * - -testnetmagic=<8 hex digits> replaces the network magic. It may not be the Mainnet
- *   or Regtest magic.
+ * - -testnetmagic=<8 hex digits> replaces the network magic. It may not be the Mainnet,
+ *   public Testnet or Regtest magic.
  * - -nuparams=<hexBranchId>:<height> overlays activation heights on the public Testnet
  *   heights. Heights must be positive and keep the upgrades in order.
  * - -allowunshieldedcoinbase lets coinbase outputs be spent to transparent outputs.

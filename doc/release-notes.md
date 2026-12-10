@@ -345,7 +345,7 @@ manifest and installer checksums to this build.
 Configured Testnet options (testing only)
 -----------------------------------------
 
-With `-testnet`, the new `-testnetmagic=<8 hex digits>` option joins a private fork of Testnet, such as a Zakura configured Testnet, and enables `-nuparams` and `-allowunshieldedcoinbase` on Testnet; without `-testnetmagic`, zcashd refuses both.
+With `-testnet`, the new `-testnetmagic=<8 hex digits>` option joins a private fork of Testnet, such as a Zakura configured Testnet, and enables `-nuparams` and `-allowunshieldedcoinbase` on Testnet; without `-testnetmagic`, zcashd refuses both. The fork writes its magic into `testnet3` block files, so give it a `-datadir` of its own.
 
 Compatibility support policy
 ----------------------------

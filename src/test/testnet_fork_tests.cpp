@@ -86,6 +86,8 @@ BOOST_AUTO_TEST_CASE(testnetmagic_applied)
     // Zakura reserves the Mainnet and Regtest magics, and the magic must be 4 bytes.
     CheckError(Configure({"-testnetmagic=24e92764"}), "may not be the main network magic");
     CheckError(Configure({"-testnetmagic=aae83f5f"}), "may not be the regtest network magic");
+    // zcashd also reserves the public Testnet magic, so the guard cannot be bypassed.
+    CheckError(Configure({"-testnetmagic=fa1af9bf", "-allowunshieldedcoinbase"}), "may not be the test network magic");
     CheckError(Configure({"-testnetmagic=6e5000"}), "must be 8 hex digits");
     CheckError(Configure({"-testnetmagic=6e50000z"}), "must be 8 hex digits");
 }
@@ -133,6 +135,10 @@ BOOST_AUTO_TEST_CASE(testnet_nuparams_checks)
     CheckError(Configure({magic, "-nuparams=42e13092:4000000"}), "must activate after");
     CheckError(Configure({magic, "-nuparams=" + HexInt(NetworkUpgradeInfo[Consensus::UPGRADE_ZFUTURE].nBranchId) + ":5000000"}),
         "cannot be scheduled on Testnet");
+
+    // Moving NU6 past the end of a fixed funding stream is an error, not an abort.
+    CheckError(Configure({magic, "-nuparams=" + HexInt(NetworkUpgradeInfo[Consensus::UPGRADE_NU6].nBranchId) + ":3400000"}),
+        "unsupported upgrade schedule");
 
     // Moving NU7 with NU8 is allowed.
     BOOST_REQUIRE(!Configure({magic, "-nuparams=" + HexInt(NetworkUpgradeInfo[Consensus::UPGRADE_NU7].nBranchId) + ":4500001",

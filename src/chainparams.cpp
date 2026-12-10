@@ -541,8 +541,11 @@ public:
     /**
      * nu7ActivationHeight overrides the NU7 activation height (for tests).
      * upgradeOverrides sets the activation heights of a configured Testnet
-     * (-testnetmagic with -nuparams). Every height-dependent value below is derived
-     * after the overrides apply, as in Zakura's configured Testnet.
+     * (-testnetmagic with -nuparams). The values below that derive from activation
+     * heights, such as the NU7 funding stream ends, use the overridden heights, as in
+     * Zakura's configured Testnet. Fixed values stay fixed: the funding stream heights
+     * and address counts before NU7, the NSM initial balance and the chain supply
+     * checkpoint.
      */
     explicit CTestNetParams(
         std::optional<int> nu7ActivationHeight = std::nullopt,
@@ -1306,7 +1309,10 @@ std::optional<std::string> ConfigureTestnetFromArgs()
     CMessageHeader::MessageStartChars magic;
     std::copy(magicBytes.begin(), magicBytes.end(), magic);
     // Zakura reserves the Mainnet and Regtest magics (ParametersBuilder::with_network_magic).
-    for (const CChainParams* reserved : {(const CChainParams*)&mainParams, (const CChainParams*)&regTestParams}) {
+    // zcashd also reserves the public Testnet magic, so these options never change the
+    // rules of a node on the public Testnet.
+    const CTestNetParams publicTestnet;
+    for (const CChainParams* reserved : {(const CChainParams*)&mainParams, (const CChainParams*)&publicTestnet, (const CChainParams*)&regTestParams}) {
         if (memcmp(magic, reserved->MessageStart(), CMessageHeader::MESSAGE_START_SIZE) == 0) {
             return strprintf("-testnetmagic may not be the %s network magic.", reserved->NetworkIDString());
         }
@@ -1335,7 +1341,6 @@ std::optional<std::string> ConfigureTestnetFromArgs()
 
     // Zakura rejects upgrades out of order, and an overlay that gives two upgrades the
     // same height.
-    const CTestNetParams publicTestnet;
     std::optional<int> previousHeight;
     std::string previousName;
     for (int i = Consensus::UPGRADE_OVERWINTER; i < Consensus::UPGRADE_ZFUTURE; ++i) {
@@ -1355,7 +1360,15 @@ std::optional<std::string> ConfigureTestnetFromArgs()
         previousName = NetworkUpgradeInfo[idx].strName;
     }
 
-    CTestNetParams params(std::nullopt, overrides);
+    // Moving an upgrade that bounds a fixed Testnet funding stream throws from the
+    // stream checks; report it as an error instead of aborting init.
+    std::optional<CTestNetParams> configured;
+    try {
+        configured.emplace(std::nullopt, overrides);
+    } catch (const std::exception& e) {
+        return strprintf("-nuparams gives Testnet an unsupported upgrade schedule: %s", e.what());
+    }
+    CTestNetParams& params = *configured;
     params.SetMessageStart(magic);
     // Zakura's allow_unshielded_coinbase_spends (Transaction::coinbase_spend_restriction).
     params.SetCoinbaseMustBeShielded(!GetBoolArg("-allowunshieldedcoinbase", false));
