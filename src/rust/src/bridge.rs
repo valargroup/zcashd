@@ -35,8 +35,9 @@ use crate::{
     },
     test_harness_ffi::{
         test_only_invalid_sapling_bundle, test_only_replace_sapling_nullifier,
-        test_only_replace_sapling_output_parts, test_only_v7_builder, test_only_v7_mutate,
-        test_only_v7_pq_commitment, V7TestBuilder,
+        test_only_bonsai_verify, test_only_kat_public_key, test_only_kat_sign,
+        test_only_pq_signing_context, test_only_replace_sapling_output_parts,
+        test_only_v7_builder, test_only_v7_mutate, test_only_v7_pq_commitment, V7TestBuilder,
     },
     v7_ffi::{v7_parse, v7_pq_sigops, v7_precompute, Precomputed, Tx},
     wallet_scanner::{init_batch_scanner, BatchResult, BatchScanner},
@@ -526,6 +527,19 @@ pub(crate) mod ffi {
         fn test_only_v7_pq_commitment(index: u32) -> [u8; 32];
         #[cxx_name = "mutate"]
         fn test_only_v7_mutate(tx: &[u8], from: &[u8], to: &[u8]) -> Result<Vec<u8>>;
+        #[cxx_name = "kat_public_key"]
+        fn test_only_kat_public_key() -> Vec<u8>;
+        #[cxx_name = "kat_sign"]
+        fn test_only_kat_sign(message: &[u8], context: &[u8]) -> Result<Vec<u8>>;
+        #[cxx_name = "bonsai_verify"]
+        fn test_only_bonsai_verify(
+            public_key: &[u8],
+            message: &[u8],
+            context: &[u8],
+            signature: &[u8],
+        ) -> bool;
+        #[cxx_name = "pq_signing_context"]
+        fn test_only_pq_signing_context() -> Vec<u8>;
 
         fn set_header(self: &mut V7TestBuilder, consensus_branch_id: u32, expiry_height: u32);
         fn set_lock_time(self: &mut V7TestBuilder, lock_time: u32);
