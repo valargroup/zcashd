@@ -66,7 +66,7 @@ BOOST_AUTO_TEST_CASE(options_refused_without_testnetmagic)
     const unsigned char publicMagic[4] = {0xfa, 0x1a, 0xf9, 0xbf};
     BOOST_CHECK(memcmp(params.MessageStart(), publicMagic, 4) == 0);
     BOOST_CHECK(params.GetConsensus().fCoinbaseMustBeShielded);
-    BOOST_CHECK(!params.GetConsensus().GetActivationHeight(Consensus::UPGRADE_NU8).has_value());
+    BOOST_CHECK_EQUAL(params.GetConsensus().GetActivationHeight(Consensus::UPGRADE_NU8).value(), 4726000);
 }
 
 BOOST_AUTO_TEST_CASE(testnetmagic_applied)
@@ -81,7 +81,7 @@ BOOST_AUTO_TEST_CASE(testnetmagic_applied)
     BOOST_CHECK_EQUAL(BaseParams().DataDir(), "testnet3");
     // The magic alone changes no consensus rule.
     BOOST_CHECK(params.GetConsensus().fCoinbaseMustBeShielded);
-    BOOST_CHECK(!params.GetConsensus().GetActivationHeight(Consensus::UPGRADE_NU8).has_value());
+    BOOST_CHECK_EQUAL(params.GetConsensus().GetActivationHeight(Consensus::UPGRADE_NU8).value(), 4726000);
 
     // Zakura reserves the Mainnet and Regtest magics, and the magic must be 4 bytes.
     CheckError(Configure({"-testnetmagic=24e92764"}), "may not be the main network magic");
