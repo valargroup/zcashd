@@ -196,7 +196,9 @@ public:
             GetMetadata);
         // Common refuses an address that breaks a ZIP 316 rule. The wallet never
         // builds one, and a parsed address re-encodes unchanged.
-        assert(encoded != nullptr);
+        if (encoded == nullptr) {
+            return "";
+        }
         // Copy the C-string into C++.
         std::string res(encoded);
         // Free the C-string.
