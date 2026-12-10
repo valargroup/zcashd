@@ -2,23 +2,20 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or https://www.opensource.org/licenses/mit-license.php .
 
-#include "arith_uint256.h"
 #include "chainparams.h"
 #include "consensus/upgrades.h"
-#include "crypto/equihash.h"
 #include "hash.h"
 #include "main.h"
 #include "miner.h"
 #include "net.h"
-#include "pow.h"
 #include "script/script.h"
+#include "script/sign.h"
+#include "script/standard.h"
 #include "serialize.h"
 #include "streams.h"
 #include "util/time.h"
 #include "version.h"
 
-#include "script/sign.h"
-#include "script/standard.h"
 #include "test/nu8_chain_setup.h"
 #include "test/test_bitcoin.h"
 
@@ -227,29 +224,6 @@ struct ActivationGuard {
 };
 
 #ifdef ENABLE_MINING
-/** Solves the Equihash proof of work for `block`. */
-void Solve(CBlock& block)
-{
-    const auto& consensus = Params().GetConsensus();
-    eh_HashState eh_state = EhInitialiseState(consensus.nEquihashN, consensus.nEquihashK);
-    CEquihashInput I{block};
-    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
-    ss << I;
-    eh_state.Update((unsigned char*)&ss[0], ss.size());
-    bool found = false;
-    do {
-        block.nNonce = ArithToUint256(UintToArith256(block.nNonce) + 1);
-        eh_HashState curr_state(eh_state);
-        curr_state.Update(block.nNonce.begin(), block.nNonce.size());
-        std::function<bool(std::vector<unsigned char>)> validBlock =
-            [&block, &consensus](std::vector<unsigned char> soln) {
-                block.nSolution = soln;
-                return CheckProofOfWork(block.GetHash(), block.nBits, consensus);
-            };
-        found = EhBasicSolveUncancellable(consensus.nEquihashN, consensus.nEquihashK, curr_state, validBlock);
-    } while (!found);
-}
-
 /** The next block after the tip, with time `nTime` if given, solved but not processed. */
 CBlock NextBlock(std::optional<uint32_t> nTime = std::nullopt)
 {
@@ -261,7 +235,7 @@ CBlock NextBlock(std::optional<uint32_t> nTime = std::nullopt)
     if (nTime.has_value()) {
         tmpl->block.nTime = nTime.value();
     }
-    Solve(tmpl->block);
+    Nu8ChainSetup::Solve(tmpl->block);
     return tmpl->block;
 }
 
