@@ -33,9 +33,7 @@ use zcash_protocol::{
 };
 
 use crate::{
-    bridge::ffi::{
-        LockboxDeposit, PqInput, PqOutput, V7Shape, ValuePool as OrchardValuePool,
-    },
+    bridge::ffi::{LockboxDeposit, PqInput, PqOutput, V7Shape, ValuePool as OrchardValuePool},
     ffi_guard::guard_result,
     orchard_bundle::Bundle as OrchardBundle,
     orchard_ffi::BatchValidator as OrchardBatchValidator,
@@ -72,7 +70,9 @@ fn stub<T>(entry: &'static str) -> Result<T, String> {
 /// argument of `Transaction::read` applies only to v1 to v4; a v7 transaction states its
 /// own branch, which decoding checks.
 pub(crate) fn v7_parse(header: u32, stream: &mut CppStream<'_>) -> Result<Box<Tx>, String> {
-    guard_result("v7::parse", || parse_after_header(header, stream).map(Box::new))
+    guard_result("v7::parse", || {
+        parse_after_header(header, stream).map(Box::new)
+    })
 }
 
 /// Parses a v7 transaction from `rest`, the bytes that follow its header and version group
@@ -349,7 +349,11 @@ mod tests {
             7,
             BlockHeight::from_u32(100),
             Some(Bundle {
-                vin: vec![TxIn::from_parts(OutPoint::new([1; 32], 2), script(&[0x51]), 0)],
+                vin: vec![TxIn::from_parts(
+                    OutPoint::new([1; 32], 2),
+                    script(&[0x51]),
+                    0,
+                )],
                 vout: vec![TxOut::new(
                     Zatoshis::from_u64(4000).unwrap(),
                     script(&[0x51]),

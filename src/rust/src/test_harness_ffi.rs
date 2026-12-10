@@ -399,7 +399,11 @@ impl V7TestBuilder {
             self.pq_outputs
                 .iter()
                 .map(|(value, commitment)| {
-                    Ok(PqTxOut::new(zats(*value)?, ParameterSet::Bonsai, *commitment))
+                    Ok(PqTxOut::new(
+                        zats(*value)?,
+                        ParameterSet::Bonsai,
+                        *commitment,
+                    ))
                 })
                 .collect::<Result<Vec<_>, String>>()?,
         );
@@ -471,7 +475,12 @@ impl V7TestBuilder {
                 }
                 5 => fields.value_deltas.fee = bal(*value)?,
                 6 => fields.value_deltas.nsm = bal(*value)?,
-                _ => return Err(format!("no value pool delta for bundle type {}", bundle_type)),
+                _ => {
+                    return Err(format!(
+                        "no value pool delta for bundle type {}",
+                        bundle_type
+                    ))
+                }
             }
         }
 
@@ -491,14 +500,24 @@ impl V7TestBuilder {
             .orchard
             .zip(balances[1])
             .map(|((actions, _), v)| {
-                random_orchard_bundle(&mut rng, actions, v, orchard_version(orchard::ValuePool::Orchard)?)
+                random_orchard_bundle(
+                    &mut rng,
+                    actions,
+                    v,
+                    orchard_version(orchard::ValuePool::Orchard)?,
+                )
             })
             .transpose()?;
         let ironwood_bundle = self
             .ironwood
             .zip(balances[2])
             .map(|((actions, _), v)| {
-                random_orchard_bundle(&mut rng, actions, v, orchard_version(orchard::ValuePool::Ironwood)?)
+                random_orchard_bundle(
+                    &mut rng,
+                    actions,
+                    v,
+                    orchard_version(orchard::ValuePool::Ironwood)?,
+                )
             })
             .transpose()?;
 
