@@ -925,8 +925,9 @@ public:
     }
 
     /**
-     * PQ coins are selected only when the pattern names `ReceiverType::PQ`, so that the
-     * existing account sends, which cannot spend PQ coins, never select them.
+     * PQ coins are selected only when the pattern names `ReceiverType::PQ`: an account
+     * send selects them only from a PQ address. `SpendableInputs::Total` leaves them out
+     * until the builder can spend them.
      */
     bool IncludesPq() const {
         return receiverTypes.count(libzcash::ReceiverType::PQ) > 0;
