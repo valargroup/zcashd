@@ -187,6 +187,8 @@ impl Tx {
                         prevout_hash: *input.prevout().hash(),
                         prevout_n: input.prevout().n(),
                         sequence: input.sequence(),
+                        script_size: u32::try_from(input.script_sig().0 .0.len())
+                            .expect("a decoded input script is far below 4 GiB"),
                     })
                     .collect()
             })
