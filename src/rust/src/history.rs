@@ -3,6 +3,8 @@ use std::convert::TryFrom;
 use zcash_history::{Entry as MMREntry, Tree as MMRTree, Version, V1, V2, V3};
 use zcash_protocol::consensus::BranchId;
 
+use crate::ffi_guard::guard_result;
+
 #[cxx::bridge]
 mod ffi {
     struct Effect {
@@ -101,7 +103,7 @@ fn construct_mmr_tree<V: Version>(
 ///
 /// `t_len` must be at least 1.
 ///
-/// Aborts if `cbranch` is not a valid consensus branch ID.
+/// Returns an error if `cbranch` is not a valid consensus branch ID.
 pub(crate) fn append(
     // Consensus branch id
     cbranch: u32,
@@ -116,13 +118,15 @@ pub(crate) fn append(
     // Return buffer for appended leaves, should be pre-allocated of ceiling(log2(t_len)) length
     buf_ret: &mut [[u8; zcash_history::MAX_NODE_DATA_SIZE]],
 ) -> Result<ffi::Effect, String> {
-    dispatch(
-        cbranch,
-        buf_ret,
-        |buf_ret| append_inner::<V1>(cbranch, t_len, indices, nodes, new_node_bytes, buf_ret),
-        |buf_ret| append_inner::<V2>(cbranch, t_len, indices, nodes, new_node_bytes, buf_ret),
-        |buf_ret| append_inner::<V3>(cbranch, t_len, indices, nodes, new_node_bytes, buf_ret),
-    )
+    guard_result("mmr::append", || {
+        dispatch(
+            cbranch,
+            buf_ret,
+            |buf_ret| append_inner::<V1>(cbranch, t_len, indices, nodes, new_node_bytes, buf_ret),
+            |buf_ret| append_inner::<V2>(cbranch, t_len, indices, nodes, new_node_bytes, buf_ret),
+            |buf_ret| append_inner::<V3>(cbranch, t_len, indices, nodes, new_node_bytes, buf_ret),
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -177,7 +181,7 @@ fn append_inner<V: Version>(
 ///
 /// `t_len` must be at least 1.
 ///
-/// Aborts if `cbranch` is not a valid consensus branch ID.
+/// Returns an error if `cbranch` is not a valid consensus branch ID.
 pub(crate) fn remove(
     // Consensus branch id
     cbranch: u32,
@@ -190,13 +194,15 @@ pub(crate) fn remove(
     // Peaks count
     p_len: usize,
 ) -> Result<ffi::Effect, String> {
-    dispatch(
-        cbranch,
-        (),
-        |()| remove_inner::<V1>(cbranch, t_len, indices, nodes, p_len),
-        |()| remove_inner::<V2>(cbranch, t_len, indices, nodes, p_len),
-        |()| remove_inner::<V3>(cbranch, t_len, indices, nodes, p_len),
-    )
+    guard_result("mmr::remove", || {
+        dispatch(
+            cbranch,
+            (),
+            |()| remove_inner::<V1>(cbranch, t_len, indices, nodes, p_len),
+            |()| remove_inner::<V2>(cbranch, t_len, indices, nodes, p_len),
+            |()| remove_inner::<V3>(cbranch, t_len, indices, nodes, p_len),
+        )
+    })
 }
 
 fn remove_inner<V: Version>(
@@ -229,18 +235,20 @@ fn remove_inner<V: Version>(
 
 /// Returns the hash of the given history tree node.
 ///
-/// Aborts if `cbranch` is not a valid consensus branch ID.
+/// Returns an error if `cbranch` is not a valid consensus branch ID.
 fn hash_node(
     cbranch: u32,
     node_bytes: &[u8; zcash_history::MAX_NODE_DATA_SIZE],
 ) -> Result<[u8; 32], String> {
-    dispatch(
-        cbranch,
-        (),
-        |()| hash_node_inner::<V1>(cbranch, node_bytes),
-        |()| hash_node_inner::<V2>(cbranch, node_bytes),
-        |()| hash_node_inner::<V3>(cbranch, node_bytes),
-    )
+    guard_result("mmr::hash_node", || {
+        dispatch(
+            cbranch,
+            (),
+            |()| hash_node_inner::<V1>(cbranch, node_bytes),
+            |()| hash_node_inner::<V2>(cbranch, node_bytes),
+            |()| hash_node_inner::<V3>(cbranch, node_bytes),
+        )
+    })
 }
 
 fn hash_node_inner<V: Version>(

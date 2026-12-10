@@ -14,14 +14,36 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::{consensus::BranchId, value::Zatoshis};
 
+use crate::ffi_guard::guard;
+
 /// Calculates identifying and authorizing digests for the given transaction.
 ///
 /// If either `txid_ret` or `auth_digest_ret` is `nullptr`, the corresponding digest will
 /// not be calculated.
 ///
-/// Returns `false` if the transaction is invalid.
+/// Returns a `ZcashTxDigestsStatus` (`rust/transaction.h`): OK, invalid, or a caught panic.
 #[no_mangle]
 pub extern "C" fn zcash_transaction_digests(
+    tx_bytes: *const c_uchar,
+    tx_bytes_len: size_t,
+    txid_ret: *mut [u8; 32],
+    auth_digest_ret: *mut [u8; 32],
+) -> u8 {
+    const OK: u8 = 0;
+    const INVALID: u8 = 1;
+    const PANICKED: u8 = 2;
+    match guard("zcash_transaction_digests", || {
+        transaction_digests(tx_bytes, tx_bytes_len, txid_ret, auth_digest_ret)
+    }) {
+        Ok(true) => OK,
+        Ok(false) => INVALID,
+        Err(_) => PANICKED,
+    }
+}
+
+/// Calculates the digests for `zcash_transaction_digests`, and returns `false` if the
+/// transaction is invalid.
+fn transaction_digests(
     tx_bytes: *const c_uchar,
     tx_bytes_len: size_t,
     txid_ret: *mut [u8; 32],

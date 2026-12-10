@@ -389,11 +389,12 @@ UniValue mempoolToJSON(bool fVerbose = false)
             info.pushKV("descendantsize", e.GetSizeWithDescendants());
             info.pushKV("descendantfees", e.GetModFeesWithDescendants());
             const CTransaction& tx = e.GetTx();
+            // A PQ input depends on its parent as a legacy input does.
             set<string> setDepends;
-            for (const CTxIn& txin : tx.vin)
+            for (const COutPoint& prevout : tx.GetAllPrevouts())
             {
-                if (mempool.exists(txin.prevout.hash))
-                    setDepends.insert(txin.prevout.hash.ToString());
+                if (mempool.exists(prevout.hash))
+                    setDepends.insert(prevout.hash.ToString());
             }
 
             UniValue depends(UniValue::VARR);

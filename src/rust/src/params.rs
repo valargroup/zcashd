@@ -27,8 +27,6 @@ impl DynamicUsage for Network {
 
 /// Constructs a `Network` from the given network string and the C++ activation
 /// heights, where a negative height means the upgrade is not scheduled.
-///
-/// C++ passes a negative `nu8` until it declares NU8.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn network(
     network: &str,

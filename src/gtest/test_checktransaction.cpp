@@ -1601,8 +1601,8 @@ TEST(ChecktransactionTests, V6TxRejectedBeforeNU6_3) {
 
     CMutableTransaction mtx;
     mtx.fOverwintered = true;
-    mtx.nVersionGroupId = ZIP248_VERSION_GROUP_ID;
-    mtx.nVersion = ZIP248_TX_VERSION;
+    mtx.nVersionGroupId = V6_VERSION_GROUP_ID;
+    mtx.nVersion = V6_TX_VERSION;
     mtx.nConsensusBranchId = NetworkUpgradeInfo[Consensus::UPGRADE_NU6_3].nBranchId;
 
     CTransaction tx(mtx);
@@ -1623,8 +1623,8 @@ TEST(ChecktransactionTests, V6TxAcceptedAtNU6_3) {
 
     CMutableTransaction mtx;
     mtx.fOverwintered = true;
-    mtx.nVersionGroupId = ZIP248_VERSION_GROUP_ID;
-    mtx.nVersion = ZIP248_TX_VERSION;
+    mtx.nVersionGroupId = V6_VERSION_GROUP_ID;
+    mtx.nVersion = V6_TX_VERSION;
     mtx.nConsensusBranchId = NetworkUpgradeInfo[Consensus::UPGRADE_NU6_3].nBranchId;
 
     CTransaction tx(mtx);

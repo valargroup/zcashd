@@ -745,11 +745,12 @@ UniValue getblocktemplate(const UniValue& params, bool fHelp)
         entry.pushKV("hash", txHash.GetHex());
         entry.pushKV("authdigest", tx.GetAuthDigest().GetHex());
 
+        // A PQ input depends on its parent as a legacy input does.
         UniValue deps(UniValue::VARR);
-        for (const CTxIn &in : tx.vin)
+        for (const COutPoint& prevout : tx.GetAllPrevouts())
         {
-            if (setTxIndex.count(in.prevout.hash))
-                deps.push_back(setTxIndex[in.prevout.hash]);
+            if (setTxIndex.count(prevout.hash))
+                deps.push_back(setTxIndex[prevout.hash]);
         }
         entry.pushKV("depends", deps);
 

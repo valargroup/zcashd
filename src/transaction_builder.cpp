@@ -267,8 +267,8 @@ TransactionBuilder::TransactionBuilder(
         if (!orchardAnchor || !consensusParams.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6_3)) {
             throw std::invalid_argument("Ironwood requires an anchor and active NU6.3 rules");
         }
-        mtx.nVersion = ZIP248_TX_VERSION;
-        mtx.nVersionGroupId = ZIP248_VERSION_GROUP_ID;
+        mtx.nVersion = V6_TX_VERSION;
+        mtx.nVersionGroupId = V6_VERSION_GROUP_ID;
     }
 
     // Ignore the Orchard anchor if we can't use it yet. Common proves Orchard only with
@@ -647,7 +647,7 @@ TransactionBuilderResult TransactionBuilder::Build()
         auto authorizedBundle = orchardBundle.value().ProveAndSign(
             orchardSpendingKeys, dataToBeSigned);
         if (authorizedBundle.has_value()) {
-            auto& destination = mtx.nVersion == ZIP248_TX_VERSION ? mtx.ironwoodBundle : mtx.orchardBundle;
+            auto& destination = mtx.nVersion == V6_TX_VERSION ? mtx.ironwoodBundle : mtx.orchardBundle;
             destination = authorizedBundle.value();
         } else {
             return TransactionBuilderResult("Failed to create Orchard proof or signatures");

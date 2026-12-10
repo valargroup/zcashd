@@ -14,7 +14,7 @@ use zcash_note_encryption::try_output_recovery_with_ovk;
 use zcash_primitives::transaction::components::orchard as orchard_serialization;
 use zcash_protocol::{consensus::BranchId, value::ZatBalance};
 
-use crate::{bridge::ffi, streams::CppStream};
+use crate::{bridge::ffi, ffi_guard::guard_result, streams::CppStream};
 
 pub struct Action(orchard::Action<Signature<SpendAuth>>);
 
@@ -53,7 +53,7 @@ impl Action {
 }
 
 #[derive(Clone)]
-pub struct Bundle(Option<orchard::Bundle<Authorized, ZatBalance>>);
+pub struct Bundle(pub(crate) Option<orchard::Bundle<Authorized, ZatBalance>>);
 
 pub(crate) fn none_orchard_bundle() -> Box<Bundle> {
     Box::new(Bundle(None))
@@ -66,6 +66,16 @@ pub(crate) unsafe fn orchard_bundle_from_raw_box(
 }
 
 pub(crate) fn parse_orchard_bundle(
+    reader: &mut CppStream<'_>,
+    consensus_branch_id: u32,
+    format: ffi::BundleFormat,
+) -> Result<Box<Bundle>, String> {
+    guard_result("orchard_bundle::parse", || {
+        parse_orchard_bundle_inner(reader, consensus_branch_id, format)
+    })
+}
+
+fn parse_orchard_bundle_inner(
     reader: &mut CppStream<'_>,
     consensus_branch_id: u32,
     format: ffi::BundleFormat,

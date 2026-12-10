@@ -8,10 +8,13 @@
 #include "policy/policy.h"
 
 #include "hash.h"
+#include "streams.h"
 #include "tinyformat.h"
+#include "version.h"
 #include "util/strencodings.h"
 #include "zip317.h"
 
+#include <rust/ffi_guard.h>
 #include <rust/transaction.h>
 
 std::string COutPoint::ToString() const
@@ -98,8 +101,99 @@ CMutableTransaction::CMutableTransaction(const CTransaction& tx) : nVersion(tx.n
                                                                    saplingBundle(tx.GetSaplingBundle()),
                                                                    orchardBundle(tx.GetOrchardBundle()),
                                                                    ironwoodBundle(tx.GetIronwoodBundle()),
-                                                                   vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig)
+                                                                   vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig),
+                                                                   v7Data(tx.IsV7() ? std::optional<V7Data>(tx.GetV7()) : std::nullopt)
 {
+}
+
+/**
+ * The legacy view of a v7 transaction (N1): `vin` and `vout` hold only the legacy inputs
+ * and outputs. The PQ inputs and outputs and the coinbase bundle stay in V7Data, so a v7
+ * coinbase has no `vin[0]`. The lock time comes from the transparent bundle, and is 0
+ * without inputs; the expiry height and branch ID come from the header.
+ */
+struct V7LegacyView {
+    std::vector<CTxIn> vin;
+    std::vector<CTxOut> vout;
+    SaplingBundle saplingBundle;
+    OrchardBundle orchardBundle;
+    OrchardBundle ironwoodBundle;
+
+    explicit V7LegacyView(const V7Data& data) :
+        saplingBundle(data.GetSaplingBundle()),
+        orchardBundle(data.GetOrchardBundle()),
+        ironwoodBundle(data.GetIronwoodBundle())
+    {
+        auto bytes = data.GetLegacyTransparent();
+        CDataStream ss(
+            reinterpret_cast<const char*>(bytes.data()),
+            reinterpret_cast<const char*>(bytes.data() + bytes.size()),
+            SER_NETWORK, PROTOCOL_VERSION);
+        ss >> vin;
+        ss >> vout;
+        if (!ss.empty()) {
+            throw std::ios_base::failure("v7 legacy transparent fields have trailing data");
+        }
+    }
+};
+
+void CMutableTransaction::SetV7(V7Data&& data)
+{
+    V7LegacyView view(data);
+    const auto& shape = data.GetShape();
+    fOverwintered = true;
+    nVersion = V7_TX_VERSION;
+    nVersionGroupId = V7_VERSION_GROUP_ID;
+    nConsensusBranchId = shape.consensus_branch_id;
+    nLockTime = shape.lock_time;
+    nExpiryHeight = shape.expiry_height;
+    vin = std::move(view.vin);
+    vout = std::move(view.vout);
+    saplingBundle = std::move(view.saplingBundle);
+    orchardBundle = std::move(view.orchardBundle);
+    ironwoodBundle = std::move(view.ironwoodBundle);
+    vJoinSplit.clear();
+    joinSplitPubKey = ed25519::VerificationKey();
+    joinSplitSig = ed25519::Signature();
+    v7Data = std::move(data);
+}
+
+void CTransaction::SetV7(V7Data&& data)
+{
+    V7LegacyView view(data);
+    const auto& shape = data.GetShape();
+    *const_cast<bool*>(&fOverwintered) = true;
+    *const_cast<int32_t*>(&nVersion) = V7_TX_VERSION;
+    *const_cast<uint32_t*>(&nVersionGroupId) = V7_VERSION_GROUP_ID;
+    nConsensusBranchId = shape.consensus_branch_id;
+    *const_cast<uint32_t*>(&nLockTime) = shape.lock_time;
+    *const_cast<uint32_t*>(&nExpiryHeight) = shape.expiry_height;
+    *const_cast<std::vector<CTxIn>*>(&vin) = std::move(view.vin);
+    *const_cast<std::vector<CTxOut>*>(&vout) = std::move(view.vout);
+    saplingBundle = std::move(view.saplingBundle);
+    orchardBundle = std::move(view.orchardBundle);
+    ironwoodBundle = std::move(view.ironwoodBundle);
+    const_cast<std::vector<JSDescription>*>(&vJoinSplit)->clear();
+    *const_cast<ed25519::VerificationKey*>(&joinSplitPubKey) = ed25519::VerificationKey();
+    *const_cast<ed25519::Signature*>(&joinSplitSig) = ed25519::Signature();
+    v7Data = std::move(data);
+}
+
+/**
+ * Throws if `zcash_transaction_digests` returned anything but ZCASH_TX_DIGESTS_OK.
+ * An invalid transaction throws std::ios_base::failure, as deserialization errors do.
+ * A Rust panic throws RustPanicError, so the caller cannot mistake it for invalid data.
+ */
+static void CheckTransactionDigests(const char* caller, uint8_t status)
+{
+    switch (status) {
+    case ZCASH_TX_DIGESTS_OK:
+        return;
+    case ZCASH_TX_DIGESTS_PANICKED:
+        throw RustPanicError(strprintf("%s: Rust panic in zcash_transaction_digests", caller));
+    default:
+        throw std::ios_base::failure(strprintf("%s: Invalid transaction format", caller));
+    }
 }
 
 uint256 CMutableTransaction::GetHash() const
@@ -107,14 +201,13 @@ uint256 CMutableTransaction::GetHash() const
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
     ss << *this;
     uint256 hash;
-    if (!zcash_transaction_digests(
-        reinterpret_cast<const unsigned char*>(ss.data()),
-        ss.size(),
-        hash.begin(),
-        nullptr))
-    {
-        throw std::ios_base::failure("CMutableTransaction::GetHash: Invalid transaction format");
-    }
+    CheckTransactionDigests(
+        "CMutableTransaction::GetHash",
+        zcash_transaction_digests(
+            reinterpret_cast<const unsigned char*>(ss.data()),
+            ss.size(),
+            hash.begin(),
+            nullptr));
     return hash;
 }
 
@@ -123,14 +216,13 @@ uint256 CMutableTransaction::GetAuthDigest() const
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
     ss << *this;
     uint256 authDigest;
-    if (!zcash_transaction_digests(
-        reinterpret_cast<const unsigned char*>(ss.data()),
-        ss.size(),
-        nullptr,
-        authDigest.begin()))
-    {
-        throw std::ios_base::failure("CMutableTransaction::GetAuthDigest: Invalid transaction format");
-    }
+    CheckTransactionDigests(
+        "CMutableTransaction::GetAuthDigest",
+        zcash_transaction_digests(
+            reinterpret_cast<const unsigned char*>(ss.data()),
+            ss.size(),
+            nullptr,
+            authDigest.begin()));
     return authDigest;
 }
 
@@ -145,14 +237,13 @@ void CTransaction::UpdateHash() const
     // transaction_ffi.rs). This runs on construction of every CTransaction, so the throw
     // below is how those rules reject a malformed transaction. Do not weaken this throw or
     // skip the reparse on the assumption it is only computing hashes.
-    if (!zcash_transaction_digests(
-        reinterpret_cast<const unsigned char*>(ss.data()),
-        ss.size(),
-        const_cast<uint256*>(&wtxid.hash)->begin(),
-        const_cast<uint256*>(&wtxid.authDigest)->begin()))
-    {
-        throw std::ios_base::failure("CTransaction::UpdateHash: Invalid transaction format");
-    }
+    CheckTransactionDigests(
+        "CTransaction::UpdateHash",
+        zcash_transaction_digests(
+            reinterpret_cast<const unsigned char*>(ss.data()),
+            ss.size(),
+            const_cast<uint256*>(&wtxid.hash)->begin(),
+            const_cast<uint256*>(&wtxid.authDigest)->begin()));
 }
 
 CTransaction::CTransaction() : nVersion(CTransaction::SPROUT_MIN_CURRENT_VERSION),
@@ -170,7 +261,8 @@ CTransaction::CTransaction(const CMutableTransaction &tx) : nVersion(tx.nVersion
                                                             saplingBundle(tx.saplingBundle),
                                                             orchardBundle(tx.orchardBundle),
                                                             ironwoodBundle(tx.ironwoodBundle),
-                                                            vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig)
+                                                            vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig),
+                                                            v7Data(tx.v7Data)
 {
     UpdateHash();
 }
@@ -185,7 +277,8 @@ CTransaction::CTransaction(
                               saplingBundle(tx.saplingBundle),
                               orchardBundle(tx.orchardBundle),
                               ironwoodBundle(tx.ironwoodBundle),
-                              vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig)
+                              vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig),
+                              v7Data(tx.v7Data)
 {
     assert(evilDeveloperFlag);
 }
@@ -199,7 +292,8 @@ CTransaction::CTransaction(CMutableTransaction &&tx) : nVersion(tx.nVersion),
                                                        orchardBundle(std::move(tx.orchardBundle)),
                                                        ironwoodBundle(std::move(tx.ironwoodBundle)),
                                                        vJoinSplit(std::move(tx.vJoinSplit)),
-                                                       joinSplitPubKey(std::move(tx.joinSplitPubKey)), joinSplitSig(std::move(tx.joinSplitSig))
+                                                       joinSplitPubKey(std::move(tx.joinSplitPubKey)), joinSplitSig(std::move(tx.joinSplitSig)),
+                                                       v7Data(std::move(tx.v7Data))
 {
     UpdateHash();
 }
@@ -219,9 +313,51 @@ CTransaction& CTransaction::operator=(const CTransaction &tx) {
     *const_cast<std::vector<JSDescription>*>(&vJoinSplit) = tx.vJoinSplit;
     *const_cast<ed25519::VerificationKey*>(&joinSplitPubKey) = tx.joinSplitPubKey;
     *const_cast<ed25519::Signature*>(&joinSplitSig) = tx.joinSplitSig;
+    v7Data = tx.v7Data;
     *const_cast<uint256*>(&wtxid.hash) = tx.wtxid.hash;
     *const_cast<uint256*>(&wtxid.authDigest) = tx.wtxid.authDigest;
     return *this;
+}
+
+std::vector<COutPoint> CTransaction::GetPqPrevouts() const
+{
+    std::vector<COutPoint> prevouts;
+    if (v7Data) {
+        const auto& inputs = v7Data->GetShape().pq_inputs;
+        prevouts.reserve(inputs.size());
+        for (const auto& input : inputs) {
+            std::array<uint8_t, 32> hash;
+            std::copy(input.prevout_hash.begin(), input.prevout_hash.end(), hash.begin());
+            prevouts.emplace_back(uint256::FromRawBytes(hash), input.prevout_n);
+        }
+    }
+    return prevouts;
+}
+
+std::vector<COutPoint> CTransaction::GetAllPrevouts() const
+{
+    std::vector<COutPoint> prevouts;
+    prevouts.reserve(vin.size());
+    for (const CTxIn& txin : vin) {
+        prevouts.push_back(txin.prevout);
+    }
+    for (const COutPoint& prevout : GetPqPrevouts()) {
+        prevouts.push_back(prevout);
+    }
+    return prevouts;
+}
+
+std::vector<CTxOut> CTransaction::GetPqOutputs() const
+{
+    std::vector<CTxOut> outputs;
+    if (v7Data) {
+        const auto& pqOutputs = v7Data->GetShape().pq_outputs;
+        outputs.reserve(pqOutputs.size());
+        for (const auto& output : pqOutputs) {
+            outputs.emplace_back(output.value, CScript(output.script.begin(), output.script.end()));
+        }
+    }
+    return outputs;
 }
 
 CAmount CTransaction::GetValueOut() const
@@ -234,6 +370,18 @@ CAmount CTransaction::GetValueOut() const
         nValueOut += out.nValue;
         if (!MoneyRange(nValueOut)) {
             throw std::runtime_error("CTransaction::GetValueOut(): nValueOut out of range");
+        }
+    }
+    // PQ outputs are transparent outputs too (ZIP 273 "Value pool delta").
+    if (v7Data) {
+        for (const auto& out : v7Data->GetShape().pq_outputs) {
+            if (!MoneyRange(out.value)) {
+                throw std::runtime_error("CTransaction::GetValueOut(): PQ output value out of range");
+            }
+            nValueOut += out.value;
+            if (!MoneyRange(nValueOut)) {
+                throw std::runtime_error("CTransaction::GetValueOut(): nValueOut out of range");
+            }
         }
     }
 
@@ -392,7 +540,7 @@ std::string CTransaction::ToString() const
                 orchardBundle.GetValueBalance(),
                 orchardBundle.GetNumActions());
         }
-        if (nVersion >= ZIP248_TX_VERSION) {
+        if (nVersion >= V6_TX_VERSION) {
             str += strprintf(", valueBalanceIronwood=%u, vIronwoodAction.size=%u",
                 ironwoodBundle.GetValueBalance(),
                 ironwoodBundle.GetNumActions());

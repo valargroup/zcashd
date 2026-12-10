@@ -240,6 +240,7 @@ class CInPoint
 {
 public:
     const CTransaction* ptx;
+    //! the input's index in ptx->GetAllPrevouts(): the legacy inputs, then the PQ inputs
     uint32_t n;
 
     CInPoint() { SetNull(); }

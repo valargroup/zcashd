@@ -66,6 +66,7 @@ std::string UpgradeName(int epoch)
         {Consensus::UPGRADE_HEARTWOOD, "Heartwood"}, {Consensus::UPGRADE_CANOPY, "Canopy"},
         {Consensus::UPGRADE_NU5, "Nu5"}, {Consensus::UPGRADE_NU6, "Nu6"}, {Consensus::UPGRADE_NU6_1, "Nu6_1"},
         {Consensus::UPGRADE_NU6_2, "Nu6_2"}, {Consensus::UPGRADE_NU6_3, "Nu6_3"}, {Consensus::UPGRADE_NU7, "Nu7"},
+        {Consensus::UPGRADE_NU8, "Nu8"},
     };
     auto it = names.find(epoch);
     return it == names.end() ? strprintf("Unknown:%d", epoch) : it->second;
@@ -380,7 +381,7 @@ public:
             for (const auto& [key, group, version] : std::vector<std::tuple<std::string, uint32_t, int32_t>>{
                      {"v4", SAPLING_VERSION_GROUP_ID, SAPLING_TX_VERSION},
                      {"v5", ZIP225_VERSION_GROUP_ID, ZIP225_TX_VERSION},
-                     {"v6", ZIP248_VERSION_GROUP_ID, ZIP248_TX_VERSION}}) {
+                     {"v6", V6_VERSION_GROUP_ID, V6_TX_VERSION}}) {
                 CMutableTransaction mtx;
                 mtx.fOverwintered = true;
                 mtx.nVersionGroupId = group;

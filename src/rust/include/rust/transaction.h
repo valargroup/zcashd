@@ -15,6 +15,17 @@ extern "C" {
 struct PrecomputedTxParts;
 typedef struct PrecomputedTxParts PrecomputedTxParts;
 
+/// The result of `zcash_transaction_digests`.
+enum ZcashTxDigestsStatus {
+    /// The digests were calculated.
+    ZCASH_TX_DIGESTS_OK = 0,
+    /// The transaction is invalid.
+    ZCASH_TX_DIGESTS_INVALID = 1,
+    /// Rust panicked while parsing or hashing the transaction (decision D-16). This
+    /// says nothing about the transaction's validity.
+    ZCASH_TX_DIGESTS_PANICKED = 2,
+};
+
 /// Calculates identifying and authorizing digests for the given transaction.
 ///
 /// `txid_ret` and `authDigest_ret` must either be `nullptr` or point to a
@@ -23,8 +34,8 @@ typedef struct PrecomputedTxParts PrecomputedTxParts;
 /// If either `txid_ret` or `authDigest_ret` is `nullptr`, the corresponding
 /// digest will not be calculated.
 ///
-/// Returns `false` if the transaction is invalid.
-bool zcash_transaction_digests(
+/// Returns a `ZcashTxDigestsStatus`.
+uint8_t zcash_transaction_digests(
     const unsigned char* txBytes,
     size_t txBytes_len,
     unsigned char* txid_ret,

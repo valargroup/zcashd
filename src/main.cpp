@@ -52,6 +52,7 @@
 #include <boost/thread.hpp>
 
 #include <rust/ed25519.h>
+#include <rust/ffi_guard.h>
 #include <rust/metrics.h>
 
 using namespace std;
@@ -803,8 +804,8 @@ bool AddOrphanTx(const CTransaction& tx, NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(c
 
     auto ret = mapOrphanTransactions.emplace(hash, COrphanTx{tx, peer, GetTime() + ORPHAN_TX_EXPIRE_TIME});
     assert(ret.second);
-    for (const CTxIn& txin : tx.vin) {
-        mapOrphanTransactionsByPrev[txin.prevout].insert(ret.first);
+    for (const COutPoint& prevout : tx.GetAllPrevouts()) {
+        mapOrphanTransactionsByPrev[prevout].insert(ret.first);
     }
 
     LogPrint("mempool", "stored orphan tx %s (mapsz %u outsz %u)\n", hash.ToString(),
@@ -817,9 +818,9 @@ int static EraseOrphanTx(uint256 hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
     map<uint256, COrphanTx>::iterator it = mapOrphanTransactions.find(hash);
     if (it == mapOrphanTransactions.end())
         return 0;
-    for (const CTxIn& txin : it->second.tx.vin)
+    for (const COutPoint& prevout : it->second.tx.GetAllPrevouts())
     {
-        auto itPrev = mapOrphanTransactionsByPrev.find(txin.prevout);
+        auto itPrev = mapOrphanTransactionsByPrev.find(prevout);
         if (itPrev == mapOrphanTransactionsByPrev.end())
             continue;
         itPrev->second.erase(it);
@@ -886,6 +887,8 @@ unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans) EXCLUSIVE_LOCKS_REQUIRE
 
 bool IsFinalTx(const CTransaction &tx, int nBlockHeight, int64_t nBlockTime)
 {
+    // The lock time of a v7 transaction is its transparent bundle's, and 0 without legacy
+    // or PQ inputs (ZIP 248 "Transparent Bundle"). V7Data sets nLockTime to it.
     if (tx.nLockTime == 0)
         return true;
     if ((int64_t)tx.nLockTime < ((int64_t)tx.nLockTime < LOCKTIME_THRESHOLD ? (int64_t)nBlockHeight : nBlockTime))
@@ -893,6 +896,14 @@ bool IsFinalTx(const CTransaction &tx, int nBlockHeight, int64_t nBlockTime)
     for (const CTxIn& txin : tx.vin)
         if (!txin.IsFinal())
             return false;
+    // A PQ input's sequence number turns the lock time on as a legacy input's does
+    // (ZIP 273 "Transaction lock time"; Zakura chains the PQ sequences into the check,
+    // zakura-chain/src/transaction.rs:733-741).
+    if (tx.IsV7()) {
+        for (const auto& input : tx.GetV7().GetShape().pq_inputs)
+            if (input.sequence != std::numeric_limits<uint32_t>::max())
+                return false;
+    }
     return true;
 }
 
@@ -1014,6 +1025,7 @@ bool ContextualCheckTransaction(
     bool nu6point2Active = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6_2);
     bool nu6point3Active = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6_3);
     bool nu7Active = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU7);
+    bool nu8Active = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU8);
     bool futureActive = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_ZFUTURE);
 
     assert(!saplingActive || overwinterActive); // Sapling cannot be active unless Overwinter is
@@ -1025,7 +1037,8 @@ bool ContextualCheckTransaction(
     assert(!nu6point2Active || nu6point1Active); // NU6.2 cannot be active unless NU6.1 is
     assert(!nu6point3Active || nu6point2Active); // NU6.3 cannot be active unless NU6.2 is
     assert(!nu7Active || nu6point3Active);      // NU7 cannot be active unless NU6.3 is
-    assert(!futureActive || nu7Active);         // ZFUTURE must include consensus rules for all supported network upgrades.
+    assert(!nu8Active || nu7Active);            // NU8 cannot be active unless NU7 is
+    assert(!futureActive || nu8Active);         // ZFUTURE must include consensus rules for all supported network upgrades.
 
     auto& orchard_bundle = tx.GetOrchardBundle();
 
@@ -1260,13 +1273,35 @@ bool ContextualCheckTransaction(
             REJECT_INVALID, "bad-tx-v4-after-nu7");
     }
 
+    // ZIP 248: v7 transactions are valid from NU8. Their decoder (Common's
+    // `Transaction::read`) already rejected a v7 transaction whose consensus branch ID is not
+    // NU8's, so a decoded v7 transaction reaches this check only before NU8 or with NU8's
+    // branch ID.
+    if (tx.IsV7() && !nu8Active) {
+        return state.DoS(
+            dosLevelPotentiallyRelaxing,
+            error("ContextualCheckTransaction(): v7 transactions are invalid before NU8"),
+            REJECT_INVALID, "bad-tx-v7-before-nu8");
+    }
+
+    // TEMPORARY (lane pools-1 removes this): zcashd does not yet count a v7 transaction's
+    // ZIP 233 amount, so it would miscount an NSM removal. Reject these v7 transactions
+    // instead. No public network activates NU8 before pools-1 lands.
+    if (tx.IsV7() && tx.GetV7().GetShape().nsm_delta != 0) {
+        return state.DoS(
+            dosLevelPotentiallyRelaxing,
+            error("ContextualCheckTransaction(): v7 NSM removals are not supported yet"),
+            REJECT_INVALID, "bad-tx-v7-unsupported");
+    }
+
     // Rules that apply to NU5 or later:
     if (nu5Active) {
         // Reject transactions with invalid version group id
         if (!futureActive) {
             if (!(tx.nVersionGroupId == SAPLING_VERSION_GROUP_ID ||
                   tx.nVersionGroupId == ZIP225_VERSION_GROUP_ID ||
-                  (nu6point3Active && tx.nVersionGroupId == ZIP248_VERSION_GROUP_ID))) {
+                  (nu6point3Active && tx.nVersionGroupId == V6_VERSION_GROUP_ID) ||
+                  (nu8Active && tx.IsV7()))) {
                 return state.DoS(
                     dosLevelPotentiallyRelaxing,
                     error("ContextualCheckTransaction(): invalid NU5 tx version"),
@@ -1334,19 +1369,30 @@ bool ContextualCheckTransaction(
             }
         }
 
+        // The v7 decoder accepts only version 7 with V7_VERSION_GROUP_ID, and only NU8's
+        // consensus branch ID. The branch ID must also be the current one, as for v5 and v6.
+        if (tx.IsV7() && tx.GetConsensusBranchId() != consensusBranchId) {
+            return state.DoS(
+                dosLevelPotentiallyRelaxing,
+                error(
+                    "ContextualCheckTransaction(): transaction's consensus branch id (%08x) does not match the current consensus branch (%08x)",
+                    tx.GetConsensusBranchId().value_or(0), consensusBranchId),
+                REJECT_INVALID, "bad-tx-consensus-branch-id-mismatch");
+        }
+
         // Reject transactions with invalid version
-        if (tx.nVersionGroupId == ZIP248_VERSION_GROUP_ID) {
-            if (tx.nVersion < ZIP248_MIN_TX_VERSION) {
+        if (tx.nVersionGroupId == V6_VERSION_GROUP_ID) {
+            if (tx.nVersion < V6_MIN_TX_VERSION) {
                 return state.DoS(
                     dosLevelConstricting,
-                    error("ContextualCheckTransaction(): ZIP248 version too low"),
+                    error("ContextualCheckTransaction(): v6 version too low"),
                     REJECT_INVALID, "bad-tx-zip248-version-too-low");
             }
 
-            if (tx.nVersion > ZIP248_MAX_TX_VERSION) {
+            if (tx.nVersion > V6_MAX_TX_VERSION) {
                 return state.DoS(
                     dosLevelPotentiallyRelaxing,
-                    error("ContextualCheckTransaction(): ZIP248 version too high"),
+                    error("ContextualCheckTransaction(): v6 version too high"),
                     REJECT_INVALID, "bad-tx-zip248-version-too-high");
             }
 
@@ -1375,7 +1421,7 @@ bool ContextualCheckTransaction(
             if (!(tx.vJoinSplit.empty())) {
                 return state.DoS(
                     dosLevelPotentiallyRelaxing,
-                    error("ContextualCheckTransaction(): Sprout JoinSplits not allowed in ZIP248 transactions"),
+                    error("ContextualCheckTransaction(): Sprout JoinSplits not allowed in v6 transactions"),
                     REJECT_INVALID, "bad-tx-has-joinsplits");
             }
         }
@@ -1557,8 +1603,11 @@ bool ContextualCheckTransaction(
             case ZIP225_VERSION_GROUP_ID:
                 // Allow V5 transactions while futureActive
                 break;
-            case ZIP248_VERSION_GROUP_ID:
+            case V6_VERSION_GROUP_ID:
                 // Allow V6 transactions while futureActive
+                break;
+            case V7_VERSION_GROUP_ID:
+                // Allow V7 transactions while futureActive
                 break;
             default:
                 return state.DoS(
@@ -1668,7 +1717,7 @@ bool ContextualCheckShieldedInputs(
 }
 
 
-bool CheckTransaction(const CTransaction& tx, CValidationState &state,
+static bool CheckTransactionUnguarded(const CTransaction& tx, CValidationState &state,
                       ProofVerifier& verifier)
 {
     // Don't count coinbase transactions because mining skews the count
@@ -1694,6 +1743,14 @@ bool CheckTransaction(const CTransaction& tx, CValidationState &state,
 
         return true;
     }
+}
+
+bool CheckTransaction(const CTransaction& tx, CValidationState &state,
+                      ProofVerifier& verifier)
+{
+    return MapRustPanicToError("CheckTransaction", state, [&] {
+        return CheckTransactionUnguarded(tx, state, verifier);
+    });
 }
 
 /**
@@ -1741,7 +1798,8 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         if (tx.nVersionGroupId != OVERWINTER_VERSION_GROUP_ID &&
                 tx.nVersionGroupId != SAPLING_VERSION_GROUP_ID &&
                 tx.nVersionGroupId != ZIP225_VERSION_GROUP_ID &&
-                tx.nVersionGroupId != ZIP248_VERSION_GROUP_ID &&
+                tx.nVersionGroupId != V6_VERSION_GROUP_ID &&
+                tx.nVersionGroupId != V7_VERSION_GROUP_ID &&
                 tx.nVersionGroupId != ZFUTURE_VERSION_GROUP_ID) {
             return state.DoS(100, error("CheckTransaction(): unknown tx version group id"),
                     REJECT_INVALID, "bad-tx-version-group-id");
@@ -1775,7 +1833,11 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
     // joinsplits or Orchard actions may be present.
     // Note that orchard_bundle.SpendsEnabled() is false when no
     // Orchard bundle is present, i.e. when nActionsOrchard == 0.
-    if (tx.vin.empty() &&
+    // A v7 transaction met ZIP 248's input and output conditions above (Common's
+    // `NoInputs` and `NoOutputs`), which also count PQ inputs and outputs, the coinbase
+    // bundle, and ZIP 233 removals.
+    if (!tx.IsV7() &&
+        tx.vin.empty() &&
         tx.vJoinSplit.empty() &&
         tx.GetSaplingSpendsCount() == 0 &&
         !orchard_bundle.SpendsEnabled() &&
@@ -1791,7 +1853,8 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
     // Sprout joinsplits or Orchard actions may be present.
     // Note that orchard_bundle.OutputsEnabled() is false when no
     // Orchard bundle is present, i.e. when nActionsOrchard == 0.
-    if (tx.vout.empty() &&
+    if (!tx.IsV7() &&
+        tx.vout.empty() &&
         tx.vJoinSplit.empty() &&
         tx.GetSaplingOutputsCount() == 0 &&
         !orchard_bundle.OutputsEnabled() &&
@@ -2008,13 +2071,21 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         }
     }
 
-    // Check for duplicate inputs
+    // Check for duplicate inputs, within and across the legacy and PQ inputs, which spend
+    // from one coin set (ZIP 273 "Outpoints and coin kinds"). Common's DuplicatePrevout
+    // rejects the same transactions; this check also keeps UpdateCoins from spending one
+    // coin twice.
     set<COutPoint> vInOutPoints;
     for (const CTxIn& txin : tx.vin)
     {
         if (vInOutPoints.count(txin.prevout))
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputs-duplicate");
         vInOutPoints.insert(txin.prevout);
+    }
+    for (const COutPoint& prevout : tx.GetPqPrevouts())
+    {
+        if (!vInOutPoints.insert(prevout).second)
+            return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputs-duplicate");
     }
 
     // Check for duplicate joinsplit nullifiers in this transaction
@@ -2076,6 +2147,13 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
 
     if (tx.IsCoinBase())
     {
+        // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
+        // coinbase input, and the checks below and the BIP 34 check in ContextualCheckBlock
+        // read vin[0]. No public network activates NU8 before coinbase-1 lands.
+        if (tx.IsV7())
+            return state.DoS(100, error("CheckTransaction(): v7 coinbase transactions are not supported yet"),
+                             REJECT_INVALID, "bad-cb-v7-unsupported");
+
         // There should be no joinsplits in a coinbase transaction
         if (tx.vJoinSplit.size() > 0)
             return state.DoS(100, error("CheckTransaction(): coinbase has joinsplits"),
@@ -2178,7 +2256,7 @@ static void RemoveMempoolTxsForOtherBranches(const Consensus::Params& consensus)
     }
 }
 
-bool AcceptToMemoryPool(
+static bool AcceptToMemoryPoolUnguarded(
         const CChainParams& chainparams,
         CTxMemPool& pool, CValidationState &state, const CTransaction &tx, bool fLimitFree,
         bool* pfMissingInputs, bool fRejectAbsurdFee)
@@ -2262,9 +2340,10 @@ bool AcceptToMemoryPool(
     // We don't do the corresponding check for nullifiers, because that would also
     // be redundant, and we have no need to avoid semantic conflicts with Bitcoin
     // backports in the case of the shielded protocol.
-    for (unsigned int i = 0; i < tx.vin.size(); i++)
+    // A PQ input conflicts as a legacy input does: both spend from one coin set.
+    const std::vector<COutPoint> prevouts = tx.GetAllPrevouts();
+    for (const COutPoint& outpoint : prevouts)
     {
-        COutPoint outpoint = tx.vin[i].prevout;
         if (pool.mapNextTx.count(outpoint))
         {
             // Disable replacement feature for now
@@ -2287,8 +2366,8 @@ bool AcceptToMemoryPool(
         // do all inputs exist?
         // Note that this does not check for the presence of actual outputs (see the next check for that),
         // and only helps with filling in pfMissingInputs (to determine missing vs spent).
-        for (const CTxIn txin : tx.vin) {
-            if (!view.HaveCoins(txin.prevout.hash)) {
+        for (const COutPoint& prevout : prevouts) {
+            if (!view.HaveCoins(prevout.hash)) {
                 if (pfMissingInputs)
                     *pfMissingInputs = true;
                 return false; // fMissingInputs and !state.IsInvalid() is used to detect this condition, don't set state.Invalid()
@@ -2352,11 +2431,11 @@ bool AcceptToMemoryPool(
         CAmount nModifiedFees = nFees;
         pool.ApplyDelta(hash, nModifiedFees);
 
-        // Keep track of transactions that spend a coinbase, which we re-scan
-        // during reorgs to ensure COINBASE_MATURITY is still met.
+        // Keep track of transactions that spend a coinbase, with a legacy or a PQ
+        // input, which we re-scan during reorgs to ensure COINBASE_MATURITY is still met.
         bool fSpendsCoinbase = false;
-        for (const CTxIn &txin : tx.vin) {
-            const CCoins *coins = view.AccessCoins(txin.prevout.hash);
+        for (const COutPoint &prevout : tx.GetAllPrevouts()) {
+            const CCoins *coins = view.AccessCoins(prevout.hash);
             if (coins->IsCoinBase()) {
                 fSpendsCoinbase = true;
                 break;
@@ -2514,6 +2593,17 @@ bool AcceptToMemoryPool(
         "poolsize", poolsz.c_str());
 
     return true;
+}
+
+bool AcceptToMemoryPool(
+        const CChainParams& chainparams,
+        CTxMemPool& pool, CValidationState &state, const CTransaction &tx, bool fLimitFree,
+        bool* pfMissingInputs, bool fRejectAbsurdFee)
+{
+    return MapRustPanicToError("AcceptToMemoryPool", state, [&] {
+        return AcceptToMemoryPoolUnguarded(
+            chainparams, pool, state, tx, fLimitFree, pfMissingInputs, fRejectAbsurdFee);
+    });
 }
 
 bool GetTimestampIndex(unsigned int high, unsigned int low, bool fActiveOnly,
@@ -3027,12 +3117,14 @@ void static InvalidBlockFound(CBlockIndex *pindex, const CValidationState &state
 
 void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo &txundo, int nHeight)
 {
-    // mark inputs spent
+    // mark inputs spent: the legacy inputs, then the PQ inputs of a v7 transaction, which
+    // spend from the same coin set (ZIP 273 "Outpoints and coin kinds")
     if (!tx.IsCoinBase()) {
-        txundo.vprevout.reserve(tx.vin.size());
-        for (const CTxIn &txin : tx.vin) {
-            CCoinsModifier coins = inputs.ModifyCoins(txin.prevout.hash);
-            unsigned nPos = txin.prevout.n;
+        const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
+        txundo.vprevout.reserve(tx.vin.size() + pqPrevouts.size());
+        auto spend = [&](const COutPoint& prevout) {
+            CCoinsModifier coins = inputs.ModifyCoins(prevout.hash);
+            unsigned nPos = prevout.n;
 
             if (nPos >= coins->vout.size() || coins->vout[nPos].IsNull())
                 assert(false);
@@ -3044,7 +3136,14 @@ void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo &txund
                 undo.nHeight = coins->nHeight;
                 undo.fCoinBase = coins->fCoinBase;
                 undo.nVersion = coins->nVersion;
+                undo.nLegacyOutputs = coins->nLegacyOutputs;
             }
+        };
+        for (const CTxIn &txin : tx.vin) {
+            spend(txin.prevout);
+        }
+        for (const COutPoint &prevout : pqPrevouts) {
+            spend(prevout);
         }
     }
 
@@ -3099,7 +3198,7 @@ bool CheckTxShieldedInputs(
     return true;
 }
 
-bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, const Consensus::Params& consensusParams)
+bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, const Consensus::Params& consensusParams, CAmount* pTxFee)
 {
     assert(!tx.IsCoinBase());
 
@@ -3110,13 +3209,29 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
         if (!inputs.HaveInputs(tx))
             return state.Invalid(false, 0, "", "Inputs unavailable");
 
+        // The PQ inputs of a v7 transaction follow its legacy inputs. Both kinds spend from
+        // the one transparent coin set (ZIP 273 "Outpoints and coin kinds").
+        const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
+
         CAmount nValueIn = 0;
         CAmount nFees = 0;
-        for (unsigned int i = 0; i < tx.vin.size(); i++)
+        for (unsigned int i = 0; i < tx.vin.size() + pqPrevouts.size(); i++)
         {
-            const COutPoint &prevout = tx.vin[i].prevout;
+            const bool fPqInput = i >= tx.vin.size();
+            const COutPoint &prevout = fPqInput ? pqPrevouts[i - tx.vin.size()] : tx.vin[i].prevout;
             const CCoins *coins = inputs.AccessCoins(prevout.hash);
             assert(coins);
+
+            // A legacy input, of any transaction version, may spend only a legacy coin,
+            // and a PQ input only a PQ coin (ZIP 273 consensus rule 3). Zakura:
+            // LegacyInputSpendsPqCoin and PqInputSpendsLegacyCoin in the transaction
+            // verifier (zakura-consensus/src/transaction.rs:1017,1155), and
+            // TransparentSpendKindMismatch in the state (zakura-state/src/service/check/utxo.rs:81-87).
+            // This check runs below checkpoints too.
+            if (coins->IsPqCoin(prevout.n) != fPqInput) {
+                return state.DoS(100, false, REJECT_INVALID,
+                    fPqInput ? "bad-txns-pq-input-spends-legacy-coin" : "bad-txns-legacy-input-spends-pq-coin");
+            }
 
             if (coins->IsCoinBase()) {
                 // Ensure that coinbases are matured
@@ -3126,11 +3241,15 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
                         strprintf("tried to spend coinbase at depth %d", nSpendHeight - coins->nHeight));
                 }
 
-                // Ensure that coinbases cannot be spent to transparent outputs
-                // Disabled on regtest
+                // Ensure that coinbases cannot be spent to transparent outputs, legacy or
+                // PQ (ZIP 273 "Consensus rules"). Zakura counts PQ outputs
+                // as transparent outputs in `coinbase_spend_restriction`
+                // (zakura-chain/src/transaction.rs:648-662).
+                // Disabled on regtest, as Zakura's Regtest disables it too
+                // (zakura-chain/src/parameters/network/testnet.rs:1589).
                 if (fCoinbaseEnforcedShieldingEnabled &&
                     consensusParams.fCoinbaseMustBeShielded &&
-                    !tx.vout.empty()) {
+                    (!tx.vout.empty() || (tx.IsV7() && !tx.GetV7().GetShape().pq_outputs.empty()))) {
                     return state.Invalid(
                         error("CheckInputs(): tried to spend coinbase with transparent outputs"),
                         REJECT_INVALID, "bad-txns-coinbase-spend-has-transparent-outputs");
@@ -3142,6 +3261,31 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
             if (!MoneyRange(coins->vout[prevout.n].nValue) || !MoneyRange(nValueIn))
                 return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputvalues-outofrange");
 
+        }
+
+        // The transparent delta of a v7 transaction must equal the value of its legacy and
+        // PQ inputs less the value of its legacy and PQ outputs (ZIP 248 "Transparent
+        // Bundle"; ZIP 273 consensus rule 5). Common takes the delta as given when it
+        // prepares PQ inputs (transaction/pq.rs:122), so the full validator checks it, as
+        // Zakura's `transparent_delta_matches_spent_outputs` does
+        // (zakura-consensus/src/transaction/zip248.rs:235-268).
+        if (tx.IsV7()) {
+            CAmount nTransparentValueOut = 0;
+            for (const CTxOut& out : tx.vout) {
+                nTransparentValueOut += out.nValue;
+                if (!MoneyRange(out.nValue) || !MoneyRange(nTransparentValueOut))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
+            }
+            for (const auto& out : tx.GetV7().GetShape().pq_outputs) {
+                nTransparentValueOut += out.value;
+                if (!MoneyRange(out.value) || !MoneyRange(nTransparentValueOut))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
+            }
+            const CAmount transparentDelta = tx.GetV7().GetShape().transparent_delta;
+            if (transparentDelta != nValueIn - nTransparentValueOut) {
+                return state.DoS(100, false, REJECT_INVALID, "bad-txns-v7-transparent-delta-mismatch", BodyCorruption::Default,
+                    strprintf("transparent delta %d, value in %d, value out %d", transparentDelta, nValueIn, nTransparentValueOut));
+            }
         }
 
         try {
@@ -3164,13 +3308,27 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-in-belowout", BodyCorruption::Default,
                 strprintf("value in (%s) < value out (%s)", FormatMoney(nValueIn), FormatMoney(nValueOut)));
 
-        // Tally transaction fees
-        CAmount nTxFee = nValueIn - nValueOut;
+        // Tally transaction fees. The fee of a v7 transaction is its negated fee delta
+        // (ZIP 248 "ValuePoolDelta"), which Common balances against the other deltas,
+        // including a ZIP 233 removal. Zakura's `miner_fee` returns the same
+        // (zakura-consensus/src/transaction.rs:843-851).
+        CAmount nTxFee = tx.IsV7() ? -tx.GetV7().GetShape().fee_delta : nValueIn - nValueOut;
+        // The fee of a v7 transaction must equal the value it leaves, less a ZIP 233
+        // removal. Common's balance rule (lane rules-1) implies this. The check stays so
+        // that ConnectBlock never pays out a fee that the transaction does not leave.
+        // nValueIn and nValueOut take the shielded values from the bundles and the
+        // transparent values from the spent coins.
+        if (tx.IsV7() && nTxFee != nValueIn - nValueOut + tx.GetV7().GetShape().nsm_delta) {
+            return state.DoS(100, false, REJECT_INVALID, "bad-txns-v7-fee-delta-mismatch", BodyCorruption::Default,
+                strprintf("fee %d, value in %d, value out %d", nTxFee, nValueIn, nValueOut));
+        }
         if (nTxFee < 0)
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-fee-negative");
         nFees += nTxFee;
         if (!MoneyRange(nFees))
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-fee-outofrange");
+        if (pTxFee)
+            *pTxFee = nTxFee;
     }
     return true;
 }
@@ -3186,11 +3344,12 @@ bool ContextualCheckInputs(
     PrecomputedTransactionData& txdata,
     const Consensus::Params& consensusParams,
     uint32_t consensusBranchId,
-    std::vector<CScriptCheck> *pvChecks)
+    std::vector<CScriptCheck> *pvChecks,
+    CAmount* pTxFee)
 {
     if (!tx.IsCoinBase())
     {
-        if (!Consensus::CheckTxInputs(tx, state, inputs, GetSpendHeight(inputs), consensusParams)) {
+        if (!Consensus::CheckTxInputs(tx, state, inputs, GetSpendHeight(inputs), consensusParams, pTxFee)) {
             return false;
         }
 
@@ -3204,6 +3363,11 @@ bool ContextualCheckInputs(
         // Skip ECDSA signature verification when connecting blocks
         // before the last block chain checkpoint. This is safe because block merkle hashes are
         // still computed and checked, and any change will be caught at the next checkpoint.
+        //
+        // TEMPORARY (lane scripts-1 adds this): the scripts of PQ inputs are not verified
+        // yet. Common verifies them through `Precomputed::verify_pq_input`, which needs the
+        // v7 digests of lane digests-1. No public network activates NU8 before both lanes
+        // land.
         if (fScriptChecks) {
             for (unsigned int i = 0; i < tx.vin.size(); i++) {
                 const COutPoint &prevout = tx.vin[i].prevout;
@@ -3334,6 +3498,7 @@ static bool ApplyTxInUndo(const CTxInUndo& undo, CCoinsViewCache& view, const CO
         coins->fCoinBase = undo.fCoinBase;
         coins->nHeight = undo.nHeight;
         coins->nVersion = undo.nVersion;
+        coins->nLegacyOutputs = undo.nLegacyOutputs;
     } else {
         if (coins->IsPruned())
             fClean = fClean && error("%s: undo data adding output to missing transaction", __func__);
@@ -3437,9 +3602,16 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
         // restore inputs
         if (i > 0) { // not coinbases
             const CTxUndo &txundo = blockUndo.vtxundo[i-1];
-            if (txundo.vprevout.size() != tx.vin.size()) {
+            const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
+            if (txundo.vprevout.size() != tx.vin.size() + pqPrevouts.size()) {
                 error("DisconnectBlock(): transaction and undo data inconsistent");
                 return DISCONNECT_FAILED;
+            }
+            // The undo data lists the legacy inputs, then the PQ inputs, so restore the PQ
+            // inputs first. The insight indexes hold no PQ coins (lane rpc-1 adds them).
+            for (unsigned int j = pqPrevouts.size(); j-- > 0;) {
+                if (!ApplyTxInUndo(txundo.vprevout[tx.vin.size() + j], view, pqPrevouts[j]))
+                    fClean = false;
             }
             for (unsigned int j = tx.vin.size(); j-- > 0;) {
                 const COutPoint &out = tx.vin[j].prevout;
@@ -3701,7 +3873,7 @@ static std::optional<CAmount> NextNSMValueBalance(
     return *parentBalance + consensusParams.GetBlockSubsidy(nHeight) - chainSupplyDelta;
 }
 
-bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pindex,
+static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, CBlockIndex* pindex,
                   CCoinsViewCache& view, const CChainParams& chainparams,
                   bool fJustCheck, CheckAs blockChecks)
 {
@@ -4088,9 +4260,25 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                 allPrevOutputs.push_back(prevout);
             }
 
-            // Which orphan pool entries must we evict?
-            for (size_t j = 0; j < tx.vin.size(); j++) {
-                auto itByPrev = mapOrphanTransactionsByPrev.find(tx.vin[j].prevout);
+            // PQ coins belong to the transparent chain value pool (ZIP 273 "Value pool delta").
+            const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
+            for (const COutPoint& pqPrevout : pqPrevouts) {
+                try {
+                    transparentValueDelta -= view.GetOutputFor(pqPrevout).nValue;
+                } catch (const std::runtime_error& e) {
+                    return state.DoS(100, error("%s: %s", __func__, e.what()),
+                        REJECT_INVALID, "bad-txns-input-value-out-of-range");
+                }
+                if (!MoneyDeltaRange(transparentValueDelta)) {
+                    return state.DoS(100, error("%s: transparent value delta out of range: %d at height %d", __func__, transparentValueDelta, pindex->nHeight),
+                        REJECT_INVALID, "bad-transparent-value-delta-out-of-range");
+                }
+            }
+
+            // Which orphan pool entries must we evict? They may spend a legacy or a PQ coin.
+            for (size_t j = 0; j < tx.vin.size() + pqPrevouts.size(); j++) {
+                const COutPoint& prevout = j < tx.vin.size() ? tx.vin[j].prevout : pqPrevouts[j - tx.vin.size()];
+                auto itByPrev = mapOrphanTransactionsByPrev.find(prevout);
                 if (itByPrev == mapOrphanTransactionsByPrev.end()) continue;
                 for (auto mi = itByPrev->second.begin(); mi != itByPrev->second.end(); ++mi) {
                     const CTransaction& orphanTx = (*mi)->second.tx;
@@ -4166,13 +4354,15 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                     REJECT_INVALID, "bad-chain-supply-delta-out-of-range");
             }
         } else {
-            CAmount txFee;
-            try {
-                txFee = view.GetValueIn(tx) - tx.GetValueOut();
-            } catch (const std::runtime_error& e) {
-                return state.DoS(100, error("%s: tx value out of range at height %d", __func__, pindex->nHeight),
-                    REJECT_INVALID, "bad-txns-value-out-of-range");
-            }
+            // Consensus::CheckTxInputs returns the fee: the negated fee delta of a v7
+            // transaction, and the value in less the value out otherwise.
+            CAmount txFee = 0;
+            std::vector<CScriptCheck> vChecks;
+            if (!ContextualCheckInputs(tx, state, view, fExpensiveChecks, flags, fCacheResults, txdata.back(), consensusParams, consensusBranchId, nScriptCheckThreads ? &vChecks : NULL, &txFee))
+                return error("%s: CheckInputs on %s failed with %s", __func__,
+                    tx.GetHash().ToString(), FormatStateMessage(state));
+            control.Add(vChecks);
+
             if (!MoneyRange(txFee)) {
                 return state.DoS(100, error("%s: transaction fee out of range: %d at height %d", __func__, txFee, pindex->nHeight),
                     REJECT_INVALID, "bad-txns-fee-out-of-range");
@@ -4191,12 +4381,6 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                 return state.DoS(100, error("%s: chain supply delta out of range: %d at height %d", __func__, chainSupplyDelta, pindex->nHeight),
                     REJECT_INVALID, "bad-chain-supply-delta-out-of-range");
             }
-
-            std::vector<CScriptCheck> vChecks;
-            if (!ContextualCheckInputs(tx, state, view, fExpensiveChecks, flags, fCacheResults, txdata.back(), consensusParams, consensusBranchId, nScriptCheckThreads ? &vChecks : NULL))
-                return error("%s: CheckInputs on %s failed with %s", __func__,
-                    tx.GetHash().ToString(), FormatStateMessage(state));
-            control.Add(vChecks);
         }
 
         // Check shielded inputs.
@@ -4318,6 +4502,13 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
         }
 
         for (const auto& out : tx.vout) {
+            transparentValueDelta += out.nValue;
+            if (!MoneyDeltaRange(transparentValueDelta)) {
+                return state.DoS(100, error("%s: transparent value delta out of range: %d at height %d", __func__, transparentValueDelta, pindex->nHeight),
+                    REJECT_INVALID, "bad-transparent-value-delta-out-of-range");
+            }
+        }
+        for (const CTxOut& out : tx.GetPqOutputs()) {
             transparentValueDelta += out.nValue;
             if (!MoneyDeltaRange(transparentValueDelta)) {
                 return state.DoS(100, error("%s: transparent value delta out of range: %d at height %d", __func__, transparentValueDelta, pindex->nHeight),
@@ -4774,6 +4965,15 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     }
 
     return true;
+}
+
+bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pindex,
+                  CCoinsViewCache& view, const CChainParams& chainparams,
+                  bool fJustCheck, CheckAs blockChecks)
+{
+    return MapRustPanicToError("ConnectBlock", state, [&] {
+        return ConnectBlockUnguarded(block, state, pindex, view, chainparams, fJustCheck, blockChecks);
+    });
 }
 
 enum FlushStateMode {
@@ -6526,7 +6726,7 @@ bool ContextualCheckBlockHeader(
     return true;
 }
 
-bool ContextualCheckBlock(
+static bool ContextualCheckBlockUnguarded(
     const CBlock& block, CValidationState& state,
     const CChainParams& chainparams, CBlockIndex * const pindexPrev,
     bool fCheckTransactions)
@@ -6577,6 +6777,12 @@ bool ContextualCheckBlock(
     // section '6.8 Bitcoin Improvement Proposals').
     if (nHeight > 0)
     {
+        // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
+        // vin[0]; its coinbase bundle carries the block height.
+        if (block.vtx[0].IsV7()) {
+            return state.DoS(100, error("%s: v7 coinbase transactions are not supported yet", __func__),
+                             REJECT_INVALID, "bad-cb-v7-unsupported");
+        }
         CScript expect = CScript() << nHeight;
         if (block.vtx[0].vin[0].scriptSig.size() < expect.size() ||
             !std::equal(expect.begin(), expect.end(), block.vtx[0].vin[0].scriptSig.begin())) {
@@ -6624,6 +6830,16 @@ bool ContextualCheckBlock(
     }
 
     return true;
+}
+
+bool ContextualCheckBlock(
+    const CBlock& block, CValidationState& state,
+    const CChainParams& chainparams, CBlockIndex * const pindexPrev,
+    bool fCheckTransactions)
+{
+    return MapRustPanicToError("ContextualCheckBlock", state, [&] {
+        return ContextualCheckBlockUnguarded(block, state, chainparams, pindexPrev, fCheckTransactions);
+    });
 }
 
 static bool AcceptBlockHeader(const CBlockHeader& block, CValidationState& state, const CChainParams& chainparams, CBlockIndex** ppindex=NULL)
@@ -8614,12 +8830,12 @@ void static ProcessOrphanTx(const CChainParams& chainparams, std::set<uint256>& 
         {
             LogPrint("mempool", "   accepted orphan tx %s\n", orphanHash.ToString());
             RelayTransaction(orphanTx);
-            for (unsigned int i = 0; i < orphanTx.vout.size(); i++) {
-                auto it_by_prev = mapOrphanTransactionsByPrev.find(COutPoint(orphanHash, i));
-                if (it_by_prev != mapOrphanTransactionsByPrev.end()) {
-                    for (const auto& elem : it_by_prev->second) {
-                        orphan_work_set.insert(elem->first);
-                    }
+            // Orphans that spend any legacy or PQ output of orphanTx.
+            for (auto it_by_prev = mapOrphanTransactionsByPrev.lower_bound(COutPoint(orphanHash, 0));
+                 it_by_prev != mapOrphanTransactionsByPrev.end() && it_by_prev->first.hash == orphanHash;
+                 ++it_by_prev) {
+                for (const auto& elem : it_by_prev->second) {
+                    orphan_work_set.insert(elem->first);
                 }
             }
             EraseOrphanTx(orphanHash);
@@ -9189,12 +9405,12 @@ bool static ProcessMessage(const CChainParams& chainparams, CNode* pfrom, string
         {
             mempool.check(pcoinsTip);
             RelayTransaction(tx);
-            for (unsigned int i = 0; i < tx.vout.size(); i++) {
-                auto it_by_prev = mapOrphanTransactionsByPrev.find(COutPoint(txid, i));
-                if (it_by_prev != mapOrphanTransactionsByPrev.end()) {
-                    for (const auto& elem : it_by_prev->second) {
-                        pfrom->orphan_work_set.insert(elem->first);
-                    }
+            // Orphans that spend any legacy or PQ output of tx.
+            for (auto it_by_prev = mapOrphanTransactionsByPrev.lower_bound(COutPoint(txid, 0));
+                 it_by_prev != mapOrphanTransactionsByPrev.end() && it_by_prev->first.hash == txid;
+                 ++it_by_prev) {
+                for (const auto& elem : it_by_prev->second) {
+                    pfrom->orphan_work_set.insert(elem->first);
                 }
             }
 
@@ -9214,15 +9430,17 @@ bool static ProcessMessage(const CChainParams& chainparams, CNode* pfrom, string
                  !tx.GetIronwoodBundle().IsPresent())
         {
             bool fRejectedParents = false; // It may be the case that the orphan's parents have all been rejected
-            for (const CTxIn& txin : tx.vin) {
-                if (recentRejects->contains(txin.prevout.hash)) {
+            // The parents include those that a PQ input spends from.
+            const std::vector<COutPoint> prevouts = tx.GetAllPrevouts();
+            for (const COutPoint& prevout : prevouts) {
+                if (recentRejects->contains(prevout.hash)) {
                     fRejectedParents = true;
                     break;
                 }
             }
             if (!fRejectedParents) {
-                for (const CTxIn& txin : tx.vin) {
-                    CInv inv(MSG_TX, txin.prevout.hash);
+                for (const COutPoint& prevout : prevouts) {
+                    CInv inv(MSG_TX, prevout.hash);
                     pfrom->AddKnownTxId(inv.hash);
                     if (!AlreadyHave(inv)) pfrom->AskFor(inv);
                 }
