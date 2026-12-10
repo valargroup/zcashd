@@ -843,3 +843,26 @@ TEST_F(NU8Vectors, BranchTable) {
         }
     }
 }
+
+// case-9 (tab:header): only version 7 with fOverwintered and VGID 0x8787A320 is v7. (a)
+// fOverwintered = 0 is no v7 transaction; (b) v6's VGID 0xD884B698, (c) v5's VGID, (d)
+// 0x8787A321, and (e) version 8 with the v7 VGID are parse errors ("bad tx header" and
+// "expected the v7 version group ID" in Zakura's codec, cases.md case-9).
+TEST_F(NU8Vectors, HeaderTable) {
+    const Bytes valid = LegacyTx();
+    ExpectDecodes(valid, "valid");
+    auto withHeader = [&](uint32_t header, uint32_t vgid) {
+        Wire w = Wire::Decode(valid);
+        w.header = header;
+        w.versionGroupId = vgid;
+        return w.Encode();
+    };
+
+    // (a) Without fOverwintered the decoder reads a pre-Overwinter transaction, whose
+    // input count is the first VGID byte (0x20), and runs out of bytes.
+    ExpectParseError(withHeader(0x00000007, V7_VERSION_GROUP_ID), "(a)", "end of data");
+    ExpectParseError(withHeader(V7_HEADER, V6_VERSION_GROUP_ID), "(b)", "Unknown transaction format");
+    ExpectParseError(withHeader(V7_HEADER, ZIP225_VERSION_GROUP_ID), "(c)", "Unknown transaction format");
+    ExpectParseError(withHeader(V7_HEADER, 0x8787A321), "(d)", "Unknown transaction format");
+    ExpectParseError(withHeader(0x80000008, V7_VERSION_GROUP_ID), "(e)", "Unknown transaction format");
+}
