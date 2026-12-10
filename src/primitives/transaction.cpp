@@ -319,6 +319,34 @@ CTransaction& CTransaction::operator=(const CTransaction &tx) {
     return *this;
 }
 
+std::vector<COutPoint> CTransaction::GetPqPrevouts() const
+{
+    std::vector<COutPoint> prevouts;
+    if (v7Data) {
+        const auto& inputs = v7Data->GetShape().pq_inputs;
+        prevouts.reserve(inputs.size());
+        for (const auto& input : inputs) {
+            std::array<uint8_t, 32> hash;
+            std::copy(input.prevout_hash.begin(), input.prevout_hash.end(), hash.begin());
+            prevouts.emplace_back(uint256::FromRawBytes(hash), input.prevout_n);
+        }
+    }
+    return prevouts;
+}
+
+std::vector<CTxOut> CTransaction::GetPqOutputs() const
+{
+    std::vector<CTxOut> outputs;
+    if (v7Data) {
+        const auto& pqOutputs = v7Data->GetShape().pq_outputs;
+        outputs.reserve(pqOutputs.size());
+        for (const auto& output : pqOutputs) {
+            outputs.emplace_back(output.value, CScript(output.script.begin(), output.script.end()));
+        }
+    }
+    return outputs;
+}
+
 CAmount CTransaction::GetValueOut() const
 {
     CAmount nValueOut = 0;

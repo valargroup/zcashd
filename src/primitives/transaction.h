@@ -849,6 +849,20 @@ public:
         return v7Data.value();
     }
 
+    /**
+     * Returns the outpoints that the PQ inputs of a v7 transaction spend, in order, and
+     * nothing for earlier versions. The PQ inputs follow the legacy inputs in `vin`, and
+     * they spend from the same coin set (ZIP 273 "Outpoints and coin kinds").
+     */
+    std::vector<COutPoint> GetPqPrevouts() const;
+
+    /**
+     * Returns the PQ outputs of a v7 transaction, in order, and nothing for earlier
+     * versions. Each script holds the 34 raw bytes `format || scheme || commitment` that a
+     * PQ coin stores. PQ output j has outpoint (txid, vout.size() + j) (ZIP 248).
+     */
+    std::vector<CTxOut> GetPqOutputs() const;
+
     friend bool operator==(const CTransaction& a, const CTransaction& b)
     {
         return a.wtxid.hash == b.wtxid.hash;
