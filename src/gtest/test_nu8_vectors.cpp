@@ -1765,3 +1765,73 @@ TEST_F(NU8Vectors, LockboxListConsensus) {
     NU8_VECTORS_NEED("pools-1");
     FAIL() << "coinbase-1, pools-1: mine coinbases with IDs 2 and with ID 1 where FDLDF pays nothing";
 }
+
+// ---------------------------------------------------------------------------------------
+// Bonsai known answer (scripts-1).
+
+namespace {
+
+Bytes KatDigest()
+{
+    // The PQ-only vector's first PQ digest, in internal byte order (cases.md case-64).
+    return ParseHex("d56f9ddbaf065520e13ed8acb6b23086349264d04d10ce2622025ed7836f111e");
+}
+
+bool Verify(const Bytes& pk, const Bytes& message, const Bytes& context, const Bytes& sig)
+{
+    return v7_test::bonsai_verify(Slice(pk), Slice(message), Slice(context), Slice(sig));
+}
+
+Bytes Ascii(const std::string& s)
+{
+    return Bytes(s.begin(), s.end());
+}
+
+} // namespace
+
+// case-64, case-72 (tab:kat, tab:construction): Common's published Bonsai test key signs
+// D under `ZcashT` with deterministic bytes whose SHA-256 is pinned (refresh.md section 1,
+// R-4). The signature verifies under `ZcashT` only: not under (a) each old per-network
+// context, (b) the empty context, or (c) the context moved into the message. Common #868
+// (draft) or a Bonsai version other than 0.4.0-rc.2 would change the bytes.
+TEST_F(NU8Vectors, BonsaiKnownAnswer) {
+    const Bytes pk = ToBytes(v7_test::kat_public_key());
+    EXPECT_EQ(HexStr(pk),
+        "c7dafd90b356690c2fc2e5f89bbe5174172acde07a43fca7707acc43382bdc05"
+        "806b20424cc28f12");
+    const Bytes context = ToBytes(v7_test::pq_signing_context());
+    EXPECT_EQ(context, Ascii("ZcashT"));
+
+    const Bytes d = KatDigest();
+    const Bytes sig = ToBytes(v7_test::kat_sign(Slice(d), Slice(context)));
+    EXPECT_EQ(sig.size(), 7812u);
+    EXPECT_EQ(Sha256Hex(sig), "e9fa9596526019b46f4ce631433e0929b805ef011eddc64b6ccb8660e63cfbac");
+    // Signing is deterministic.
+    EXPECT_EQ(ToBytes(v7_test::kat_sign(Slice(d), Slice(context))), sig);
+    EXPECT_TRUE(Verify(pk, d, context, sig));
+
+    // (a) The old per-network contexts `ZCASH/PQ/OUT/{main,test,regtest}` 00 01.
+    for (const std::string net : {"main", "test", "regtest"}) {
+        Bytes old = Concat(Ascii("ZCASH/PQ/OUT/" + net), {0x00, 0x01});
+        EXPECT_FALSE(Verify(pk, d, old, sig)) << net;
+    }
+    // (b) The empty context.
+    EXPECT_FALSE(Verify(pk, d, {}, sig));
+    const Bytes emptyContextSig = ToBytes(v7_test::kat_sign(Slice(d), Slice(Bytes{})));
+    EXPECT_EQ(Sha256Hex(emptyContextSig), "ba9bc26830ab72fbf42121ccf7f3a471591293ded1edbba022e88a00a013f9e9");
+    // (c) The context moved into the message: 00 06 "ZcashT" ‖ D under the empty context.
+    EXPECT_FALSE(Verify(pk, Concat(Concat({0x00, 0x06}, context), d), {}, sig));
+    // Another digest.
+    Bytes other = d;
+    other[0] ^= 1;
+    EXPECT_FALSE(Verify(pk, other, context, sig));
+}
+
+// case-64, case-217: one PQ spend signed under `ZcashT` verifies through the bridge on
+// Mainnet, Testnet and Regtest parameters alike (Common pq.rs:236 takes no network).
+TEST_F(NU8Vectors, BonsaiKnownAnswerEveryNetwork) {
+    NU8_VECTORS_NEED("digests-1");
+    NU8_VECTORS_NEED("scripts-1");
+    FAIL() << "scripts-1: sign a PQ spend with v7_test::kat_sign and verify it with "
+              "v7::Precomputed::verify_pq_input under each network's parameters";
+}
