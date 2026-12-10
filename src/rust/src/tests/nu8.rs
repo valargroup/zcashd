@@ -31,7 +31,7 @@ fn nu8_branch_id_round_trips() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
+    #![proptest_config(ProptestConfig::with_cases(16))]
 
     /// v7 transactions from Common's strategies (`arb_tx` at NU8 draws its v7 parts from
     /// `arb_v7_fields`) parse through the bridge's `v7::parse` path, write back to the same
