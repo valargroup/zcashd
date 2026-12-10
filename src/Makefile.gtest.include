@@ -40,6 +40,7 @@ zcash_gtest_SOURCES = \
 	gtest/test_nu8_bridge.cpp \
 	gtest/test_nu8_codec.cpp \
 	gtest/test_nu8_coins.cpp \
+	gtest/test_nu8_pools.cpp \
 	gtest/test_nu8_rules.cpp \
 	gtest/test_nu8_upgrades.cpp \
 	gtest/test_mempool.cpp \
