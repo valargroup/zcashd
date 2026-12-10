@@ -804,8 +804,8 @@ bool AddOrphanTx(const CTransaction& tx, NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(c
 
     auto ret = mapOrphanTransactions.emplace(hash, COrphanTx{tx, peer, GetTime() + ORPHAN_TX_EXPIRE_TIME});
     assert(ret.second);
-    for (const CTxIn& txin : tx.vin) {
-        mapOrphanTransactionsByPrev[txin.prevout].insert(ret.first);
+    for (const COutPoint& prevout : tx.GetAllPrevouts()) {
+        mapOrphanTransactionsByPrev[prevout].insert(ret.first);
     }
 
     LogPrint("mempool", "stored orphan tx %s (mapsz %u outsz %u)\n", hash.ToString(),
@@ -818,9 +818,9 @@ int static EraseOrphanTx(uint256 hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
     map<uint256, COrphanTx>::iterator it = mapOrphanTransactions.find(hash);
     if (it == mapOrphanTransactions.end())
         return 0;
-    for (const CTxIn& txin : it->second.tx.vin)
+    for (const COutPoint& prevout : it->second.tx.GetAllPrevouts())
     {
-        auto itPrev = mapOrphanTransactionsByPrev.find(txin.prevout);
+        auto itPrev = mapOrphanTransactionsByPrev.find(prevout);
         if (itPrev == mapOrphanTransactionsByPrev.end())
             continue;
         itPrev->second.erase(it);
@@ -4238,9 +4238,11 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                 allPrevOutputs.push_back(prevout);
             }
 
-            // Which orphan pool entries must we evict?
-            for (size_t j = 0; j < tx.vin.size(); j++) {
-                auto itByPrev = mapOrphanTransactionsByPrev.find(tx.vin[j].prevout);
+            // Which orphan pool entries must we evict? They may spend a legacy or a PQ coin.
+            const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
+            for (size_t j = 0; j < tx.vin.size() + pqPrevouts.size(); j++) {
+                const COutPoint& prevout = j < tx.vin.size() ? tx.vin[j].prevout : pqPrevouts[j - tx.vin.size()];
+                auto itByPrev = mapOrphanTransactionsByPrev.find(prevout);
                 if (itByPrev == mapOrphanTransactionsByPrev.end()) continue;
                 for (auto mi = itByPrev->second.begin(); mi != itByPrev->second.end(); ++mi) {
                     const CTransaction& orphanTx = (*mi)->second.tx;
@@ -8785,12 +8787,12 @@ void static ProcessOrphanTx(const CChainParams& chainparams, std::set<uint256>& 
         {
             LogPrint("mempool", "   accepted orphan tx %s\n", orphanHash.ToString());
             RelayTransaction(orphanTx);
-            for (unsigned int i = 0; i < orphanTx.vout.size(); i++) {
-                auto it_by_prev = mapOrphanTransactionsByPrev.find(COutPoint(orphanHash, i));
-                if (it_by_prev != mapOrphanTransactionsByPrev.end()) {
-                    for (const auto& elem : it_by_prev->second) {
-                        orphan_work_set.insert(elem->first);
-                    }
+            // Orphans that spend any legacy or PQ output of orphanTx.
+            for (auto it_by_prev = mapOrphanTransactionsByPrev.lower_bound(COutPoint(orphanHash, 0));
+                 it_by_prev != mapOrphanTransactionsByPrev.end() && it_by_prev->first.hash == orphanHash;
+                 ++it_by_prev) {
+                for (const auto& elem : it_by_prev->second) {
+                    orphan_work_set.insert(elem->first);
                 }
             }
             EraseOrphanTx(orphanHash);
@@ -9360,12 +9362,12 @@ bool static ProcessMessage(const CChainParams& chainparams, CNode* pfrom, string
         {
             mempool.check(pcoinsTip);
             RelayTransaction(tx);
-            for (unsigned int i = 0; i < tx.vout.size(); i++) {
-                auto it_by_prev = mapOrphanTransactionsByPrev.find(COutPoint(txid, i));
-                if (it_by_prev != mapOrphanTransactionsByPrev.end()) {
-                    for (const auto& elem : it_by_prev->second) {
-                        pfrom->orphan_work_set.insert(elem->first);
-                    }
+            // Orphans that spend any legacy or PQ output of tx.
+            for (auto it_by_prev = mapOrphanTransactionsByPrev.lower_bound(COutPoint(txid, 0));
+                 it_by_prev != mapOrphanTransactionsByPrev.end() && it_by_prev->first.hash == txid;
+                 ++it_by_prev) {
+                for (const auto& elem : it_by_prev->second) {
+                    pfrom->orphan_work_set.insert(elem->first);
                 }
             }
 
