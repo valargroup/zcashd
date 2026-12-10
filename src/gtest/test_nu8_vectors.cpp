@@ -1347,3 +1347,76 @@ TEST_F(NU8Vectors, MapCountTable) {
         }
     }
 }
+
+// case-23, case-131 (tab:coinbase-wire): the v7 coinbase bundle's wire layout
+// ([Zcodec]:552; Common v7/coinbase.rs:225-400).
+TEST_F(NU8Vectors, CoinbaseWireTable) {
+    const Bytes valid = CoinbaseTx();
+    ExpectDecodes(valid, "valid");
+    auto edit = [&](const std::function<void(CoinbaseEffects&)>& change) {
+        Wire w = Wire::Decode(valid);
+        auto c = CoinbaseEffects::Decode(w.Get(EFFECTS, 1).payload);
+        change(c);
+        w.Get(EFFECTS, 1).payload = c.Encode();
+        return w.Encode();
+    };
+
+    // (a) coinbaseDataLen 94 decodes; 95 is a parse error.
+    ExpectDecodes(edit([](auto& c) { c.coinbaseData = Bytes(94, 0xae); }), "(a) 94");
+    ExpectParseError(edit([](auto& c) { c.coinbaseData = Bytes(95, 0xae); }), "(a) 95", "coinbaseData is longer");
+
+    // (b) lockboxId 0x02000000 decodes; 0x02000001 is above MAX_COMPACT_SIZE.
+    ExpectDecodes(edit([](auto& c) { c.deposits[0].first = MAX_COMPACT_SIZE; }), "(b) 0x02000000");
+    ExpectParseError(edit([](auto& c) { c.deposits[0].first = MAX_COMPACT_SIZE + 1; }), "(b) 0x02000001");
+
+    // (c) A pollDigest with nMinerSignals = 0, and signals without a pollDigest.
+    ExpectParseError(edit([](auto& c) { c.pollDigest = Bytes(16, 0x11); }), "(c) digest without signals", "trailing bytes");
+    ExpectParseError(edit([](auto& c) { c.signals = {{1, 0}}; }), "(c) signals without digest");
+
+    // (d) Signals not strictly ascending; ascending signals decode.
+    ExpectParseError(edit([](auto& c) { c.signals = {{2, 0}, {1, 0}}; c.pollDigest = Bytes(16, 0x11); }), "(d) descending");
+    ExpectParseError(edit([](auto& c) { c.signals = {{1, 0}, {1, 1}}; c.pollDigest = Bytes(16, 0x11); }), "(d) repeated");
+    ExpectDecodes(edit([](auto& c) { c.signals = {{1, 0}, {2, 0}}; c.pollDigest = Bytes(16, 0x11); }), "(d) ascending");
+
+    // (e), case-131: blockHeight 2^31 and 2^32 - 1. Zakura fails them at parse; Common
+    // accepts any nonzero height (F1), and the block-height rule rejects both
+    // (coinbase-1). A height of 0 fails in both decoders.
+    ExpectDecodes(edit([](auto& c) { c.blockHeight = 0x80000000; }), "(e) 2^31");
+    ExpectDecodes(edit([](auto& c) { c.blockHeight = 0xffffffff; }), "(e) 2^32 - 1");
+    ExpectParseError(edit([](auto& c) { c.blockHeight = 0; }), "(e) 0");
+
+    // (f) A v7 coinbase that pays a PQ output decodes (zakura #2919). One with a PQ input
+    // is rejected, because PQ inputs count as transparent spends: Zakura's native decoder
+    // accepts it and consensus rejects it with CoinbaseSpends(TRANSPARENT); Common rejects
+    // it at decode (F1).
+    {
+        Wire w = Wire::Decode(valid);
+        auto t = TransparentEffects::Decode(w.Get(EFFECTS, 0).payload);
+        t.pqOutputs.push_back(Concat(Concat(Bytes(8, 0), {0x00, 0x01}), Bytes(32, 0x33)));
+        t.pqOutputs.back()[0] = 0x01; // 1 zatoshi, taken from the legacy output
+        t.outputs[0].value -= 1;
+        w.Get(EFFECTS, 0).payload = t.Encode();
+        ExpectDecodes(w.Encode(), "(f) PQ output");
+    }
+    {
+        Wire w = Wire::Decode(valid);
+        auto t = TransparentEffects::Decode(w.Get(EFFECTS, 0).payload);
+        t.pqInputs.push_back({Concat(Bytes(32, 0x02), {0, 0, 0, 0}), SEQUENCE_FINAL});
+        t.lockTime = 0;
+        w.Get(EFFECTS, 0).payload = t.Encode();
+        TransparentAuth auth;
+        auth.pq.push_back({{0x01, 0x00}, PushOf20(0x6b)});
+        Entry e;
+        e.type = 0;
+        e.payload = auth.Encode();
+        w.Insert(AUTHS, e);
+        ExpectParseError(w.Encode(), "(f) PQ input", "a coinbase transaction spends from bundle type 0");
+    }
+}
+
+// case-23 (e), case-131: consensus rejects a v7 coinbase whose blockHeight is not the
+// block's height, including 2^31 and 2^32 - 1.
+TEST_F(NU8Vectors, CoinbaseWireHeightConsensus) {
+    NU8_VECTORS_NEED("coinbase-1");
+    FAIL() << "coinbase-1: mine the (e) coinbases of CoinbaseWireTable and expect bad-cb-height";
+}
