@@ -373,6 +373,8 @@ struct CNodeState {
     int64_t nLastHeadersActivity;
     //! Whether the first IBD headers poll has been logged for this connection.
     bool fLoggedIbdPoll;
+    //! The SidecarTimeout kinds already logged for this connection, as a bit set.
+    int nSidecarTimeoutsLogged;
     //! Since when we're stalling block download progress (in microseconds), or 0.
     int64_t nStallingSince;
     list<QueuedBlock> vBlocksInFlight;
@@ -392,6 +394,7 @@ struct CNodeState {
         fDeferredGetHeaders = false;
         nLastHeadersActivity = GetTimeMicros();
         fLoggedIbdPoll = false;
+        nSidecarTimeoutsLogged = 0;
         nStallingSince = 0;
         nBlocksInFlight = 0;
         nBlocksInFlightValidHeaders = 0;
@@ -581,6 +584,39 @@ void MarkBlockAsInFlight(NodeId nodeid, const uint256& hash, const Consensus::Pa
     state->nBlocksInFlight++;
     state->nBlocksInFlightValidHeaders += newentry.fValidatedHeaders;
     mapBlocksInFlight[hash] = std::make_pair(nodeid, it);
+}
+
+/**
+ * The liveness timeouts that disconnect a peer. The sidecar peer is never disconnected for
+ * one (D-11): with a single peer a reconnect gains nothing, so zcashd-compat asks again.
+ */
+enum class SidecarTimeout { Headers = 1, Stall = 2, BlockDownload = 4 };
+
+/** Logs, once per connection and timeout kind, that the sidecar peer stays connected after `what`. */
+static void LogSidecarTimeoutOnce(const CNode* pto, CNodeState& state, SidecarTimeout kind, const std::string& what)
+{
+    if (state.nSidecarTimeoutsLogged & static_cast<int>(kind)) {
+        return;
+    }
+    state.nSidecarTimeoutsLogged |= static_cast<int>(kind);
+    LogPrintf("Peer=%d is the sidecar peer and %s; staying connected and asking again\n", pto->id, what);
+}
+
+/**
+ * Requests every block in flight from `pto` again, each in its own getdata, and restarts
+ * their download timeouts and the stall timer. Requires cs_main.
+ */
+static void ReRequestBlocksInFlight(CNode* pto, CNodeState& state, const Consensus::Params& params, int64_t nNow)
+{
+    const int64_t nTimeout = GetBlockTimeout(
+        nNow, nQueuedValidatedHeaders - state.nBlocksInFlightValidHeaders, params,
+        pindexBestHeader != NULL ? pindexBestHeader->nHeight : chainActive.Height());
+    for (QueuedBlock& queued : state.vBlocksInFlight) {
+        pto->PushMessage("getdata", std::vector<CInv>{CInv(MSG_BLOCK, queued.hash)});
+        queued.nTime = nNow;
+        queued.nTimeDisconnect = nTimeout;
+    }
+    state.nStallingSince = 0;
 }
 
 /** Check whether the last unknown block a peer advertized is not yet known. */
@@ -2786,6 +2822,14 @@ bool ReadBlockFromDisk(CBlock& block, const CBlockIndex* pindex, const Consensus
 
 static std::atomic<bool> IBDLatchToFalse{false};
 // testing-only, allow initial block down state to be set or reset
+void TestSetStallingSince(NodeId nodeid, int64_t nTime)
+{
+    LOCK(cs_main);
+    CNodeState* state = State(nodeid);
+    assert(state != NULL);
+    state->nStallingSince = nTime;
+}
+
 bool TestSetIBD(bool ibd) {
     bool ret = !IBDLatchToFalse;
     IBDLatchToFalse.store(!ibd, std::memory_order_relaxed);
@@ -10151,6 +10195,11 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
         // Detect whether we're stalling
         nNow = GetTimeMicros();
         if (!pto->fDisconnect && state.pendingGetHeaders && state.pendingGetHeaders->nTimeout < nNow) {
+            if (pto->fSidecarPeer && state.pendingGetHeaders->nRetries >= MAX_HEADERS_SYNC_RETRIES) {
+                LogSidecarTimeoutOnce(pto, state, SidecarTimeout::Headers,
+                                      strprintf("did not answer getheaders after %d retries", MAX_HEADERS_SYNC_RETRIES));
+                state.pendingGetHeaders->nRetries = 0;
+            }
             if (state.pendingGetHeaders->nRetries < MAX_HEADERS_SYNC_RETRIES) {
                 state.pendingGetHeaders->nRetries++;
                 LogPrintf("Peer=%d did not answer getheaders in %ds, re-sending (retry %d of %d)\n",
@@ -10185,8 +10234,13 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
             // Stalling only triggers when the block download window cannot move. During normal steady state,
             // the download window should be much larger than the to-be-downloaded set of blocks, so disconnection
             // should only happen during initial block download.
-            LogPrintf("Peer=%d is stalling block download, disconnecting\n", pto->id);
-            pto->fDisconnect = true;
+            if (pto->fSidecarPeer) {
+                LogSidecarTimeoutOnce(pto, state, SidecarTimeout::Stall, "is stalling block download");
+                ReRequestBlocksInFlight(pto, state, params, nNow);
+            } else {
+                LogPrintf("Peer=%d is stalling block download, disconnecting\n", pto->id);
+                pto->fDisconnect = true;
+            }
         }
         // In case there is a block that has been in flight from this peer for (2 + 0.5 * N) times the block interval
         // (with N the number of validated blocks that were in flight at the time it was requested), disconnect due to
@@ -10206,8 +10260,14 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
                 queuedBlock.nTimeDisconnect = nTimeoutIfRequestedNow;
             }
             if (queuedBlock.nTimeDisconnect < nNow) {
-                LogPrintf("Timeout downloading block %s from peer=%d, disconnecting\n", queuedBlock.hash.ToString(), pto->id);
-                pto->fDisconnect = true;
+                if (pto->fSidecarPeer) {
+                    LogSidecarTimeoutOnce(pto, state, SidecarTimeout::BlockDownload,
+                                          strprintf("timed out downloading block %s", queuedBlock.hash.ToString()));
+                    ReRequestBlocksInFlight(pto, state, params, nNow);
+                } else {
+                    LogPrintf("Timeout downloading block %s from peer=%d, disconnecting\n", queuedBlock.hash.ToString(), pto->id);
+                    pto->fDisconnect = true;
+                }
             }
         }
 
