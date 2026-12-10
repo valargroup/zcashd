@@ -3281,6 +3281,11 @@ bool CScriptCheck::operator()() {
     // Common verifies both kinds of v7 input against the digests that
     // `PrecomputedTransactionData` computed from the spent coins. The signature cache does
     // not cover them (nondeterminism nd-18).
+    //
+    // A local failure cannot come from the chain. CheckTxInputs has checked that each PQ
+    // input spends a PQ coin, which Common can read, and the caller passes one coin per
+    // input. Only a bug or a Rust panic causes one, and ConnectBlock then returns an error
+    // rather than an invalid block.
     try {
         if (!txdata->v7Precomputed.has_value()) {
             throw std::logic_error("v7 input check without v7 signature digests");
