@@ -822,6 +822,10 @@ public:
     // <https://zips.z.cash/zip-0317#fee-calculation>.
     CAmount GetConventionalFee() const;
 
+    // Return the conventional fee for this transaction at the mempool's lower fee per
+    // logical action (MEMPOOL_MARGINAL_FEE).
+    CAmount GetMempoolConventionalFee() const;
+
     // Return the number of logical actions calculated according to
     // <https://zips.z.cash/zip-0317#fee-calculation>.
     size_t GetLogicalActionCount() const;

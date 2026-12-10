@@ -14,6 +14,16 @@ CAmount CalculateConventionalFee(size_t logicalActionCount) {
     return MARGINAL_FEE * std::max(GRACE_ACTIONS, logicalActionCount);
 }
 
+CAmount CalculateMempoolConventionalFee(size_t logicalActionCount) {
+    return MEMPOOL_MARGINAL_FEE * std::max(GRACE_ACTIONS, logicalActionCount);
+}
+
+size_t CalculateMempoolUnpaidActionCount(size_t logicalActionCount, CAmount fee) {
+    return std::max(
+        int64_t {0},
+        (int64_t) std::max(GRACE_ACTIONS, logicalActionCount) - (fee / MEMPOOL_MARGINAL_FEE));
+}
+
 template<typename T>
 static size_t GetTxIOFieldSize(const std::vector<T>& txIOs) {
     auto size = GetSerializeSize(txIOs, SER_NETWORK, PROTOCOL_VERSION);

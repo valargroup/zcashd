@@ -2623,9 +2623,10 @@ static bool AcceptToMemoryPoolUnguarded(
         unsigned int nSize = entry.GetTxSize();
 
         // No transactions are allowed with modified fee below the minimum relay fee,
-        // except from disconnected blocks. The minimum relay fee will never be more
-        // than LEGACY_DEFAULT_FEE zatoshis.
-        CAmount minRelayFee = ::minRelayTxFee.GetFeeForRelay(nSize);
+        // except from disconnected blocks. As in Zakura's zip317::mempool_checks, the
+        // minimum relay fee is never more than the fee for the two grace actions, so the
+        // fee per logical action decides.
+        CAmount minRelayFee = std::min(::minRelayTxFee.GetFeeForRelay(nSize), MEMPOOL_MINIMUM_FEE);
         if (fLimitFree && nModifiedFees < minRelayFee) {
             LogPrint("mempool",
                     "Not accepting transaction with txid %s, size %d bytes, effective fee %d " + MINOR_CURRENCY_UNIT +
@@ -2645,7 +2646,7 @@ static bool AcceptToMemoryPoolUnguarded(
                     ", and fee delta %d " + MINOR_CURRENCY_UNIT + " to the mempool because it has %d unpaid actions"
                     ", which is over the limit of %d. The conventional fee for this transaction is %d " + MINOR_CURRENCY_UNIT,
                     tx.GetHash().ToString(), nSize, nModifiedFees, nModifiedFees - nFees, nUnpaidActionCount,
-                    nTxUnpaidActionLimit, tx.GetConventionalFee());
+                    nTxUnpaidActionLimit, tx.GetMempoolConventionalFee());
             return state.DoS(0, false, REJECT_INSUFFICIENTFEE,
                              strprintf("tx unpaid action limit exceeded: %d action(s) exceeds limit of %d", nUnpaidActionCount, nTxUnpaidActionLimit));
         }

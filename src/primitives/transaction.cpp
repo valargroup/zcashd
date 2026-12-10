@@ -500,6 +500,10 @@ CAmount CTransaction::GetConventionalFee() const {
     return CalculateConventionalFee(GetLogicalActionCount());
 }
 
+CAmount CTransaction::GetMempoolConventionalFee() const {
+    return CalculateMempoolConventionalFee(GetLogicalActionCount());
+}
+
 size_t CTransaction::GetLogicalActionCount() const {
     std::vector<size_t> pqInputScriptSizes;
     size_t pqOutputCount = 0;

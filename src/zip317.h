@@ -40,9 +40,26 @@ static const int64_t EXPLICIT_FEE_RATIO_CAP = WEIGHT_RATIO_CAP * ZIP317_MARGINAL
 /// This is the lowest the conventional fee can be in ZIP 317.
 static const CAmount MINIMUM_FEE = MARGINAL_FEE * GRACE_ACTIONS;
 
+/// The fee per logical action that the mempool requires: Zakura's `zip317::MARGINAL_FEE`,
+/// which its mempool and block templates use (decision D-14). The wallet and
+/// `getstandardfee` keep paying MARGINAL_FEE, which covers it.
+static const CAmount MEMPOOL_MARGINAL_FEE = 400;
+
+/// The fee that the mempool requires for the two grace actions. It also caps the
+/// size-based minimum relay fee, as Zakura's `MEMPOOL_TX_FEE_REQUIREMENT_CAP` does.
+static const CAmount MEMPOOL_MINIMUM_FEE = MEMPOOL_MARGINAL_FEE * GRACE_ACTIONS;
+
 /// Return the conventional fee for the given `logicalActionCount` calculated according to
 /// <https://zips.z.cash/zip-0317#fee-calculation>.
 CAmount CalculateConventionalFee(size_t logicalActionCount);
+
+/// Return the conventional fee at the mempool's MEMPOOL_MARGINAL_FEE.
+CAmount CalculateMempoolConventionalFee(size_t logicalActionCount);
+
+/// Return the actions that `fee` leaves unpaid at the mempool's MEMPOOL_MARGINAL_FEE:
+/// max(0, max(GRACE_ACTIONS, logicalActionCount) - floor(fee / MEMPOOL_MARGINAL_FEE)), as
+/// Zakura's `zip317::unpaid_actions` computes it.
+size_t CalculateMempoolUnpaidActionCount(size_t logicalActionCount, CAmount fee);
 
 /// The bytes that ZIP 317 counts for a PQ input apart from its script: a 36-byte previous
 /// output, a 4-byte sequence number and the 2-byte `sighashInfo` of its authorizing record
