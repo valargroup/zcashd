@@ -29,7 +29,7 @@ OrchardSpendingKey FixtureOrchardSpendingKey(unsigned char entropyByte) {
 
 CTransaction FixtureTx(const char* hex) {
     CTransaction tx;
-    DecodeHexTx(tx, hex);
+    EXPECT_TRUE(DecodeHexTx(tx, hex));
     return tx;
 }
 
