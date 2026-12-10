@@ -172,14 +172,16 @@ std::optional<OrchardRawAddress> UnifiedAddress::GetOrchardReceiver() const {
 std::optional<RecipientAddress> UnifiedAddress::GetPreferredRecipientAddress(
     const Consensus::Params& consensus, int height) const
 {
-    bool nu5Active = consensus.NetworkUpgradeActive(height, Consensus::UPGRADE_NU5);
+    // Common proves Orchard only with the NU6.3 circuit (zakura-core/common #553), so
+    // zcashd-compat cannot pay an Orchard receiver before NU6.3.
+    bool orchardPayable = consensus.NetworkUpgradeActive(height, Consensus::UPGRADE_NU6_3);
 
     // Return the first receiver type we recognize; receivers are sorted in
     // order from most-preferred to least.
     std::optional<RecipientAddress> result;
     for (const auto& receiver : *this) {
         examine(receiver, match {
-            [&](const OrchardRawAddress& addr) { if (nu5Active) result = addr; },
+            [&](const OrchardRawAddress& addr) { if (orchardPayable) result = addr; },
             [&](const SaplingPaymentAddress& addr) { result = addr; },
             [&](const CScriptID& addr) { result = addr; },
             [&](const CKeyID& addr) { result = addr; },

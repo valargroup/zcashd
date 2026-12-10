@@ -101,7 +101,7 @@ and put it at ";
                 "Couldn't load Sprout Groth16 parameters file: {}{}{}",
                 err,
                 HOW_TO_FIX,
-                &sprout_path.to_string_lossy()
+                sprout_path.to_string_lossy()
             )
         });
 
@@ -115,7 +115,7 @@ and put it at ";
                     "Couldn't read Sprout Groth16 parameters file: {}{}{}",
                     err,
                     HOW_TO_FIX,
-                    &sprout_path.to_string_lossy()
+                    sprout_path.to_string_lossy()
                 )
             });
 
@@ -125,7 +125,7 @@ and put it at ";
 
         // b2sum sprout-groth16.params
         if hash.as_bytes() != hex::decode("e9b238411bd6c0ec4791e9d04245ec350c9c5744f5610dfcce4365d5ca49dfefd5054e371842b3f88fa1b9d7e8e075249b3ebabd167fa8b0f3161292d36c180a").unwrap().as_slice() {
-            panic!("Hash of Sprout Groth16 parameters file is incorrect.{}{}", HOW_TO_FIX, &sprout_path.to_string_lossy());
+            panic!("Hash of Sprout Groth16 parameters file is incorrect.{}{}", HOW_TO_FIX, sprout_path.to_string_lossy());
         }
 
         Parameters::read(&sprout_params_file[..], false)

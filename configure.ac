@@ -568,7 +568,10 @@ case $host in
 
      ZC_REQUIRE_TOOL(WINDRES, windres)
 
-     CORE_CPPFLAGS="$CORE_CPPFLAGS -DSECP256K1_STATIC"
+     dnl The C++ code links src/secp256k1 statically. Nothing substitutes CORE_CPPFLAGS,
+     dnl so the define goes into CPPFLAGS. Without it, secp256k1.h marks every function
+     dnl dllimport.
+     CPPFLAGS="$CPPFLAGS -DSECP256K1_STATIC"
 
      CPPFLAGS="$CPPFLAGS -D_MT -DWIN32 -D_WINDOWS -DBOOST_THREAD_USE_LIB -D_WIN32_WINNT=0x0601 -D_WIN32_IE=0x0501 -DWIN32_LEAN_AND_MEAN"
 
