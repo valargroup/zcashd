@@ -2763,6 +2763,35 @@ bool GetAddressUnspent(const uint160& addressHash, int type,
     return true;
 }
 
+bool GetPqAddressIndex(const CPqLookupKey& key,
+                       std::vector<CPqAddressIndexDbEntry>& addressIndex,
+                       int start, int end)
+{
+    if (!fAddressIndex) {
+        LogPrint("rpc", "address index not enabled");
+        return false;
+    }
+    if (!pblocktree->ReadPqAddressIndex(key, addressIndex, start, end)) {
+        LogPrint("rpc", "unable to get txids for PQ address");
+        return false;
+    }
+    return true;
+}
+
+bool GetPqAddressUnspent(const CPqLookupKey& key,
+                         std::vector<CPqAddressUnspentDbEntry>& unspentOutputs)
+{
+    if (!fAddressIndex) {
+        LogPrint("rpc", "address index not enabled");
+        return false;
+    }
+    if (!pblocktree->ReadPqAddressUnspentIndex(key, unspentOutputs)) {
+        LogPrint("rpc", "unable to get unspent outputs for PQ address");
+        return false;
+    }
+    return true;
+}
+
 /**
  * Return transaction in txOut, and if it was found inside a block, its hash is placed in hashBlock.
  * If blockIndex is provided, the transaction is fetched from the corresponding block.
