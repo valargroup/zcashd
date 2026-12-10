@@ -1049,8 +1049,8 @@ UniValue signrawtransaction(const UniValue& params, bool fHelp)
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Missing transaction");
 
     // A v7 transaction serializes from its parsed form alone, so signatures written into
-    // vin would not reach the returned hex, and zcashd cannot compute its signature
-    // digests yet (lane digests-1).
+    // vin would not reach the returned hex. Its signatures also sign the ZIP 248 digests
+    // of `v7::precompute`, which SignatureHash does not return.
     for (const auto& variant : txVariants) {
         if (variant.v7Data.has_value()) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "signrawtransaction does not support v7 transactions");

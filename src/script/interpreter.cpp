@@ -1224,11 +1224,13 @@ uint256 SignatureHash(
         throw logic_error("input index is out of range");
     }
 
-    // TEMPORARY (lane digests-1 replaces this): v7 transactions sign the ZIP 248 digests,
-    // which this function does not compute. Every caller treats the error as a failed
-    // signature, so no v7 signature verifies against a digest of another version.
+    // A v7 transaction has no digest that all its signatures share: each signature signs
+    // its own ZIP 248 digest, which `v7::precompute` computes from the spent coins. Common
+    // verifies the legacy and PQ inputs (decision D-9), and the batch validators check the
+    // shielded signatures. Every caller treats this error as a failed signature, so no v7
+    // signature verifies against the txid or a digest of another version.
     if (txTo.IsV7()) {
-        throw logic_error("v7 signature digests are not supported yet");
+        throw logic_error("a v7 transaction has no shared signature digest (ZIP 248)");
     }
 
     auto sigversion = SignatureHashVersion(txTo);
