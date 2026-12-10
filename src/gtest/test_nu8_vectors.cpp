@@ -1683,3 +1683,49 @@ TEST_F(NU8Vectors, PqCountsTable) {
         ExpectDecodes(ToBytes(bytes), row);
     }
 }
+
+// case-41 (tab:pairs): every one of the 65,536 PQ output (format, scheme) pairs. Only
+// format 0 with scheme 1 (Bonsai) is defined; every other pair is a parse error ("PQ
+// output format and scheme are not defined", Common v7/pq.rs:155-161; Zakura's codec).
+// The stage is parse for every undefined pair at H - 1, H and H + 1, because decoding
+// does not depend on the height. The defined pair decodes, and consensus rejects it at
+// H - 1 (v7 before NU8).
+TEST_F(NU8Vectors, PairsTable) {
+    const Bytes valid = PqTx();
+    Wire base = Wire::Decode(valid);
+    const auto effects = TransparentEffects::Decode(base.Get(EFFECTS, 0).payload);
+    ASSERT_EQ(effects.pqOutputs.size(), 1u);
+    ASSERT_EQ(effects.pqOutputs[0][8], 0x00);
+    ASSERT_EQ(effects.pqOutputs[0][9], 0x01);
+
+    size_t decoded = 0;
+    for (uint32_t pair = 0; pair < 65536; pair++) {
+        Wire w = base;
+        auto e = effects;
+        e.pqOutputs[0][8] = pair >> 8;
+        e.pqOutputs[0][9] = pair & 0xff;
+        w.Get(EFFECTS, 0).payload = e.Encode();
+        auto parsed = ParseTx(w.Encode());
+        if (parsed.tx) {
+            decoded++;
+            EXPECT_EQ(pair, 0x0001u);
+        } else {
+            EXPECT_NE(parsed.error.find("not defined"), std::string::npos) << pair << ": " << parsed.error;
+        }
+    }
+    EXPECT_EQ(decoded, 1u);
+
+    auto parsed = ParseTx(valid);
+    ASSERT_TRUE(parsed.tx);
+    EXPECT_EQ(ConsensusReject(*parsed.tx, H - 1), std::optional<std::string>("bad-tx-v7-before-nu8"));
+}
+
+// case-41: the defined pair is valid at H and H + 1 once PQ outputs are (coins-1).
+TEST_F(NU8Vectors, PairsTableConsensus) {
+    NU8_VECTORS_NEED("coins-1");
+    auto parsed = ParseTx(PqTx());
+    ASSERT_TRUE(parsed.tx);
+    for (int height : {H, H + 1}) {
+        EXPECT_EQ(ConsensusReject(*parsed.tx, height), std::nullopt) << height;
+    }
+}
