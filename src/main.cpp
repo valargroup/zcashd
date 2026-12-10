@@ -4246,8 +4246,22 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                 allPrevOutputs.push_back(prevout);
             }
 
-            // Which orphan pool entries must we evict? They may spend a legacy or a PQ coin.
+            // PQ coins belong to the transparent chain value pool (ZIP 273 "Value pool delta").
             const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
+            for (const COutPoint& pqPrevout : pqPrevouts) {
+                try {
+                    transparentValueDelta -= view.GetOutputFor(pqPrevout).nValue;
+                } catch (const std::runtime_error& e) {
+                    return state.DoS(100, error("%s: %s", __func__, e.what()),
+                        REJECT_INVALID, "bad-txns-input-value-out-of-range");
+                }
+                if (!MoneyDeltaRange(transparentValueDelta)) {
+                    return state.DoS(100, error("%s: transparent value delta out of range: %d at height %d", __func__, transparentValueDelta, pindex->nHeight),
+                        REJECT_INVALID, "bad-transparent-value-delta-out-of-range");
+                }
+            }
+
+            // Which orphan pool entries must we evict? They may spend a legacy or a PQ coin.
             for (size_t j = 0; j < tx.vin.size() + pqPrevouts.size(); j++) {
                 const COutPoint& prevout = j < tx.vin.size() ? tx.vin[j].prevout : pqPrevouts[j - tx.vin.size()];
                 auto itByPrev = mapOrphanTransactionsByPrev.find(prevout);
@@ -4474,6 +4488,13 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
         }
 
         for (const auto& out : tx.vout) {
+            transparentValueDelta += out.nValue;
+            if (!MoneyDeltaRange(transparentValueDelta)) {
+                return state.DoS(100, error("%s: transparent value delta out of range: %d at height %d", __func__, transparentValueDelta, pindex->nHeight),
+                    REJECT_INVALID, "bad-transparent-value-delta-out-of-range");
+            }
+        }
+        for (const CTxOut& out : tx.GetPqOutputs()) {
             transparentValueDelta += out.nValue;
             if (!MoneyDeltaRange(transparentValueDelta)) {
                 return state.DoS(100, error("%s: transparent value delta out of range: %d at height %d", __func__, transparentValueDelta, pindex->nHeight),
