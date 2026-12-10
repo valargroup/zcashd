@@ -38,7 +38,9 @@ use crate::{
         test_only_replace_sapling_output_parts, test_only_v7_builder, test_only_v7_mutate,
         test_only_v7_pq_commitment, V7TestBuilder,
     },
-    v7_ffi::{v7_parse, v7_pq_sigops, v7_precompute, Precomputed, Tx},
+    v7_ffi::{
+        test_only_v7_signature_digests, v7_parse, v7_pq_sigops, v7_precompute, Precomputed, Tx,
+    },
     wallet_scanner::{init_batch_scanner, BatchResult, BatchScanner},
 };
 
@@ -547,10 +549,21 @@ pub(crate) mod ffi {
         fn v7_pq_sigops(tx: &Tx, pq_spent: &[u8]) -> Result<u32>;
     }
 
+    /// One signature digest of a v7 transaction, with a label that names the signature
+    /// (`v7_ffi.rs`, `test_only_v7_signature_digests`). Test-only.
+    #[namespace = "v7_test"]
+    struct V7TestDigest {
+        label: String,
+        digest: [u8; 32],
+    }
+
     // Test-only v7 transaction builder (`test_harness_ffi.rs`).
     #[namespace = "v7_test"]
     extern "Rust" {
         type V7TestBuilder;
+
+        #[cxx_name = "signature_digests"]
+        fn test_only_v7_signature_digests(precomputed: &Precomputed) -> Result<Vec<V7TestDigest>>;
 
         #[cxx_name = "new_builder"]
         fn test_only_v7_builder() -> Box<V7TestBuilder>;
@@ -585,6 +598,13 @@ pub(crate) mod ffi {
         fn set_orchard(self: &mut V7TestBuilder, actions: usize, value_balance: i64);
         fn set_ironwood(self: &mut V7TestBuilder, actions: usize, value_balance: i64);
         fn set_ironwood_outputs(self: &mut V7TestBuilder, values: &[u64], recoverable: bool);
+        fn set_signed_sapling_outputs(
+            self: &mut V7TestBuilder,
+            outputs: usize,
+            value: u64,
+            legacy_spent: &[u8],
+            pq_spent: &[u8],
+        );
         fn set_coinbase(
             self: &mut V7TestBuilder,
             block_height: u32,

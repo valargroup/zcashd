@@ -184,11 +184,22 @@ pub(crate) struct V7TestBuilder {
     fee: u64,
     zip233_amount: u64,
     sapling: Option<(usize, usize, i64)>,
+    signed_sapling: Option<V7TestSignedSapling>,
     orchard: Option<(usize, i64)>,
     ironwood: Option<(usize, i64)>,
     ironwood_outputs: Option<(Vec<u64>, bool)>,
     coinbase: Option<V7TestCoinbase>,
     delta_overrides: Vec<(u32, i64)>,
+}
+
+/// A Sapling bundle of outputs whose proofs and binding signature verify.
+struct V7TestSignedSapling {
+    outputs: usize,
+    value: u64,
+    /// The coins that the binding signature's digest describes, encoded as for
+    /// `v7::precompute`.
+    legacy_spent: Vec<u8>,
+    pq_spent: Vec<u8>,
 }
 
 struct V7TestCoinbase {
@@ -211,6 +222,7 @@ pub(crate) fn test_only_v7_builder() -> Box<V7TestBuilder> {
         fee: 0,
         zip233_amount: 0,
         sapling: None,
+        signed_sapling: None,
         orchard: None,
         ironwood: None,
         ironwood_outputs: None,
@@ -301,6 +313,25 @@ impl V7TestBuilder {
         self.sapling = Some((spends, outputs, value_balance));
     }
 
+    /// Adds a Sapling bundle of `outputs` outputs of `value` each, padded as a wallet pads
+    /// it, whose proofs and binding signature verify. The binding signature signs the
+    /// ZIP 248 digest that the coins `legacy_spent` and `pq_spent` give, encoded as for
+    /// `v7::precompute`. Building it needs the Sapling proving parameters.
+    pub(crate) fn set_signed_sapling_outputs(
+        &mut self,
+        outputs: usize,
+        value: u64,
+        legacy_spent: &[u8],
+        pq_spent: &[u8],
+    ) {
+        self.signed_sapling = Some(V7TestSignedSapling {
+            outputs,
+            value,
+            legacy_spent: legacy_spent.to_vec(),
+            pq_spent: pq_spent.to_vec(),
+        });
+    }
+
     /// Adds an Orchard bundle with random contents and `actions` actions.
     pub(crate) fn set_orchard(&mut self, actions: usize, value_balance: i64) {
         self.orchard = Some((actions, value_balance));
@@ -359,6 +390,16 @@ impl V7TestBuilder {
     }
 
     fn build_inner(&self) -> Result<Vec<u8>, String> {
+        let tx = self.build_transaction()?;
+        let mut bytes = vec![];
+        tx.write(&mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
+
+    /// Returns the transaction, which may break limits that parsing enforces.
+    pub(crate) fn build_transaction(
+        &self,
+    ) -> Result<zcash_primitives::transaction::Transaction, String> {
         use transparent::{
             address::Script,
             bundle::{Authorized, Bundle, TxIn, TxOut},
@@ -543,22 +584,158 @@ impl V7TestBuilder {
                 .transpose()?,
         };
 
-        let data = TransactionData::from_parts_v7_with_pq(
+        let data = match &self.signed_sapling {
+            None => TransactionData::from_parts_v7_with_pq(
+                branch,
+                self.lock_time,
+                BlockHeight::from_u32(expiry_height),
+                transparent_bundle,
+                sapling_bundle,
+                orchard_bundle,
+                ironwood_bundle,
+                fields,
+                Some(pq),
+            )
+            .map_err(|e| e.to_string())?,
+            Some(_) if self.sapling.is_some() => {
+                return Err("set_sapling and set_signed_sapling_outputs conflict".into())
+            }
+            Some(signed) => signed.sign(
+                branch,
+                self.lock_time,
+                BlockHeight::from_u32(expiry_height),
+                transparent_bundle,
+                orchard_bundle,
+                ironwood_bundle,
+                fields,
+                pq,
+            )?,
+        };
+        data.freeze().map_err(|e| e.to_string())
+    }
+}
+
+impl V7TestSignedSapling {
+    /// Returns the v7 transaction of the given parts with this Sapling bundle, signed as
+    /// Common's builder signs it: the binding signature signs its own digest, which
+    /// `V7SignatureHashes` computes from the unsigned transaction and the spent coins.
+    #[allow(clippy::too_many_arguments)]
+    fn sign(
+        &self,
+        branch: zcash_protocol::consensus::BranchId,
+        lock_time: u32,
+        expiry_height: zcash_protocol::consensus::BlockHeight,
+        transparent_bundle: Option<transparent::bundle::Bundle<transparent::bundle::Authorized>>,
+        orchard_bundle: Option<orchard::Bundle<orchard::bundle::Authorized, ZatBalance>>,
+        ironwood_bundle: Option<orchard::Bundle<orchard::bundle::Authorized, ZatBalance>>,
+        fields: zcash_primitives::transaction::v7::V7Fields,
+        pq: zcash_primitives::transaction::v7::PqParts<transparent::bundle::Authorized>,
+    ) -> Result<
+        zcash_primitives::transaction::TransactionData<zcash_primitives::transaction::Authorized>,
+        String,
+    > {
+        use rand_10::rngs::SysRng;
+        use rand_core_10::UnwrapErr;
+        use sapling::{
+            builder::{Builder, BundleType, InProgress, Proven, Unsigned},
+            note_encryption::Zip212Enforcement,
+            value::NoteValue,
+            zip32::ExtendedSpendingKey,
+            Anchor,
+        };
+        use zcash_primitives::transaction::{
+            sighash::V7SignatureHashes, v7::ShieldedBundleType, Authorization, Authorized,
+            TransactionData,
+        };
+
+        use crate::{
+            sapling::StaticTxProver,
+            transaction_ffi::{MapTransparent, TransparentAuth},
+            v7_ffi::{pq_coin, read_outputs},
+        };
+
+        /// A v7 transaction whose Sapling bundle is proven but unsigned, and whose legacy
+        /// inputs carry their coins, as signing needs.
+        struct SignableAuth;
+        impl Authorization for SignableAuth {
+            type TransparentAuth = TransparentAuth;
+            type SaplingAuth = InProgress<Proven, Unsigned>;
+            type OrchardAuth = orchard::bundle::Authorized;
+        }
+
+        /// Drops the coins that signing needed.
+        struct DropCoins;
+        impl transparent::bundle::MapAuth<TransparentAuth, transparent::bundle::Authorized> for DropCoins {
+            fn map_script_sig(
+                &self,
+                s: transparent::address::Script,
+            ) -> transparent::address::Script {
+                s
+            }
+            fn map_authorization(&self, _: TransparentAuth) -> transparent::bundle::Authorized {
+                transparent::bundle::Authorized
+            }
+        }
+
+        let legacy_spent = read_outputs(&self.legacy_spent, "legacy_spent")?;
+        let pq_spent = read_outputs(&self.pq_spent, "pq_spent")?
+            .iter()
+            .map(|out| pq_coin(out).ok_or("pq_spent holds a coin that is not a PQ coin"))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let rng = UnwrapErr(SysRng);
+        let (_, address) = ExtendedSpendingKey::master(&[0; 32]).default_address();
+        let mut builder = Builder::new(
+            Zip212Enforcement::On,
+            BundleType::DEFAULT,
+            Anchor::empty_tree(),
+        );
+        for _ in 0..self.outputs {
+            builder
+                .add_output(
+                    None,
+                    address,
+                    NoteValue::from_raw(self.value),
+                    zcash_protocol::memo::MemoBytes::empty().into_bytes(),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let prover = StaticTxProver;
+        let unsigned = builder
+            .build::<StaticTxProver, StaticTxProver, _, ZatBalance>(&[], rng)
+            .map_err(|e| e.to_string())?
+            .ok_or("the Sapling bundle has no outputs")?
+            .0
+            .create_proofs(&prover, &prover, rng, ());
+
+        let unsigned_tx = TransactionData::<SignableAuth>::from_parts_v7_with_pq(
             branch,
-            self.lock_time,
-            BlockHeight::from_u32(expiry_height),
-            transparent_bundle,
-            sapling_bundle,
+            lock_time,
+            expiry_height,
+            transparent_bundle.map(|b| b.map_authorization(MapTransparent::new(legacy_spent))),
+            Some(unsigned),
             orchard_bundle,
             ironwood_bundle,
             fields,
-            Some(pq),
+            Some(pq.map_script_sigs::<TransparentAuth>(|s| s)),
         )
         .map_err(|e| e.to_string())?;
-        let tx = data.freeze().map_err(|e| e.to_string())?;
-        let mut bytes = vec![];
-        tx.write(&mut bytes).map_err(|e| e.to_string())?;
-        Ok(bytes)
+        let digests = V7SignatureHashes::new(&unsigned_tx, &pq_spent)
+            .and_then(|hashes| hashes.shielded_sighashes(ShieldedBundleType::Sapling))
+            .and_then(|sighashes| sighashes.into_sapling_digests())
+            .map_err(|e| e.to_string())?;
+        unsigned_tx.try_map_bundles::<Authorized, String>(
+            |t| Ok(t.map(|b| b.map_authorization(DropCoins))),
+            |s| {
+                s.map(|b| {
+                    b.apply_signatures(rng, digests, &[])
+                        .map_err(|e| e.to_string())
+                })
+                .transpose()
+            },
+            Ok,
+            |p| Ok(p.map(|p| p.map_script_sigs::<transparent::bundle::Authorized>(|s| s))),
+        )
     }
 }
 

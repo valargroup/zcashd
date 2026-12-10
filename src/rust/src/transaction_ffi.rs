@@ -120,6 +120,13 @@ pub(crate) struct MapTransparent {
 }
 
 impl MapTransparent {
+    /// Gives each legacy transparent input the output in `all_prev_outputs` at its index.
+    pub(crate) fn new(all_prev_outputs: Vec<transparent::bundle::TxOut>) -> Self {
+        MapTransparent {
+            auth: TransparentAuth { all_prev_outputs },
+        }
+    }
+
     pub(crate) fn parse(all_prev_outputs: &[u8], tx: &Transaction) -> Result<Self, String> {
         let mut cursor = Cursor::new(all_prev_outputs);
         match Vector::read(&mut cursor, transparent::bundle::TxOut::read) {

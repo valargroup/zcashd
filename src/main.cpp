@@ -1650,6 +1650,55 @@ bool ContextualCheckTransaction(
     return true;
 }
 
+/**
+ * Queues the shielded bundles of the v7 transaction `tx` for batch validation. Each
+ * signature is checked against its own ZIP 248 digest, which `txdata` holds.
+ *
+ * Missing digests are a local failure (`CValidationState::Error`), as in Zakura
+ * (`V7ShieldedSighashesUnavailable`): `CheckTxInputs` has already rejected every
+ * transaction whose coins leave them undefined.
+ */
+static bool QueueV7ShieldedAuthValidation(
+        const CTransaction& tx,
+        const PrecomputedTransactionData& txdata,
+        CValidationState &state,
+        std::optional<rust::Box<sapling::BatchValidator>>& saplingAuth,
+        std::optional<rust::Box<orchard::BatchValidator>>& orchardAuth,
+        int dosLevelPotentiallyRelaxing)
+{
+    const bool checkSapling = saplingAuth.has_value() && tx.GetSaplingBundle().IsPresent();
+    const bool checkOrchard = orchardAuth.has_value() &&
+        (tx.GetOrchardBundle().IsPresent() || tx.GetIronwoodBundle().IsPresent());
+    // ConnectBlock passes no batch validators below the last checkpoint.
+    if (!checkSapling && !checkOrchard) {
+        return true;
+    }
+    if (!txdata.v7Precomputed.has_value()) {
+        return state.Error("ContextualCheckShieldedInputs(): no v7 signature digests");
+    }
+    const v7::Precomputed& precomputed = *txdata.v7Precomputed.value();
+
+    try {
+        if (checkSapling &&
+            !tx.GetSaplingBundle().QueueAuthValidationV7(*saplingAuth.value(), precomputed))
+        {
+            return state.DoS(
+                dosLevelPotentiallyRelaxing,
+                error("ContextualCheckShieldedInputs(): Sapling bundle invalid"),
+                REJECT_INVALID, "bad-txns-sapling-bundle-invalid");
+        }
+        if (checkOrchard) {
+            tx.GetOrchardBundle().QueueAuthValidationV7(
+                *orchardAuth.value(), precomputed, orchard::OrchardValuePool::Orchard);
+            tx.GetIronwoodBundle().QueueAuthValidationV7(
+                *orchardAuth.value(), precomputed, orchard::OrchardValuePool::Ironwood);
+        }
+    } catch (const rust::Error& e) {
+        return state.Error(strprintf("ContextualCheckShieldedInputs(): %s", e.what()));
+    }
+    return true;
+}
+
 bool ContextualCheckShieldedInputs(
         const CTransaction& tx,
         const PrecomputedTransactionData& txdata,
@@ -1677,6 +1726,12 @@ bool ContextualCheckShieldedInputs(
     // network upgrade is implemented), we need to account for IBD mode.
     auto dosLevelPotentiallyRelaxing = isMined ? DOS_LEVEL_BLOCK : (
         isInitBlockDownload(consensus) ? 0 : DOS_LEVEL_MEMPOOL);
+
+    // A v7 transaction has no JoinSplits, and no digest that its shielded signatures share.
+    if (tx.IsV7()) {
+        return QueueV7ShieldedAuthValidation(
+            tx, txdata, state, saplingAuth, orchardAuth, dosLevelPotentiallyRelaxing);
+    }
 
     auto prevConsensusBranchId = PrevEpochBranchId(consensusBranchId, consensus);
     uint256 dataToBeSigned;
@@ -2572,14 +2627,24 @@ static bool AcceptToMemoryPoolUnguarded(
         // Check against previous transactions
         // This is done near the end to help prevent CPU exhaustion denial-of-service attacks.
         std::vector<CTxOut> allPrevOutputs;
+        std::vector<CTxOut> pqPrevOutputs;
         try {
             for (const auto& input : tx.vin) {
                 allPrevOutputs.push_back(view.GetOutputFor(input));
             }
+            for (const auto& pqPrevout : tx.GetPqPrevouts()) {
+                pqPrevOutputs.push_back(view.GetOutputFor(pqPrevout));
+            }
         } catch (const std::runtime_error& e) {
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-input-value-out-of-range");
         }
-        PrecomputedTransactionData txdata(tx, allPrevOutputs);
+        std::optional<PrecomputedTransactionData> txdataOpt;
+        try {
+            txdataOpt.emplace(tx, allPrevOutputs, pqPrevOutputs);
+        } catch (const rust::Error& e) {
+            return state.Error(strprintf("AcceptToMemoryPool(): v7 signature digests: %s", e.what()));
+        }
+        PrecomputedTransactionData& txdata = txdataOpt.value();
         if (!ContextualCheckInputs(tx, state, view, true, STANDARD_SCRIPT_VERIFY_FLAGS, true, txdata, chainparams.GetConsensus(), consensusBranchId))
         {
             return false;
@@ -4479,6 +4544,8 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
         // transactions; this is handled in ZIP 244 by having the coinbase sighash be the
         // txid.
         std::vector<CTxOut> allPrevOutputs;
+        // The coins that the PQ inputs of a v7 transaction spend, in input order.
+        std::vector<CTxOut> pqPrevOutputs;
 
         // Are the shielded spends' requirements met?
         if (!Consensus::CheckTxShieldedInputs(tx, state, view, 100)) {
@@ -4511,7 +4578,8 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
             const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
             for (const COutPoint& pqPrevout : pqPrevouts) {
                 try {
-                    transparentValueDelta -= view.GetOutputFor(pqPrevout).nValue;
+                    pqPrevOutputs.push_back(view.GetOutputFor(pqPrevout));
+                    transparentValueDelta -= pqPrevOutputs.back().nValue;
                 } catch (const std::runtime_error& e) {
                     return state.DoS(100, error("%s: %s", __func__, e.what()),
                         REJECT_INVALID, "bad-txns-input-value-out-of-range");
@@ -4580,7 +4648,14 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                                  REJECT_INVALID, "bad-blk-sigops");
         }
 
-        txdata.emplace_back(tx, allPrevOutputs);
+        // Every block computes the v7 digests. Only the batch validators, which are
+        // absent below the last checkpoint, read the shielded ones.
+        try {
+            txdata.emplace_back(tx, allPrevOutputs, pqPrevOutputs);
+        } catch (const rust::Error& e) {
+            return state.Error(strprintf("%s: v7 signature digests of %s: %s",
+                __func__, tx.GetHash().ToString(), e.what()));
+        }
 
         if (tx.IsCoinBase())
         {

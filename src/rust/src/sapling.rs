@@ -696,10 +696,27 @@ impl BatchValidator {
         })
     }
 
-    #[allow(clippy::boxed_local)]
     fn check_bundle_inner(&mut self, bundle: Box<Bundle>, sighash: [u8; 32]) -> bool {
+        // Every signature of a v5 or v6 bundle signs the one sighash.
+        self.queue_bundle(bundle, || Ok((vec![sighash], sighash.into())))
+            .unwrap_or(false)
+    }
+
+    /// Checks `bundle` against the Sapling-specific consensus rules, and queues its
+    /// authorization for validation, unless the bundle validity cache already holds it.
+    ///
+    /// For a present bundle, `digests` returns the digests that its signatures sign, and
+    /// the list of digests that its cache entry hashes (`BundleValidityCache::compute_entry`).
+    /// Returns its error unchanged.
+    #[allow(clippy::boxed_local)]
+    pub(crate) fn queue_bundle(
+        &mut self,
+        bundle: Box<Bundle>,
+        digests: impl FnOnce() -> Result<(Vec<[u8; 32]>, sapling::bundle::SignatureDigests), String>,
+    ) -> Result<bool, String> {
         match (&mut self.0, bundle.inner()) {
             (Some(inner), Some(_)) => {
+                let (entry_digests, digests) = digests()?;
                 let cache = sapling_bundle_validity_cache();
 
                 // Compute the cache entry for this bundle.
@@ -712,27 +729,27 @@ impl BatchValidator {
                     cache.compute_entry(
                         bundle_commitment.as_bytes().try_into().unwrap(),
                         bundle_authorizing_commitment.as_bytes().try_into().unwrap(),
-                        &sighash,
+                        &entry_digests,
                     )
                 };
 
                 // Check if this bundle's validation result exists in the cache.
                 if cache.contains(cache_entry, &mut inner.queued_entries) {
-                    true
+                    Ok(true)
                 } else {
                     // The bundle has been added to `inner.queued_entries` because it was not
                     // in the cache. We now check the bundle against the Sapling-specific
                     // consensus rules, and add its authorization to the validation batch.
-                    inner.validator.check_bundle(bundle.0.unwrap(), sighash)
+                    Ok(inner.validator.check_bundle(bundle.0.unwrap(), digests))
                 }
             }
             (Some(_), None) => {
                 tracing::debug!("Tx has no Sapling component");
-                true
+                Ok(true)
             }
             (None, _) => {
                 tracing::error!("sapling::BatchValidator has already been used");
-                false
+                Ok(false)
             }
         }
     }
