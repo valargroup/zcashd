@@ -1835,3 +1835,30 @@ TEST_F(NU8Vectors, BonsaiKnownAnswerEveryNetwork) {
     FAIL() << "scripts-1: sign a PQ spend with v7_test::kat_sign and verify it with "
               "v7::Precomputed::verify_pq_input under each network's parameters";
 }
+
+// ---------------------------------------------------------------------------------------
+// Sidecar link tables.
+
+// case-138 (tab:protocol-floor): zcashd-compat's NU8 protocol version is its floor for
+// Zakura once NU8 activates. Zakura advertises 170200 on every network
+// (zakura-network/src/constants.rs:450-465), so the floor must not exceed 170200 on a
+// network where NU8 has an activation height. Mainnet's floor is 170210 (ZIP 280), and
+// Mainnet has no NU8 height; Zakura must reach 170210 before one exists.
+TEST(NU8VectorsLink, ProtocolFloorTable) {
+    constexpr int ZAKURA_ADVERTISED = 170200;
+    // Mainnet: floor 170210 and no NU8 height. Zakura must advertise 170210 first.
+    SelectParams(CBaseChainParams::MAIN);
+    const auto& mainnet = Params().GetConsensus().vUpgrades[Consensus::UPGRADE_NU8];
+    EXPECT_EQ(mainnet.nProtocolVersion, 170210);
+    EXPECT_EQ(mainnet.nActivationHeight, Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT);
+    // Testnet (NU8 at 4,726,000) and Regtest (NU8 at -nuparams): Zakura meets the floor,
+    // and so does zcashd-compat.
+    for (const auto& network : {CBaseChainParams::TESTNET, CBaseChainParams::REGTEST}) {
+        SelectParams(network);
+        const auto& nu8 = Params().GetConsensus().vUpgrades[Consensus::UPGRADE_NU8];
+        EXPECT_EQ(nu8.nProtocolVersion, 170200) << network;
+        EXPECT_LE(nu8.nProtocolVersion, ZAKURA_ADVERTISED) << network;
+        EXPECT_GE(PROTOCOL_VERSION, nu8.nProtocolVersion) << network;
+    }
+    SelectParams(CBaseChainParams::MAIN);
+}
