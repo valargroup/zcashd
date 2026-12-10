@@ -198,14 +198,22 @@ public:
     ~ActivateNu8() { RegtestDeactivateNU8(); }
 };
 
-/** A v5 or v6 coinbase transaction for the block at `height`. */
-CMutableTransaction Coinbase(bool v6, int height)
+/** A v5 or v6 transaction for `height` with no inputs or outputs. */
+CMutableTransaction EmptyTransaction(bool v6, int height)
 {
     CMutableTransaction mtx;
     mtx.fOverwintered = true;
     mtx.nVersion = v6 ? V6_TX_VERSION : ZIP225_TX_VERSION;
     mtx.nVersionGroupId = v6 ? V6_VERSION_GROUP_ID : ZIP225_VERSION_GROUP_ID;
     mtx.nConsensusBranchId = CurrentEpochBranchId(height, Params().GetConsensus());
+    mtx.nExpiryHeight = 0;
+    return mtx;
+}
+
+/** A v5 or v6 coinbase transaction for the block at `height`. */
+CMutableTransaction Coinbase(bool v6, int height)
+{
+    CMutableTransaction mtx = EmptyTransaction(v6, height);
     mtx.vin.resize(1);
     mtx.vin[0].prevout.SetNull();
     mtx.vin[0].scriptSig = CScript() << height << OP_0;
@@ -483,6 +491,52 @@ TEST(NU8Rules, NegativeCoinbaseDelta) {
     auto negativeFees = V7Coinbase(H, subsidy, 0, 1000);
     negativeFees->set_delta(5, -1);
     ExpectRuleReject(Build(negativeFees), v7::RuleCode::CoinbaseFeeNegative);
+}
+
+// case-114 (nu8-53, nu8-121, nu8-262, nu8-321): from NU8 a transaction of any version may
+// not move value into the Sapling pool. Withdrawals and a zero balance stay valid, and
+// before NU8 a deposit is valid. Blocks and the mempool apply the rule (DoS 100 and 10).
+// Zakura: DisabledAddToSaplingPool; Common SaplingBalanceNegative for v7.
+TEST(NU8Rules, SaplingBalanceNonNegativeFromNU8) {
+    ActivateNu8 nu8(H);
+    for (bool v6 : {false, true}) {
+        for (CAmount balance : {CAmount(1000), CAmount(0), CAmount(-1)}) {
+            for (int height : {H - 1, H, H + 1}) {
+                SCOPED_TRACE(strprintf("v%d balance %d height %d", v6 ? 6 : 5, balance, height));
+                CMutableTransaction mtx = EmptyTransaction(v6, height);
+                mtx.saplingBundle = sapling::test_only_invalid_bundle(1, 1, balance);
+                const CTransaction tx(mtx);
+                for (bool isMined : {true, false}) {
+                    int dos = 0;
+                    const auto reason = ContextualReject(tx, height, isMined, &dos);
+                    if (balance < 0 && height >= H) {
+                        EXPECT_EQ(reason, std::string("bad-tx-sapling-negative-valuebalance"));
+                        EXPECT_EQ(dos, isMined ? 100 : 10);
+                    } else {
+                        EXPECT_EQ(reason, std::nullopt);
+                    }
+                }
+            }
+        }
+    }
+
+    for (CAmount balance : {CAmount(1000), CAmount(0), CAmount(-1)}) {
+        SCOPED_TRACE(balance);
+        auto builder = LegacyBuilder(10000, 1000);
+        builder->set_sapling(1, 1, balance);
+        builder->set_fee(1000 + balance);
+        const CTransaction tx = Build(builder);
+        if (balance < 0) {
+            ExpectRuleReject(tx, v7::RuleCode::SaplingBalanceNegative);
+            // ContextualCheckTransaction checks every version, so a v7 deposit fails there
+            // too.
+            EXPECT_EQ(ContextualReject(tx, H, true),
+                      std::string("bad-tx-sapling-negative-valuebalance"));
+        } else {
+            ExpectRulesHold(tx);
+            EXPECT_EQ(ContextualReject(tx, H, true), std::nullopt);
+        }
+    }
 }
 
 // case-216 (nu8-382, Common #870): a PQ input script of 174,081 bytes is rejected in

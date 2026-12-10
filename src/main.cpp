@@ -1576,6 +1576,21 @@ bool ContextualCheckTransaction(
         }
     }
 
+    // Rules that apply to NU8 or later:
+    if (nu8Active) {
+        // [NU8 onward] v^SaplingPoolBalance MUST be nonnegative (ZIP 219). The Sapling pool
+        // takes no deposits: a negative valueBalanceSapling moves value into it.
+        // Withdrawals and transfers within the pool stay valid. This applies to every
+        // transaction version; Common's `check_v7_transaction_rules` also checks it for v7
+        // (`SaplingBalanceNegative`). Zakura: `check::disabled_add_to_sapling_pool`.
+        if (tx.GetValueBalanceSapling() < 0) {
+            return state.DoS(
+                dosLevelConstricting,
+                error("ContextualCheckTransaction(): NU8 transaction has negative Sapling value balance"),
+                REJECT_INVALID, "bad-tx-sapling-negative-valuebalance");
+        }
+    }
+
     // Rules that apply to the future epoch
     if (futureActive) {
         switch (tx.nVersionGroupId) {
