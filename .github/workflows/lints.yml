@@ -27,6 +27,13 @@ jobs:
         run: ./test/lint/lint-cargo-patches.sh
         if: always()
 
+      - name: NU8 consensus pins
+        working-directory: qa/zcash/nu8-pins
+        run: |
+          python3 test_check.py
+          python3 check.py --zcashd-lock ../../../Cargo.lock
+        if: always()
+
       - name: Include guards
         run: ./test/lint/lint-include-guards.sh
         if: always()
