@@ -293,6 +293,12 @@ public:
         return COutPoint(coinbase.GetHash(), coinbase.vout.size());
     }
 
+    SpendableInputs Spendable(const ZTXOSelector& selector, int minDepth = 1)
+    {
+        WalletTxBuilder builder(Params(), minRelayTxFee);
+        return builder.FindAllSpendableInputs(wallet, selector, minDepth);
+    }
+
     ZTXOSelector PqSelector(uint32_t index = 0, TransparentCoinbasePolicy coinbase = TransparentCoinbasePolicy::Allow)
     {
         LOCK2(cs_main, wallet.cs_wallet);
@@ -528,6 +534,39 @@ TEST(WalletPqSpend, Case189PqCoinToPqAndOrchard)
     auto pqOnly = s.Send(s.PqSelector(), Pay(PqAddress(to.GetPqReceiver().value()), 100000));
     ASSERT_TRUE(pqOnly.tx.has_value()) << pqOnly.error;
     EXPECT_FALSE(pqOnly.tx->GetIronwoodBundle().IsPresent());
+
+    // From PQ and legacy coins, the wallet pays the PQ receiver: selection may drop every
+    // PQ coin, and only the v7 builder pays Ironwood from legacy coins to another wallet.
+    s.FundLegacy(5000000);
+    auto mixed = s.Spendable(s.PqSelector());
+    auto legacy = s.Spendable(CWallet::LegacyTransparentZTXOSelector(true, TransparentCoinbasePolicy::Disallow));
+    ASSERT_FALSE(mixed.pqCoins.empty());
+    ASSERT_FALSE(legacy.utxos.empty());
+    mixed.utxos = legacy.utxos;
+    auto fromMixed = s.Send(s.PqSelector(), Pay(to, 1000000), PrivacyPolicy::NoPrivacy, std::nullopt, 1, mixed);
+    ASSERT_TRUE(fromMixed.tx.has_value()) << fromMixed.error;
+    s.Verify(fromMixed.tx.value());
+    EXPECT_FALSE(fromMixed.tx->GetIronwoodBundle().IsPresent());
+}
+
+// A PQ coin pays the wallet's own Orchard address through the sweep path, which
+// z_sendmany takes for that payment (enableIronwood). The PQ change stays allowed.
+TEST(WalletPqSpend, PqCoinToOwnOrchardKeepsPqChange)
+{
+    PqSpend s;
+    s.FundPq(0, {1000000});
+    UnifiedAddress own;
+    {
+        LOCK2(cs_main, s.wallet.cs_wallet);
+        auto result = s.wallet.GenerateUnifiedAddress(s.account, {ReceiverType::Orchard}, diversifier_index_t(5));
+        own = std::get<AddressAndIndex>(result).first;
+    }
+    auto sent = s.Send(s.PqSelector(), Pay(own, 300000), PrivacyPolicy::NoPrivacy, std::nullopt, 1, std::nullopt, true);
+    ASSERT_TRUE(sent.tx.has_value()) << sent.error;
+    s.Verify(sent.tx.value());
+    EXPECT_EQ(sent.tx->GetIronwoodBundle().GetValueBalance(), -300000);
+    ASSERT_EQ(sent.tx->GetPqOutputs().size(), 1);
+    EXPECT_EQ(sent.tx->GetPqOutputs()[0].nValue, 1000000 - 300000 - sent.fee);
 }
 
 // case-190 (nu8-180): a PQ coin and a P2PKH coin pay a P2PKH address; change goes to the

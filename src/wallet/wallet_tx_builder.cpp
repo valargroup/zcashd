@@ -9,6 +9,7 @@
 #include "policy/policy.h"
 #include "script/sign.h"
 #include "util/moneystr.h"
+#include "support/cleanse.h"
 #include "zip317.h"
 
 #include <rust/bridge.h>
@@ -192,15 +193,21 @@ static bool V7CanSpend(const CWallet& wallet, const SpendableInputs& spendable)
 
 /**
  * Returns true if a send from `spendable` pays an Orchard receiver into Ironwood through the
- * v7 builder: NU8 is active at the next height and the inputs include PQ coins. Zakura's
+ * v7 builder: NU8 is active at the next height and the inputs are PQ coins only. Zakura's
  * wallet prefers a payable shielded receiver to the PQ receiver of a Unified Address, and
  * pays PQ coins into Ironwood (wallet-libraries `from_payment_address` and `propose`;
- * case-189, iw6-2). The inputs cannot include notes from before NU6.3, which
- * PrepareTransaction removes outside an Ironwood send.
+ * case-189, iw6-2). This holds for another wallet's address too: from NU6.3 every wallet
+ * pays an Orchard receiver into Ironwood.
+ *
+ * The rule needs PQ coins alone, because selection runs after resolution: from inputs
+ * that also hold legacy coins or notes, selection may drop every PQ coin and leave an
+ * Orchard payment that only the v7 builder can make. Such a send pays the PQ receiver.
  */
 static bool PaysIronwoodFromPq(const SpendableInputs& spendable, bool afterNU5, uint32_t consensusBranchId)
 {
-    return afterNU5 && BranchFromNU8(consensusBranchId) && spendable.HasPqInputs();
+    return afterNU5 && BranchFromNU8(consensusBranchId) && spendable.HasPqInputs()
+        && spendable.utxos.empty() && spendable.sproutNoteEntries.empty()
+        && spendable.saplingNoteEntries.empty() && spendable.orchardNoteMetadata.empty();
 }
 
 /**
@@ -816,7 +823,8 @@ WalletTxBuilder::PrepareTransaction(
     const auto& resolvedSelection = selected.value();
 
     // Transparent funds sent into Ironwood create one Ironwood output; change stays transparent.
-    if (useIronwood && transparentSource) {
+    // PQ coins go through the v7 builder, whose change goes to PQ or Ironwood (iw6-3).
+    if (useIronwood && transparentSource && !resolvedSelection.GetInputs().HasPqInputs()) {
         auto changeAddr = resolvedSelection.GetChangeAddress();
         bool shieldedChange = changeAddr.has_value() && examine(changeAddr.value(), match {
             [](const RecipientAddress& addr) {
@@ -1906,10 +1914,11 @@ TransactionBuilderResult TransactionEffects::BuildV7(
         // Ironwood notes: Rust takes each spend info and signs with the note's spending key.
         for (auto& [sk, spendInfo] : ironwoodSpendInfo) {
             const CAmount value = spendInfo.Value();
-            const auto skBytes = sk.ToBytes();
+            auto skBytes = sk.ToBytes();
             builder->add_ironwood_spend(
                     spendInfo.Release(),
                     rust::Slice<const uint8_t>(skBytes.data(), skBytes.size()));
+            memory_cleanse(skBytes.data(), skBytes.size());
             totalSpend += value;
         }
 

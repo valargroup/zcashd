@@ -406,8 +406,10 @@ bool SelectsOnlyTransparent(const ZTXOSelector& selector);
  * True for a single payment to a Unified Address whose Orchard receiver belongs to this wallet.
  * From NU6.3, sent from transparent funds, this is the one z_sendmany shape that funds an
  * Ironwood receiver: one Ironwood output, with any change transparent. Pool sweepers use it in
- * place of z_shieldcoinbase. Like z_shieldcoinbase, Ironwood outputs go only to the wallet's own
- * addresses; another wallet's Unified Address keeps using its Sapling receiver.
+ * place of z_shieldcoinbase. Like z_shieldcoinbase, Ironwood outputs from legacy funds go only to
+ * the wallet's own addresses; another wallet's Unified Address keeps using its Sapling receiver.
+ * From NU8, a send from PQ coins alone pays any Orchard receiver into Ironwood, as Zakura's
+ * wallet does (iw6-2).
  */
 bool IsIronwoodSweepPayment(const CWallet& wallet, const std::vector<Payment>& payments);
 
