@@ -4494,16 +4494,16 @@ UniValue z_viewtransaction(const UniValue& params, bool fHelp)
             "  \"txid\" : \"transactionid\",   (string) The transaction id\n"
             "  \"spends\" : [\n"
             "    {\n"
-            "      \"pool\" : \"sprout|sapling|orchard|ironwood\",      (string) The shielded value pool\n"
-            "      \"type\" : \"sprout|sapling|orchard|ironwood\",      (string) The shielded value pool (DEPRECATED legacy attribute)\n"
+            "      \"pool\" : \"sprout|sapling|orchard|ironwood|pq\",      (string) The shielded value pool, or \"pq\" for a post-quantum (PQ) transparent coin (ZIP 273)\n"
+            "      \"type\" : \"sprout|sapling|orchard|ironwood|pq\",      (string) The shielded value pool (DEPRECATED legacy attribute)\n"
             "      \"js\" : n,                       (numeric, sprout) the index of the JSDescription within vJoinSplit\n"
             "      \"jsSpend\" : n,                  (numeric, sprout) the index of the spend within the JSDescription\n"
-            "      \"spend\" : n,                    (numeric, sapling) the index of the spend within vShieldedSpend\n"
+            "      \"spend\" : n,                    (numeric, sapling, pq) the index of the spend within vShieldedSpend, or of the PQ input within pqvin\n"
             "      \"action\" : n,                   (numeric, orchard) the index of the action within orchard bundle\n"
             "      \"txidPrev\" : \"transactionid\",   (string) The id for the transaction this note was created in\n"
             "      \"jsPrev\" : n,                   (numeric, sprout) the index of the JSDescription within vJoinSplit\n"
             "      \"jsOutputPrev\" : n,             (numeric, sprout) the index of the output within the JSDescription\n"
-            "      \"outputPrev\" : n,               (numeric, sapling) the index of the output within the vShieldedOutput\n"
+            "      \"outputPrev\" : n,               (numeric, sapling, pq) the index of the output within the vShieldedOutput, or the outpoint index of the PQ coin\n"
             "      \"actionPrev\" : n,               (numeric, orchard) the index of the action within the orchard bundle\n"
             "      \"address\" : \"zcashaddress\",     (string) The Zcash address involved in the transaction\n"
             "      \"value\" : x.xxx                 (numeric) The amount in " + CURRENCY_UNIT + "\n"
@@ -4513,18 +4513,19 @@ UniValue z_viewtransaction(const UniValue& params, bool fHelp)
             "  ],\n"
             "  \"outputs\" : [\n"
             "    {\n"
-            "      \"pool\" : \"sprout|sapling|orchard|ironwood\",      (string) The shielded value pool\n"
-            "      \"type\" : \"sprout|sapling|orchard|ironwood\",      (string) The shielded value pool (DEPRECATED legacy attribute)\n"
+            "      \"pool\" : \"sprout|sapling|orchard|ironwood|pq\",      (string) The shielded value pool, or \"pq\" for a post-quantum (PQ) transparent coin (ZIP 273)\n"
+            "      \"type\" : \"sprout|sapling|orchard|ironwood|pq\",      (string) The shielded value pool (DEPRECATED legacy attribute)\n"
             "      \"js\" : n,                       (numeric, sprout) the index of the JSDescription within vJoinSplit\n"
             "      \"jsOutput\" : n,                 (numeric, sprout) the index of the output within the JSDescription\n"
-            "      \"output\" : n,                   (numeric, sapling) the index of the output within the vShieldedOutput\n"
+            "      \"output\" : n,                   (numeric, sapling, pq) the index of the output within the vShieldedOutput, or the\n"
+            "                                      outpoint index n + j of PQ output j, where n is the number of legacy outputs\n"
             "      \"action\" : n,                   (numeric, orchard) the index of the action within the orchard bundle\n"
             "      \"address\" : \"zcashaddress\",     (string) The Zcash address involved in the transaction. Not included for change outputs.\n"
             "      \"outgoing\" : true|false         (boolean) True if the output is not for an address in the wallet\n"
             "      \"walletInternal\" : true|false   (boolean) True if this is a change output.\n"
             "      \"value\" : x.xxx                 (numeric) The amount in " + CURRENCY_UNIT + "\n"
             "      \"valueZat\" : xxxx               (numeric) The amount in " + MINOR_CURRENCY_UNIT + "\n"
-            "      \"memo\" : \"hexmemo\",             (string) hexadecimal string representation of the memo field\n"
+            "      \"memo\" : \"hexmemo\",             (string) hexadecimal string representation of the memo field; absent for a PQ output\n"
             "      \"memoStr\" : \"memo\",             (string, optional) UTF-8 string representation of memo field (if it contains valid UTF-8).\n"
             "    }\n"
             "    ,...\n"
@@ -4818,6 +4819,62 @@ UniValue z_viewtransaction(const UniValue& params, bool fHelp)
             AddMemo(entry, orchardActionOutput.GetMemo());
             outputs.push_back(entry);
         }
+    }
+
+    // PQ spends and outputs (ZIP 273). PQ coins are transparent, so the wallet reads them
+    // without an outgoing viewing key. Spend j is the j-th PQ input (`pqvin`); PQ output
+    // j is the coin (txid, n + j), where n is the number of legacy outputs (`pqvout[].n`).
+    auto pqPrevouts = wtx.GetPqPrevouts();
+    for (size_t j = 0; j < pqPrevouts.size(); ++j) {
+        auto coin = pwalletMain->GetPqCoin(pqPrevouts[j]);
+        if (!coin.has_value()) {
+            continue;
+        }
+        auto parsed = ParsePqOutputScript(coin.value().first.scriptPubKey).value();
+        auto addr = pwalletMain->GetPaymentAddressForRecipient(
+            pqPrevouts[j].hash, libzcash::PqTransparentReceiver(parsed.scheme, parsed.commitment));
+        CAmount value = coin.value().first.nValue;
+
+        UniValue entry(UniValue::VOBJ);
+        entry.pushKV("pool", "pq");
+        if (fEnableAddrTypeField) {
+            entry.pushKV("type", "pq"); //deprecated
+        }
+        entry.pushKV("spend", (int)j);
+        entry.pushKV("txidPrev", pqPrevouts[j].hash.GetHex());
+        entry.pushKV("outputPrev", (int)pqPrevouts[j].n);
+        entry.pushKV("address", keyIO.EncodePaymentAddress(addr.first));
+        entry.pushKV("value", ValueFromAmount(value));
+        entry.pushKV("valueZat", value);
+        spends.push_back(entry);
+    }
+
+    // The wallet shows a PQ output that pays another wallet only if it funded the
+    // transaction, as it recovers only its own shielded outputs.
+    bool fromMe = pwalletMain->IsFromMe(wtx);
+    auto pqOutputs = wtx.GetPqOutputs();
+    for (size_t j = 0; j < pqOutputs.size(); ++j) {
+        auto parsed = ParsePqOutputScript(pqOutputs[j].scriptPubKey);
+        bool isMine = pwalletMain->GetPqOutputOrigin(pqOutputs[j]).has_value();
+        if (!parsed.has_value() || (!isMine && !fromMe)) {
+            continue;
+        }
+        auto addr = pwalletMain->GetPaymentAddressForRecipient(
+            txid, libzcash::PqTransparentReceiver(parsed.value().scheme, parsed.value().commitment));
+        CAmount value = pqOutputs[j].nValue;
+
+        UniValue entry(UniValue::VOBJ);
+        entry.pushKV("pool", "pq");
+        if (fEnableAddrTypeField) {
+            entry.pushKV("type", "pq"); //deprecated
+        }
+        entry.pushKV("output", (int)(wtx.vout.size() + j));
+        entry.pushKV("outgoing", !isMine);
+        entry.pushKV("walletInternal", false);
+        entry.pushKV("address", keyIO.EncodePaymentAddress(addr.first));
+        entry.pushKV("value", ValueFromAmount(value));
+        entry.pushKV("valueZat", value);
+        outputs.push_back(entry);
     }
 
     entry.pushKV("spends", spends);
