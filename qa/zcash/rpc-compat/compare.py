@@ -50,6 +50,13 @@ METHOD_VOLATILE_KEYS = {
     "listunspent": {"confirmations"},
 }
 
+# Candidate failures that NU8 consensus requires, by record ID, with the reason. They are
+# listed apart and do not fail the comparison.
+EXPECTED_FAILURES = {
+    "post/z_shieldcoinbase": "ZIP 219 forbids new Sapling deposits from NU8 (im-wallet-1, case-153)",
+    "post/z_getoperationresult/z_shieldcoinbase": "follows post/z_shieldcoinbase",
+}
+
 # Methods whose values describe the host and the peer connection, not the chain. Their
 # schema is still compared.
 SCHEMA_ONLY = {"getnetworkinfo", "getpeerinfo", "getmempoolinfo", "getwalletinfo"}
@@ -205,16 +212,22 @@ def compare_schemas(base, new):
 
 class Report:
     def __init__(self):
-        self.failures, self.added, self.notes = [], [], []
+        self.failures, self.expected, self.added, self.notes = [], [], [], []
 
     def ok(self):
         return not self.failures
 
+    def fail(self, rid, text):
+        if rid in EXPECTED_FAILURES:
+            self.expected.append(f"{rid}: {text} [{EXPECTED_FAILURES[rid]}]")
+        else:
+            self.failures.append(f"{rid}: {text}")
+
     def text(self):
-        lines = [f"{len(self.failures)} incompatibilities, {len(self.added)} additions, "
-                 f"{len(self.notes)} notes"]
-        for title, items in (("INCOMPATIBLE", self.failures), ("ADDED", self.added),
-                             ("NOTE", self.notes)):
+        lines = [f"{len(self.failures)} incompatibilities, {len(self.expected)} expected, "
+                 f"{len(self.added)} additions, {len(self.notes)} notes"]
+        for title, items in (("INCOMPATIBLE", self.failures), ("EXPECTED", self.expected),
+                             ("ADDED", self.added), ("NOTE", self.notes)):
             lines += [f"{title}: {item}" for item in items]
         return "\n".join(lines)
 
@@ -235,7 +248,7 @@ def compare(base_run, new_run, value_phases=("pre",)):
     for rid, b in base.items():
         n = new.get(rid)
         if n is None:
-            report.failures.append(f"{rid}: call missing from the candidate")
+            report.fail(rid, "call missing from the candidate")
             continue
         check_pair(report, rid, b, n, b["phase"] in value_phases)
     for rid, n in new.items():
@@ -252,7 +265,7 @@ def compare(base_run, new_run, value_phases=("pre",)):
 
 def check_pair(report, rid, b, n, values):
     if "error" in n and "error" not in b:
-        report.failures.append(f"{rid}: now fails: {n['error'].get('message')}")
+        report.fail(rid, f"now fails: {n['error'].get('message')}")
         return
     if "error" in b:
         if "error" not in n:
@@ -263,17 +276,19 @@ def check_pair(report, rid, b, n, values):
                                 f"{n['error'].get('code')}")
         return
     if b["method"] == "z_getoperationresult" and operation_failed(n) and not operation_failed(b):
-        report.failures.append(f"{rid}: operation now fails: {operation_failed(n)}")
+        report.fail(rid, f"operation now fails: {operation_failed(n)}")
         return
     base_schema = extract(b["result"], b["method"])
     new_schema = extract(n["result"], n["method"])
     failures, added, notes = compare_schemas(base_schema, new_schema)
-    report.failures += [f"{rid}: {item}" for item in failures]
+    for item in failures:
+        report.fail(rid, item)
     report.added += [f"{rid}: {item}" for item in added]
     report.notes += [f"{rid}: {item}" for item in notes]
     if values and b["method"] not in SCHEMA_ONLY:
         mismatches, entries = compare_values(b["result"], n["result"], b["method"], base_schema)
-        report.failures += [f"{rid}: value {item}" for item in mismatches]
+        for item in mismatches:
+            report.fail(rid, f"value {item}")
         report.added += [f"{rid}: {item}" for item in entries]
 
 

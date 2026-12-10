@@ -368,8 +368,10 @@ def snapshot(record, phase, wallet, zakura, mine, tx, refs):
     record("z_listunspent", phase, "z_listunspent")
     record("z_listaccounts", phase, "z_listaccounts")
     record("z_getaddressforaccount", phase, "z_getaddressforaccount", account, args=["<account>"])
+    # Only about half of the diversifier indices give a Sapling receiver, and which ones
+    # depends on the random key, so the fixed index asks for no Sapling receiver.
     record("z_getaddressforaccount/index", phase, "z_getaddressforaccount", account,
-           ["p2pkh", "sapling", "orchard"], 1000, args=["<account>", ["p2pkh", "sapling", "orchard"], 1000])
+           ["p2pkh", "orchard"], 1000, args=["<account>", ["p2pkh", "orchard"], 1000])
     record("z_listunifiedreceivers", phase, "z_listunifiedreceivers", refs["ua_full"],
            args=["<ua_full>"])
     record("z_gettotalbalance", phase, "z_gettotalbalance")

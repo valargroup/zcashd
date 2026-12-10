@@ -203,6 +203,18 @@ class RunCompareTest(unittest.TestCase):
                          run(record("op", "z_getoperationresult", bad)))
         self.assertEqual(report.failures, ["pre/op: operation now fails: no"])
 
+    def test_failures_nu8_requires_are_listed_apart(self):
+        base = run(record("z_shieldcoinbase", "z_shieldcoinbase", {"opid": "opid-1"}, phase="post"))
+        new = run(record("z_shieldcoinbase", "z_shieldcoinbase", phase="post",
+                         error={"code": -8, "message": "ZIP 219"}))
+        report = compare(base, new)
+        self.assertTrue(report.ok(), report.text())
+        self.assertEqual(len(report.expected), 1)
+        # The same failure before NU8 is an incompatibility.
+        pre = compare(run(record("z_shieldcoinbase", "z_shieldcoinbase", {"opid": "opid-1"})),
+                      run(record("z_shieldcoinbase", "z_shieldcoinbase", error={"code": -8, "message": "x"})))
+        self.assertFalse(pre.ok())
+
     def test_values_are_compared_only_before_nu8(self):
         base = run(record("getblock", "getblock", BLOCK), record("getblock", "getblock", BLOCK, phase="post"))
         new = run(record("getblock", "getblock", dict(BLOCK, height=9)),

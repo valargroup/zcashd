@@ -19,7 +19,8 @@ current release and with the branch binary, and comparing every response.
   the candidate leaves out or fails a call the baseline answered, removes or renames a
   key, gives a key a type the baseline never gave it, or reorders two existing keys.
   Before NU8 it also compares every deterministic value. New keys, new calls, and new
-  `valuePools` entries are allowed and listed.
+  `valuePools` entries are allowed and listed. Failures that NU8 consensus requires are
+  listed apart (see "Known differences").
 - `run.sh` records both binaries at once and compares the recordings.
 - `test_rpc_compat.py` tests the extractor and the comparator.
 
@@ -70,6 +71,10 @@ entry by entry. Two v1.3.6 runs of `run.sh` compare clean. When a new mask is ne
 run the baseline twice and compare the two recordings.
 
 ## Known differences
+
+- From NU8, ZIP 219 forbids new Sapling deposits, so the `post` `z_shieldcoinbase` to a
+  Sapling-only address fails. `EXPECTED_FAILURES` in `compare.py` lists it apart from
+  the incompatibilities, with its reason; any other new failure still fails the check.
 
 - zcashd-compat proves Orchard only with the NU6.3 circuit (Common #553), so its wallet
   builds no Orchard before NU6.3 (valargroup/zcashd 973e777f9). The script therefore makes
