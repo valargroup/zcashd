@@ -4520,6 +4520,8 @@ UniValue z_gettotalbalance(const UniValue& params, bool fHelp)
     if (!pwalletMain->mapPqKeys.empty()) {
         CAmount nPqBalance = 0;
         for (const auto& coin : pwalletMain->GetUnspentPqCoins(std::nullopt, nMinDepth, INT_MAX)) {
+            // Locked coins stay out, as in "transparent" and z_getbalanceforaccount.
+            if (pwalletMain->IsLockedCoin(coin.outpoint.hash, coin.outpoint.n)) continue;
             nPqBalance += coin.value;
         }
         result.pushKV("pq", FormatMoney(nPqBalance));

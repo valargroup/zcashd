@@ -804,6 +804,12 @@ TEST(WalletPqRpc, BalancesSplitPq)
     EXPECT_EQ(total["total"].get_str(), FormatMoney(50000));
     EXPECT_EQ(total["pq"].get_str(), FormatMoney(70000));
     EXPECT_EQ(z_gettotalbalance(RpcParams({3}), false)["pq"].get_str(), FormatMoney(0));
+    // Both RPCs leave a locked PQ coin out.
+    COutPoint locked(payment.GetHash(), payment.vout.size());
+    wallet.LockCoin(locked);
+    EXPECT_EQ(z_gettotalbalance(RpcParams({}), false)["pq"].get_str(), FormatMoney(0));
+    EXPECT_FALSE(z_getbalanceforaccount(RpcParams({(int)account}), false)["pools"].exists("pq"));
+    wallet.UnlockCoin(locked);
 
     // getbalance stays legacy-only (wd-8).
     EXPECT_EQ(getbalance(RpcParams({"*", 0, false, true}), false).get_int64(), 50000);
