@@ -819,9 +819,10 @@ BOOST_AUTO_TEST_CASE(pre_fdldf_block_index_loads)
     BOOST_CHECK_EQUAL(reread.nFdldfValue, 910);
     BOOST_CHECK_EQUAL(reread.nIronwoodValue, 5678);
 
-    // The old entry: the previous data version, without the trailing FDLDF field.
+    // The old entry: the previous data version, without the trailing FDLDF field. An entry
+    // records the client version that wrote it, and at least FDLDF_DATA_VERSION.
     CDataStream version(SER_DISK, CLIENT_VERSION);
-    int written = FDLDF_DATA_VERSION;
+    int written = std::max(CLIENT_VERSION, FDLDF_DATA_VERSION);
     version << VARINT(written);
     const std::string bytes = current.str();
     BOOST_REQUIRE(bytes.compare(0, version.size(), version.str()) == 0);
