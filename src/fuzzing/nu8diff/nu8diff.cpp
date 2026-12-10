@@ -49,6 +49,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -208,6 +209,14 @@ CTransaction ParseTx(const uint8_t* bytes, size_t len, nu8diff_verdict& out)
 
 bool NotInitialBlockDownload(const Consensus::Params&) { return false; }
 
+/** zcashd asserts that a height is not negative (NetworkUpgradeState). */
+void RequireHeight(int32_t height)
+{
+    if (height < 0) {
+        throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "negative height"};
+    }
+}
+
 /** One entry of a coin list (nu8diff.h). */
 struct Coin {
     uint256 txid;
@@ -266,6 +275,14 @@ std::vector<Coin> ParseCoins(const uint8_t* bytes, size_t len)
         uint32_t scriptLen = r.U32();
         const uint8_t* script = r.Take(scriptLen);
         c.script.assign(script, script + scriptLen);
+        // A node never holds such a coin, and CCoins cannot store it: -1 is the null
+        // output, and the compressed amount and VARINT height do not round-trip.
+        if (!MoneyRange(c.value)) {
+            throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "coin value out of range"};
+        }
+        if (c.height > uint32_t(std::numeric_limits<int32_t>::max())) {
+            throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "coin height out of range"};
+        }
         if (c.kind != NU8DIFF_COIN_LEGACY && c.kind != NU8DIFF_COIN_PQ) {
             throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, strprintf("unknown coin kind %d", c.kind)};
         }
@@ -417,6 +434,7 @@ struct CoinsState {
     std::unique_ptr<CoinsDB> db;
     struct Applied {
         CTransaction tx;
+        int height;
         std::vector<unsigned char> undo;
     };
     std::vector<Applied> applied;
@@ -443,25 +461,43 @@ void RequireCoinsDB()
     }
 }
 
-/** Starts the process state once, as `zcashd`'s `main` and `AppInit2` do. */
+/** Starts the process state once, as `zcashd`'s `main` and `AppInit2` do. Each step
+ *  runs at most once, so a retry after a failed step never repeats `ECC_Start`, which
+ *  asserts. */
 void StartProcess()
 {
     if (g_processStarted) {
         return;
     }
-    if (sodium_init() == -1) {
-        throw Stop{NU8DIFF_STAGE_EXCEPTION, "sodium_init failed"};
-    }
-    ECC_Start();
     // The coins exports open an in-memory database, whose constructor still creates the
-    // data directory. Keep it out of the user's ~/.zcash.
-    if (!mapArgs.count("-datadir")) {
-        fs::path dir = fs::temp_directory_path() / "zcashd-nu8diff";
-        fs::create_directories(dir);
-        mapArgs["-datadir"] = dir.string();
+    // data directory. Keep it out of the user's ~/.zcash, in a directory of its own.
+    static bool dataDirSet = false;
+    if (!dataDirSet && !mapArgs.count("-datadir")) {
+        std::string tmpl = (fs::temp_directory_path() / "zcashd-nu8diff-XXXXXX").string();
+        if (mkdtemp(tmpl.data()) == nullptr) {
+            throw Stop{NU8DIFF_STAGE_EXCEPTION, "mkdtemp failed for " + tmpl};
+        }
+        mapArgs["-datadir"] = tmpl;
     }
-    InitSignatureCache(DEFAULT_MAX_SIG_CACHE_SIZE * ((size_t)1 << 20));
-    bundlecache::init(DEFAULT_MAX_SIG_CACHE_SIZE * ((size_t)1 << 20));
+    dataDirSet = true;
+    static bool sodiumStarted = false;
+    if (!sodiumStarted) {
+        if (sodium_init() == -1) {
+            throw Stop{NU8DIFF_STAGE_EXCEPTION, "sodium_init failed"};
+        }
+        sodiumStarted = true;
+    }
+    static bool eccStarted = false;
+    if (!eccStarted) {
+        eccStarted = true;
+        ECC_Start();
+    }
+    static bool cachesStarted = false;
+    if (!cachesStarted) {
+        cachesStarted = true;
+        InitSignatureCache(DEFAULT_MAX_SIG_CACHE_SIZE * ((size_t)1 << 20));
+        bundlecache::init(DEFAULT_MAX_SIG_CACHE_SIZE * ((size_t)1 << 20));
+    }
     g_processStarted = true;
 }
 
@@ -730,8 +766,9 @@ int32_t nu8diff_init(uint32_t network, const int32_t* heights)
                 defaults->second[idx] = consensus.vUpgrades[idx].nActivationHeight;
             }
         }
+        std::array<int, NU8DIFF_UPGRADE_COUNT> wanted{};
         for (int idx = Consensus::UPGRADE_OVERWINTER; idx < NU8DIFF_UPGRADE_COUNT; idx++) {
-            int height = defaults->second[idx];
+            wanted[idx] = defaults->second[idx];
             if (heights != nullptr && heights[idx] != NU8DIFF_HEIGHT_DEFAULT) {
                 if (chain == CBaseChainParams::MAIN) {
                     throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "Mainnet accepts only default heights"};
@@ -739,10 +776,22 @@ int32_t nu8diff_init(uint32_t network, const int32_t* heights)
                 if (heights[idx] < NU8DIFF_HEIGHT_NEVER) {
                     throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, strprintf("bad height for upgrade %d", idx)};
                 }
-                height = heights[idx];
+                wanted[idx] = heights[idx];
             }
-            if (consensus.vUpgrades[idx].nActivationHeight != height) {
-                SetHeight(chain, static_cast<Consensus::UpgradeIndex>(idx), height);
+        }
+        // zcashd asserts that each upgrade implies the one before it (for example in
+        // ContextualCheckTransaction), so refuse heights out of order before changing any.
+        for (int idx = Consensus::UPGRADE_SAPLING; idx < NU8DIFF_UPGRADE_COUNT; idx++) {
+            int prev = wanted[idx - 1];
+            int cur = wanted[idx];
+            if (cur != NU8DIFF_HEIGHT_NEVER && (prev == NU8DIFF_HEIGHT_NEVER || prev > cur)) {
+                throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT,
+                           strprintf("upgrade %d activates before upgrade %d", idx, idx - 1)};
+            }
+        }
+        for (int idx = Consensus::UPGRADE_OVERWINTER; idx < NU8DIFF_UPGRADE_COUNT; idx++) {
+            if (consensus.vUpgrades[idx].nActivationHeight != wanted[idx]) {
+                SetHeight(chain, static_cast<Consensus::UpgradeIndex>(idx), wanted[idx]);
             }
         }
         g_network = chain;
@@ -767,6 +816,7 @@ int32_t nu8diff_check_tx(
     const uint8_t* tx, size_t tx_len, int32_t height, int32_t is_mined, nu8diff_verdict* out)
 {
     return RunExport(out, [&](nu8diff_verdict& v) {
+        RequireHeight(height);
         CTransaction parsed = ParseTx(tx, tx_len, v);
         CValidationState state;
         if (!CheckTransactionWithoutProofVerification(parsed, state)) {
@@ -873,6 +923,11 @@ int32_t nu8diff_coins_reset(const uint8_t* coins, size_t coins_len, nu8diff_coin
 {
     return RunExport(out, [&](nu8diff_coins_result& r) {
         std::vector<Coin> parsed = ParseCoins(coins, coins_len);
+        for (const Coin& c : parsed) {
+            if (c.height < 1) {
+                throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "coin height must be at least 1 to be undone"};
+            }
+        }
         g_coins.applied.clear();
         g_coins.db.reset();
         g_coins.db = std::make_unique<CoinsDB>();
@@ -887,10 +942,18 @@ int32_t nu8diff_coins_apply(
 {
     return RunExport(out, [&](nu8diff_coins_result& r) {
         RequireCoinsDB();
-        if (height < 0) {
-            throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "negative height"};
+        // Undo data marks the last spent output of a transaction by a nonzero height
+        // (ApplyTxInUndo), so a coin at height 0 cannot be undone.
+        if (height < 1) {
+            throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "the height must be at least 1"};
         }
         CTransaction parsed = ParseExact<CTransaction>(tx, tx_len);
+        // ConnectBlock only applies transactions that pass the context-free checks, which
+        // also keep every output value in range for the coins database.
+        CValidationState state;
+        if (!CheckTransactionWithoutProofVerification(parsed, state)) {
+            throw Stop{NU8DIFF_STAGE_CONTEXT_FREE, state.GetRejectReason()};
+        }
         CCoinsViewCache cache(g_coins.db.get());
         // ConnectBlock refuses to overwrite unspent outputs (BIP 30), and UpdateCoins
         // would overwrite them.
@@ -898,14 +961,9 @@ int32_t nu8diff_coins_apply(
         if (existing && !existing->IsPruned()) {
             throw Stop{NU8DIFF_STAGE_INPUTS, "bad-txns-BIP30"};
         }
+        // UpdateCoins asserts that every input is unspent. CheckTransaction has already
+        // refused duplicate inputs, so HaveInputs suffices.
         if (!parsed.IsCoinBase()) {
-            // UpdateCoins asserts that every input is unspent, so check that first.
-            std::set<COutPoint> seen;
-            for (const CTxIn& in : parsed.vin) {
-                if (!seen.insert(in.prevout).second) {
-                    throw Stop{NU8DIFF_STAGE_INPUTS, "bad-txns-inputs-duplicate"};
-                }
-            }
             if (!cache.HaveInputs(parsed)) {
                 throw Stop{NU8DIFF_STAGE_INPUTS, "bad-txns-inputs-missingorspent"};
             }
@@ -914,7 +972,7 @@ int32_t nu8diff_coins_apply(
         UpdateCoins(parsed, cache, undo, height);
         CDataStream ss(SER_DISK, CLIENT_VERSION);
         ss << undo;
-        g_coins.applied.push_back({parsed, std::vector<unsigned char>(ss.begin(), ss.end())});
+        g_coins.applied.push_back({parsed, height, std::vector<unsigned char>(ss.begin(), ss.end())});
         FlushAndReport(cache, r);
     });
 }
@@ -934,13 +992,20 @@ int32_t nu8diff_coins_undo(nu8diff_coins_result* out)
 
         // The per-transaction steps of DisconnectBlock (src/main.cpp).
         CCoinsViewCache cache(g_coins.db.get());
+        bool clean = true;
         {
             CCoinsModifier outs = cache.ModifyCoins(last.tx.GetHash());
             outs->ClearUnspendable();
+            CCoins outsBlock(last.tx, last.height);
+            if (outsBlock.nVersion < 0) {
+                outs->nVersion = outsBlock.nVersion;
+            }
+            if (*outs != outsBlock) {
+                clean = false;
+            }
             outs->Clear();
         }
         cache.SetNullifiers(last.tx, false);
-        bool clean = true;
         if (!last.tx.IsCoinBase()) {
             if (undo.vprevout.size() != last.tx.vin.size()) {
                 throw Stop{NU8DIFF_STAGE_EXCEPTION, "transaction and undo data inconsistent"};
@@ -961,11 +1026,11 @@ int32_t nu8diff_check_coinbase(
     int32_t height, int64_t fees, int64_t nsm_balance, int64_t lockbox,
     nu8diff_verdict* out)
 {
-    (void)height;
     (void)fees;
     (void)nsm_balance;
     (void)lockbox;
     return RunExport(out, [&](nu8diff_verdict& v) {
+        RequireHeight(height);
         ParseTx(tx, tx_len, v);
         throw Stop{NU8DIFF_STAGE_UNAVAILABLE,
                    "coinbase checks: pools-1 fills this export (impl-plan.md ip-26)"};
@@ -1017,6 +1082,7 @@ int32_t nu8diff_policy(
     const uint8_t* tx, size_t tx_len, int32_t height, int64_t fee, nu8diff_verdict* out)
 {
     return RunExport(out, [&](nu8diff_verdict& v) {
+        RequireHeight(height);
         CTransaction parsed = ParseTx(tx, tx_len, v);
         for (const CTxOut& txout : parsed.vout) {
             if (txout.IsDust()) {

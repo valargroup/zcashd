@@ -32,7 +32,8 @@
  *     coin      := txid:[32] || index:u32 || kind:u8 || is_coinbase:u8 || height:u32
  *                  || value:i64 || script_len:u32 || script:[script_len]
  *
- * `kind` is a `nu8diff_coin_kind`. A legacy coin's `script` is its scriptPubKey. A PQ
+ * `value` must be in [0, MAX_MONEY] and `height` at most INT32_MAX, as for any coin a
+ * node holds. `kind` is a `nu8diff_coin_kind`. A legacy coin's `script` is its scriptPubKey. A PQ
  * coin's `script` is the 34 bytes `format || scheme || commitment`, and its `index` is
  * `n + j`, where `n` counts the legacy outputs of its transaction and `j` is its place
  * among the PQ outputs (decision D-10 A). All coins with one `txid` must share `height`
@@ -155,7 +156,8 @@ typedef struct nu8diff_verdict {
 
     /** Every transaction export: `GetHash()`, the ZIP 244 txid for v5 and later. */
     uint8_t txid[32];
-    /** Every transaction export: `GetAuthDigest()`, all zeroes before v5. */
+    /** Every transaction export: `GetAuthDigest()`. Before v5 it is ZIP 244's
+     *  placeholder, 32 bytes of 0xFF. */
     uint8_t auth_digest[32];
     /** Every transaction export: `GetWTxId()`, the 64 bytes `txid || auth_digest` (ZIP
      *  239). */
@@ -219,14 +221,19 @@ typedef struct nu8diff_coins_result {
     size_t coins_len;
 } nu8diff_coins_result;
 
-/** The synthetic chain that `nu8diff_check_block` checks a block against. */
+/**
+ * The synthetic chain that `nu8diff_check_block` checks a block against. The library
+ * builds up to 11 parent block indices from it. `ContextualCheckBlock` reads only their
+ * heights today: it checks lock times against the block's own time, and it reads no
+ * history root. The times and the history root are there for checks that need the
+ * parents, such as the median time past or the NU5 block commitments.
+ */
 typedef struct nu8diff_block_context {
     /** The height of the block to check. */
     int32_t height;
     /** The number of entries of `prev_times` to use, at most 11. */
     uint32_t prev_time_count;
-    /** The times of the blocks before it, newest first: `prev_times[0]` is the parent.
-     *  The median time past comes from them. */
+    /** The times of the blocks before it, newest first: `prev_times[0]` is the parent. */
     uint32_t prev_times[11];
     /** The parent's `hashChainHistoryRoot`. */
     uint8_t history_root[32];
@@ -343,8 +350,10 @@ uint32_t nu8diff_abi_version(void);
  * override for replaying a configured NU8 fork. Mainnet accepts only defaults.
  *
  * The first call also starts the process state: libsodium, the secp256k1 context, and
- * the signature and bundle caches. Later calls reset every height to the values this
- * call gives, so one call fully determines the parameters.
+ * the signature and bundle caches, and points the data directory at a new temporary
+ * directory. Later calls reset every height to the values this call gives, so one call
+ * fully determines the parameters. Heights must keep the upgrades in order: an upgrade
+ * never activates before, or without, the one before it.
  */
 int32_t nu8diff_init(uint32_t network, const int32_t* heights);
 
@@ -378,11 +387,13 @@ int32_t nu8diff_sigops(
     nu8diff_verdict* out);
 
 /** Replaces the coins database with an in-memory one (`fMemory`) that holds `coins`,
- *  clears the undo stack, and reports the set. */
+ *  clears the undo stack, and reports the set. Every coin height must be at least 1,
+ *  because zcashd's undo data cannot restore a coin at height 0. */
 int32_t nu8diff_coins_reset(const uint8_t* coins, size_t coins_len, nu8diff_coins_result* out);
 
-/** Applies a transaction at `height` with `UpdateCoins`, keeps its undo data, flushes,
- *  reloads, and reports the set. Every input must be unspent. */
+/** Applies a transaction at `height` (at least 1) with `UpdateCoins`, keeps its undo
+ *  data, flushes, reloads, and reports the set. The transaction must pass
+ *  `CheckTransactionWithoutProofVerification`, and every input must be unspent. */
 int32_t nu8diff_coins_apply(
     const uint8_t* tx, size_t tx_len, int32_t height, nu8diff_coins_result* out);
 
@@ -401,7 +412,8 @@ int32_t nu8diff_check_coinbase(
     nu8diff_verdict* out);
 
 /** Runs `CheckBlock` (without proof of work) and `ContextualCheckBlock` against a
- *  synthetic chain built from `ctx`. The transaction fields stay zero. */
+ *  synthetic chain built from `ctx`. It runs no header check (`ContextualCheckBlockHeader`
+ *  needs the real difficulty of the parents). The transaction fields stay zero. */
 int32_t nu8diff_check_block(
     const uint8_t* block, size_t block_len,
     const nu8diff_block_context* ctx,

@@ -247,7 +247,8 @@ TEST_F(NU8DiffAbi, Init) {
     const Consensus::Params& regtest = Params(CBaseChainParams::REGTEST).GetConsensus();
     int defaultNu8 = regtest.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight;
 
-    Heights h = DefaultHeights();
+    Heights h;
+    h.fill(1);
     h[NU8DIFF_UPGRADE_NU8] = 5;
     ASSERT_EQ(Init(NU8DIFF_NETWORK_REGTEST, &h), NU8DIFF_STAGE_OK);
     EXPECT_EQ(Params().NetworkIDString(), "regtest");
@@ -273,6 +274,19 @@ TEST_F(NU8DiffAbi, Init) {
     EXPECT_EQ(Init(NU8DIFF_NETWORK_REGTEST, &h), NU8DIFF_STAGE_BAD_ARGUMENT);
     h[NU8DIFF_UPGRADE_NU8] = 5;
     EXPECT_EQ(Init(NU8DIFF_NETWORK_MAINNET, &h), NU8DIFF_STAGE_BAD_ARGUMENT);
+
+    // An upgrade never activates before, or without, the one before it. A refused call
+    // changes no height.
+    ASSERT_EQ(Init(NU8DIFF_NETWORK_REGTEST, nullptr), NU8DIFF_STAGE_OK);
+    h[NU8DIFF_UPGRADE_NU7] = 6;
+    EXPECT_EQ(Init(NU8DIFF_NETWORK_REGTEST, &h), NU8DIFF_STAGE_BAD_ARGUMENT);
+    EXPECT_EQ(regtest.vUpgrades[Consensus::UPGRADE_NU7].nActivationHeight, NU8DIFF_HEIGHT_NEVER);
+    h[NU8DIFF_UPGRADE_NU7] = NU8DIFF_HEIGHT_NEVER;
+    EXPECT_EQ(Init(NU8DIFF_NETWORK_REGTEST, &h), NU8DIFF_STAGE_BAD_ARGUMENT);
+    Heights nu8Only = DefaultHeights();
+    nu8Only[NU8DIFF_UPGRADE_NU8] = 5;
+    EXPECT_EQ(Init(NU8DIFF_NETWORK_REGTEST, &nu8Only), NU8DIFF_STAGE_BAD_ARGUMENT);
+    EXPECT_EQ(regtest.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight, defaultNu8);
 
     // A failed init leaves the library uninitialized.
     nu8diff_verdict v;
@@ -321,12 +335,16 @@ TEST_F(NU8DiffAbi, CheckTx) {
     Bytes ok = Serialize(CTransaction(V4Spend({COutPoint(uint256S("01"), 0)}, {1000})));
     EXPECT_EQ(nu8diff_check_tx(ok.data(), ok.size(), 10, 1, &v), NU8DIFF_STAGE_OK) << v.reason;
     EXPECT_EQ(v.version, 4);
+    EXPECT_EQ(Bytes(v.auth_digest, v.auth_digest + 32), Bytes(32, 0xFF));
     EXPECT_EQ(v.legacy_inputs, 1u);
     EXPECT_EQ(v.legacy_outputs, 1u);
 
     Bytes empty = Serialize(CTransaction(V4Spend({}, {1000})));
     EXPECT_EQ(nu8diff_check_tx(empty.data(), empty.size(), 10, 0, &v), NU8DIFF_STAGE_CONTEXT_FREE);
     EXPECT_STREQ(v.reason, "bad-txns-no-source-of-funds");
+
+    EXPECT_EQ(nu8diff_check_tx(ok.data(), ok.size(), -1, 1, &v), NU8DIFF_STAGE_BAD_ARGUMENT);
+    EXPECT_STREQ(v.reason, "negative height");
 }
 
 TEST_F(NU8DiffAbi, CheckInputs) {
@@ -399,6 +417,16 @@ TEST_F(NU8DiffAbi, Sigops) {
 
     EXPECT_EQ(nu8diff_sigops(tx.data(), tx.size(), nullptr, 0, &v), NU8DIFF_STAGE_INPUTS);
     EXPECT_EQ(v.legacy_sigops, 1u);
+
+    // A coin no node can hold.
+    Bytes tooMuch = EncodeCoins({LegacyCoin(funding, 0, MAX_MONEY + 1, OP_TRUE_SCRIPT)});
+    EXPECT_EQ(nu8diff_sigops(tx.data(), tx.size(), tooMuch.data(), tooMuch.size(), &v), NU8DIFF_STAGE_BAD_ARGUMENT);
+    EXPECT_STREQ(v.reason, "coin value out of range");
+    Bytes negative = EncodeCoins({LegacyCoin(funding, 0, -1, OP_TRUE_SCRIPT)});
+    EXPECT_EQ(nu8diff_sigops(tx.data(), tx.size(), negative.data(), negative.size(), &v), NU8DIFF_STAGE_BAD_ARGUMENT);
+    Bytes tooHigh = EncodeCoins({LegacyCoin(funding, 0, 5000, OP_TRUE_SCRIPT, 0x80000000u)});
+    EXPECT_EQ(nu8diff_sigops(tx.data(), tx.size(), tooHigh.data(), tooHigh.size(), &v), NU8DIFF_STAGE_BAD_ARGUMENT);
+    EXPECT_STREQ(v.reason, "coin height out of range");
 }
 
 TEST_F(NU8DiffAbi, Coins) {
@@ -433,12 +461,23 @@ TEST_F(NU8DiffAbi, Coins) {
     EXPECT_STREQ(r.reason, "bad-txns-inputs-missingorspent");
     CTransaction twice(V4Spend({COutPoint(funding, 2), COutPoint(funding, 2)}, {1000}));
     Bytes twiceTx = Serialize(twice);
-    EXPECT_EQ(nu8diff_coins_apply(twiceTx.data(), twiceTx.size(), 8, &r), NU8DIFF_STAGE_INPUTS);
+    EXPECT_EQ(nu8diff_coins_apply(twiceTx.data(), twiceTx.size(), 8, &r), NU8DIFF_STAGE_CONTEXT_FREE);
     EXPECT_STREQ(r.reason, "bad-txns-inputs-duplicate");
+
+    // Undo data cannot restore a coin at height 0, and ConnectBlock never applies a
+    // transaction that fails the context-free checks.
+    Bytes spend2 = Serialize(CTransaction(V4Spend({COutPoint(funding, 2)}, {1000})));
+    EXPECT_EQ(nu8diff_coins_apply(spend2.data(), spend2.size(), 0, &r), NU8DIFF_STAGE_BAD_ARGUMENT);
+    Bytes noFunds = Serialize(CTransaction(V4Spend({}, {1000})));
+    EXPECT_EQ(nu8diff_coins_apply(noFunds.data(), noFunds.size(), 8, &r), NU8DIFF_STAGE_CONTEXT_FREE);
+    EXPECT_STREQ(r.reason, "bad-txns-no-source-of-funds");
 
     ASSERT_EQ(nu8diff_coins_undo(&r), NU8DIFF_STAGE_OK) << r.reason;
     EXPECT_EQ(r.undo_depth, 0u);
     EXPECT_EQ(DecodeCoins(r.coins, r.coins_len), std::set<TestCoin>(start.begin(), start.end()));
+
+    Bytes genesisCoin = EncodeCoins({LegacyCoin(funding, 0, 5000, OP_TRUE_SCRIPT, 0)});
+    EXPECT_EQ(nu8diff_coins_reset(genesisCoin.data(), genesisCoin.size(), &r), NU8DIFF_STAGE_BAD_ARGUMENT);
 }
 
 TEST_F(NU8DiffAbi, CheckCoinbase) {
@@ -447,6 +486,7 @@ TEST_F(NU8DiffAbi, CheckCoinbase) {
     nu8diff_verdict v;
     EXPECT_EQ(nu8diff_check_coinbase(tx.data(), tx.size(), 10, 0, 0, 0, &v), NU8DIFF_STAGE_UNAVAILABLE);
     EXPECT_EQ(TxidHex(v.txid), txid);
+    EXPECT_EQ(nu8diff_check_coinbase(tx.data(), tx.size(), -1, 0, 0, 0, &v), NU8DIFF_STAGE_BAD_ARGUMENT);
 }
 
 TEST_F(NU8DiffAbi, CheckBlock) {
@@ -519,6 +559,7 @@ TEST_F(NU8DiffAbi, Policy) {
     Bytes nonstandard = Serialize(CTransaction(V4Spend({COutPoint(uint256S("dd"), 0)}, {10000})));
     EXPECT_EQ(nu8diff_policy(nonstandard.data(), nonstandard.size(), 10, 0, &v), NU8DIFF_STAGE_POLICY);
     EXPECT_STREQ(v.reason, "scriptpubkey");
+    EXPECT_EQ(nu8diff_policy(tx.data(), tx.size(), -1, 0, &v), NU8DIFF_STAGE_BAD_ARGUMENT);
 }
 
 TEST_F(NU8DiffAbi, WalletBuild) {
