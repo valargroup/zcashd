@@ -1136,3 +1136,39 @@ TEST_F(NU8Vectors, DeltasTable) {
         }
     }
 }
+
+// case-19 (tab:trailing): (a) one 0x00 appended inside each bundle payload, with
+// nBundleDataLen incremented, is "trailing bytes in a v7 bundle payload" ([Zcodec]:245).
+// (b) One byte after a complete v7 transaction inside a block makes the block fail to
+// parse. (c), a `tx` message with a trailing byte, is case-142's (fz-peer, link-1).
+TEST_F(NU8Vectors, TrailingTable) {
+    for (const Bytes& valid : {ShieldedTx(), PqTx(), CoinbaseTx()}) {
+        for (int map : {EFFECTS, AUTHS}) {
+            for (size_t i = 0; i < Wire::Decode(valid).maps[map].size(); i++) {
+                Wire w = Wire::Decode(valid);
+                auto& entry = w.maps[map][i];
+                entry.payload.push_back(0x00);
+                ExpectParseError(w.Encode(),
+                    "(a) map " + std::to_string(map) + " type " + std::to_string(entry.type), "trailing bytes");
+            }
+        }
+    }
+
+    // (b) A block of two v7 transactions with one byte after the first.
+    auto first = ParseTx(LegacyTx());
+    auto second = ParseTx(PqTx());
+    ASSERT_TRUE(first.tx && second.tx);
+    CBlock block;
+    block.vtx = {*first.tx, *second.tx};
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << block;
+    Bytes bytes(ss.begin(), ss.end());
+    const size_t headerAndCount = Bytes(ss.begin(), ss.end()).size() - Serialize(*first.tx).size() - Serialize(*second.tx).size();
+    bytes.insert(bytes.begin() + headerAndCount + Serialize(*first.tx).size(), 0x00);
+    CDataStream damaged(
+        reinterpret_cast<const char*>(bytes.data()),
+        reinterpret_cast<const char*>(bytes.data() + bytes.size()),
+        SER_NETWORK, PROTOCOL_VERSION);
+    CBlock parsed;
+    EXPECT_THROW(damaged >> parsed, std::ios_base::failure) << "(b)";
+}
