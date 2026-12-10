@@ -359,6 +359,18 @@ CAmount CTransaction::GetValueOut() const
             throw std::runtime_error("CTransaction::GetValueOut(): nValueOut out of range");
         }
     }
+    // PQ outputs are transparent outputs too (ZIP 273 "Value pool delta").
+    if (v7Data) {
+        for (const auto& out : v7Data->GetShape().pq_outputs) {
+            if (!MoneyRange(out.value)) {
+                throw std::runtime_error("CTransaction::GetValueOut(): PQ output value out of range");
+            }
+            nValueOut += out.value;
+            if (!MoneyRange(nValueOut)) {
+                throw std::runtime_error("CTransaction::GetValueOut(): nValueOut out of range");
+            }
+        }
+    }
 
     auto valueBalanceSapling = saplingBundle.GetValueBalance();
     if (valueBalanceSapling <= 0) {

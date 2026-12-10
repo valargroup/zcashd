@@ -809,7 +809,8 @@ public:
      * shielded output values - is positive or negative.
      */
 
-    // Return sum of txouts, (negative valueBalanceSapling or zero) and JoinSplit vpub_old.
+    // Return sum of txouts, the PQ outputs of a v7 transaction, (negative valueBalanceSapling
+    // or zero) and JoinSplit vpub_old.
     CAmount GetValueOut() const;
     // GetValueIn() is a method on CCoinsViewCache, because
     // inputs must be known to compute value in.
