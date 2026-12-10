@@ -83,6 +83,14 @@ CAmount CTxOut::GetDustThreshold() const
     return 3*oneThirdDustThresholdRate.GetFee(nSize);
 }
 
+CAmount CTxOut::GetPqDustThreshold()
+{
+    // See the comment on ONE_THIRD_DUST_THRESHOLD_RATE in policy.h. A PQ output encodes to
+    // PQ_OUTPUT_SIZE bytes. As in GetDustThreshold, spending it counts as a 148-byte input.
+    static const CFeeRate oneThirdDustThresholdRate {ONE_THIRD_DUST_THRESHOLD_RATE};
+    return 3*oneThirdDustThresholdRate.GetFee(PQ_OUTPUT_SIZE + 148u);
+}
+
 uint256 CTxOut::GetHash() const
 {
     return SerializeHash(*this);
@@ -500,7 +508,20 @@ CAmount CTransaction::GetConventionalFee() const {
     return CalculateConventionalFee(GetLogicalActionCount());
 }
 
+CAmount CTransaction::GetMempoolConventionalFee() const {
+    return CalculateMempoolConventionalFee(GetLogicalActionCount());
+}
+
 size_t CTransaction::GetLogicalActionCount() const {
+    std::vector<size_t> pqInputScriptSizes;
+    size_t pqOutputCount = 0;
+    if (v7Data) {
+        const auto& shape = v7Data->GetShape();
+        for (const auto& input : shape.pq_inputs) {
+            pqInputScriptSizes.push_back(input.script_size);
+        }
+        pqOutputCount = shape.pq_outputs.size();
+    }
     return CalculateLogicalActionCount(
             vin,
             vout,
@@ -508,7 +529,9 @@ size_t CTransaction::GetLogicalActionCount() const {
             GetSaplingSpendsCount(),
             GetSaplingOutputsCount(),
             // Orchard and Ironwood actions share the same logical-action count.
-            orchardBundle.GetNumActions() + ironwoodBundle.GetNumActions());
+            orchardBundle.GetNumActions() + ironwoodBundle.GetNumActions(),
+            pqInputScriptSizes,
+            pqOutputCount);
 }
 
 std::string CTransaction::ToString() const

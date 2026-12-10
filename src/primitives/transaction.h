@@ -424,6 +424,19 @@ public:
         return nValue < GetDustThreshold();
     }
 
+    /**
+     * The dust threshold of a PQ output (ZIP 273 "Relay policy"): the rule of
+     * GetDustThreshold with the 42 bytes that a PQ output encodes to, which gives 57
+     * zatoshis. Zakura's `PqOutput::is_dust` (`zakura-chain/src/transparent/pq.rs`).
+     */
+    static CAmount GetPqDustThreshold();
+
+    /** Whether this PQ output, as CTransaction::GetPqOutputs returns it, is dust. */
+    bool IsPqDust() const
+    {
+        return nValue < GetPqDustThreshold();
+    }
+
     friend bool operator==(const CTxOut& a, const CTxOut& b)
     {
         return (a.nValue       == b.nValue &&
@@ -516,6 +529,8 @@ public:
     static const int32_t NU5_MAX_CURRENT_VERSION = 5;
     static const int32_t NU6_3_MIN_CURRENT_VERSION = 4;
     static const int32_t NU6_3_MAX_CURRENT_VERSION = 6;
+    // NU8 adds v7 (ZIP 248) to the versions that NU6.3 admits (decision D-13).
+    static const int32_t NU8_MAX_CURRENT_VERSION = 7;
 
     static_assert(SPROUT_MIN_CURRENT_VERSION >= SPROUT_MIN_TX_VERSION,
                   "standard rule for tx version should be consistent with network rule");
@@ -543,6 +558,9 @@ public:
 
     static_assert( (NU6_3_MAX_CURRENT_VERSION <= V6_MAX_TX_VERSION &&
                     NU6_3_MAX_CURRENT_VERSION >= NU6_3_MIN_CURRENT_VERSION),
+                  "standard rule for tx version should be consistent with network rule");
+
+    static_assert(NU8_MAX_CURRENT_VERSION == V7_TX_VERSION,
                   "standard rule for tx version should be consistent with network rule");
 
     // The local variables are made const to prevent unintended modification
@@ -821,6 +839,10 @@ public:
     // Return the conventional fee for this transaction calculated according to
     // <https://zips.z.cash/zip-0317#fee-calculation>.
     CAmount GetConventionalFee() const;
+
+    // Return the conventional fee for this transaction at the mempool's lower fee per
+    // logical action (MEMPOOL_MARGINAL_FEE).
+    CAmount GetMempoolConventionalFee() const;
 
     // Return the number of logical actions calculated according to
     // <https://zips.z.cash/zip-0317#fee-calculation>.

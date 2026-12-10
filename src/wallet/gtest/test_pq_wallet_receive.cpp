@@ -328,11 +328,11 @@ TEST(WalletPq, DetectsPqOutput)
     EXPECT_EQ(coinsB[0].outpoint, COutPoint(txid, 1));
     EXPECT_EQ(coinsB[0].value, 30000);
     EXPECT_EQ(PqCoins(wallet, accountA, TransparentCoinbasePolicy::Allow, 1).size(), 0);
-    // The total leaves PQ coins out until the builder can spend them (im-wallet-4).
+    // The total counts PQ coins, which the v7 builder spends (wd-9).
     auto selectorA = wallet.ZTXOSelectorForAccount(accountA, true, TransparentCoinbasePolicy::Allow, {ReceiverType::PQ});
     auto inputsA = wallet.FindSpendableInputs(selectorA.value(), 0, std::nullopt);
     EXPECT_EQ(inputsA.GetPqTotal(), 50000);
-    EXPECT_EQ(inputsA.Total(), 0);
+    EXPECT_EQ(inputsA.Total(), 50000);
 
     // Mined.
     RemoveFromMempool(tx);

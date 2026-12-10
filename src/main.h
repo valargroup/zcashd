@@ -90,11 +90,11 @@ static const int64_t ORPHAN_TX_EXPIRE_TIME = 20 * 60;
 /** Minimum time between orphan transactions expire time checks in seconds */
 static const int64_t ORPHAN_TX_EXPIRE_INTERVAL = 5 * 60;
 /** Default for -limitancestorcount, max number of in-mempool ancestors */
-static const unsigned int DEFAULT_ANCESTOR_LIMIT = 100;
+static const unsigned int DEFAULT_ANCESTOR_LIMIT = MAX_MEMPOOL_PACKAGE_TRANSACTIONS;
 /** Default for -limitancestorsize, maximum kilobytes of tx + all in-mempool ancestors */
 static const unsigned int DEFAULT_ANCESTOR_SIZE_LIMIT = 1800;
 /** Default for -limitdescendantcount, max number of in-mempool descendants */
-static const unsigned int DEFAULT_DESCENDANT_LIMIT = 1000;
+static const unsigned int DEFAULT_DESCENDANT_LIMIT = MAX_MEMPOOL_PACKAGE_TRANSACTIONS;
 /** Default for -limitdescendantsize, maximum kilobytes of in-mempool descendants */
 static const unsigned int DEFAULT_DESCENDANT_SIZE_LIMIT = 5000;
 /** Default for -txexpirydelta, in number of blocks */
@@ -479,14 +479,6 @@ bool ContextualCheckShieldedInputs(
         bool isMined,
         bool (*isInitBlockDownload)(const Consensus::Params&) = IsInitialBlockDownload);
 
-/**
- * How many blocks past the next block (its own, or Zakura's from the best header) the
- * mempool also checks a transaction for. As a sidecar this node relays to Zakura, which
- * may be a few blocks further on by the time it checks one, and bans a peer that relays a
- * transaction it rejects.
- */
-static const int RELAY_HEIGHT_MARGIN = 3;
-
 /** Check a transaction contextually against a set of consensus rules */
 bool ContextualCheckTransaction(const CTransaction& tx, CValidationState &state,
                                 const CChainParams& chainparams, int nHeight, bool isMined,
@@ -551,8 +543,8 @@ bool IsFinalTx(const CTransaction &tx, int nBlockHeight, int64_t nBlockTime);
 bool IsExpiredTx(const CTransaction &tx, int nBlockHeight);
 
 /**
- * Check if transaction is expiring soon.  If yes, not propagating the transaction
- * can help DoS mitigation.  This is not consensus critical.
+ * Check if transaction is expiring soon. The wallet reports such a transaction as
+ * "expiringsoon". The mempool still accepts and relays it, as Zakura does.
  */
 bool IsExpiringSoonTx(const CTransaction &tx, int nNextBlockHeight);
 

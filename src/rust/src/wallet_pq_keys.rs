@@ -97,7 +97,7 @@ pub(crate) fn network_type(network: &str) -> Result<NetworkType, PqKeyError> {
     }
 }
 
-fn key_mode(mode: u8) -> Result<KeyMode, PqKeyError> {
+pub(crate) fn key_mode(mode: u8) -> Result<KeyMode, PqKeyError> {
     match mode {
         MODE_REGULAR => Ok(KeyMode::Regular),
         MODE_HIGH_VOLUME => Ok(KeyMode::Custody),

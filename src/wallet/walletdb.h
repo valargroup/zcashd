@@ -497,11 +497,12 @@ public:
 
     /// ZIP 333 PQ keys (wd-4). These record types are new, so a wallet that never
     /// derives a PQ key keeps opening in older binaries. The wallet raises `minversion`
-    /// to `FEATURE_PQ` before it writes the first of them. `pqsigcount` is reserved for
-    /// the per-key signature counts (im-wallet-4).
+    /// to `FEATURE_PQ` before it writes the first of them. `pqsigcount` holds the
+    /// signatures each key has published (wd-13).
     bool WritePqAccount(const libzcash::SeedFingerprint& seedFp, libzcash::AccountId account, const PqAccount& pqAccount);
     bool WritePqKey(const PqKeyRecord& record);
     bool WritePqIssued(const PqKeyOrigin& origin, const PqIssuance& issuance);
+    bool WritePqSigCount(const PqKeyOrigin& origin, const PqSigCount& count);
 
     static void IncrementUpdateCounter();
     static unsigned int GetUpdateCounter();

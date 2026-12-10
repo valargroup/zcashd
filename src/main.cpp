@@ -2429,36 +2429,16 @@ std::string FormatStateMessage(const CValidationState &state)
 }
 
 /**
- * The height AcceptToMemoryPool also checks a transaction at: RELAY_HEIGHT_MARGIN blocks
- * past the next block, or past the block after the best header if that is higher.
- */
-static int RelayHeight(int nextBlockHeight)
-{
-    AssertLockHeld(cs_main);
-    // A best header on a chain this node found invalid is not Zakura's.
-    const bool bestHeaderValid = pindexBestHeader != nullptr &&
-        !(pindexBestHeader->nStatus & BLOCK_FAILED_MASK) &&
-        !(pindexBestInvalid != nullptr &&
-          pindexBestHeader->GetAncestor(pindexBestInvalid->nHeight) == pindexBestInvalid);
-    return std::max(nextBlockHeight, bestHeaderValid ? pindexBestHeader->nHeight + 1 : 0) +
-        RELAY_HEIGHT_MARGIN;
-}
-
-/**
- * Removes the mempool transactions that commit to a branch ID other than the next block's
- * or the one at RelayHeight, which AcceptToMemoryPool would now refuse. Once RelayHeight
- * reaches an upgrade, that is every transaction until the upgrade activates.
+ * Removes the mempool transactions that commit to a branch ID other than the next block's,
+ * which AcceptToMemoryPool would now refuse. As in Zakura, which checks its mempool for the
+ * block after its tip and resets it when that block activates an upgrade, a transaction
+ * for the old branch stays until the tip reaches the block before the upgrade.
  */
 static void RemoveMempoolTxsForOtherBranches(const Consensus::Params& consensus)
 {
     AssertLockHeld(cs_main);
     const int nextBlockHeight = chainActive.Tip()->nHeight + 1;
-    const uint32_t nextBranchId = CurrentEpochBranchId(nextBlockHeight, consensus);
-    const uint32_t relayBranchId = CurrentEpochBranchId(RelayHeight(nextBlockHeight), consensus);
-    mempool.removeWithoutBranchId(nextBranchId);
-    if (relayBranchId != nextBranchId) {
-        mempool.removeWithoutBranchId(relayBranchId);
-    }
+    mempool.removeWithoutBranchId(CurrentEpochBranchId(nextBlockHeight, consensus));
 }
 
 static bool AcceptToMemoryPoolUnguarded(
@@ -2491,12 +2471,9 @@ static bool AcceptToMemoryPoolUnguarded(
         return false;
     }
 
-    // DoS mitigation: reject transactions expiring soon
-    // Note that if a valid transaction belonging to the wallet is in the mempool and the node is shutdown,
-    // upon restart, CWalletTx::AcceptToMemoryPool() will be invoked which might result in rejection.
-    if (IsExpiringSoonTx(tx, nextBlockHeight)) {
-        return state.DoS(0, error("AcceptToMemoryPool(): transaction is expiring soon"), REJECT_INVALID, "tx-expiring-soon");
-    }
+    // The mempool accepts a transaction that expires within TX_EXPIRING_SOON_THRESHOLD
+    // blocks, and relays it, as Zakura does (decision D-14). removeExpired drops it once
+    // the tip passes its expiry height.
 
     // Coinbase is only valid in a block, not as a loose transaction
     if (tx.IsCoinBase())
@@ -2507,23 +2484,22 @@ static bool AcceptToMemoryPoolUnguarded(
     if (chainparams.RequireStandard() && !IsStandardTx(tx, reason, chainparams, nextBlockHeight))
         return state.DoS(0, false, REJECT_NONSTANDARD, reason);
 
-    // Zakura may be a few blocks ahead, and bans a peer that relays a transaction it
-    // rejects, so the transaction must also be valid at the highest height Zakura could
-    // check it for. From NU7 it must also fit in a block, which Zakura checks for each
+    // Zakura's mempool refuses larger transactions on every network.
+    const size_t nTxBytes = ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION);
+    if (nTxBytes > MAX_MEMPOOL_TX_SIZE) {
+        return state.DoS(0, false, REJECT_NONSTANDARD, "tx-size", BodyCorruption::Default,
+            strprintf("%d > %d", nTxBytes, MAX_MEMPOOL_TX_SIZE));
+    }
+
+    // As in Zakura, the mempool checks a transaction only for the next block
+    // (`zakurad/src/components/mempool/downloads.rs`): Zakura exempts the sidecar peer from
+    // bans, so no margin for a Zakura tip a few blocks ahead is needed (decision D-14).
+    // From NU7 the transaction must also fit in a block, which Zakura checks for each
     // transaction.
-    {
-        const int relayHeight = RelayHeight(nextBlockHeight);
-        CValidationState relayState;
-        if (!ContextualCheckTransaction(tx, relayState, chainparams, relayHeight, false)) {
-            return state.DoS(0, false, REJECT_NONSTANDARD, "tx-invalid-at-relay-height",
-                BodyCorruption::Default,
-                strprintf("invalid at height %d: %s", relayHeight, relayState.GetRejectReason()));
-        }
-        if (chainparams.GetConsensus().NetworkUpgradeActive(relayHeight, Consensus::UPGRADE_NU7)) {
-            if (auto exceeded = ShieldedActionCounts(tx).ExceededLimit()) {
-                return state.DoS(0, false, REJECT_NONSTANDARD, "tx-exceeds-block-shielded-limit",
-                    BodyCorruption::Default, exceeded.value());
-            }
+    if (chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU7)) {
+        if (auto exceeded = ShieldedActionCounts(tx).ExceededLimit()) {
+            return state.DoS(0, false, REJECT_NONSTANDARD, "tx-exceeds-block-shielded-limit",
+                BodyCorruption::Default, exceeded.value());
         }
     }
 
@@ -2662,9 +2638,10 @@ static bool AcceptToMemoryPoolUnguarded(
         unsigned int nSize = entry.GetTxSize();
 
         // No transactions are allowed with modified fee below the minimum relay fee,
-        // except from disconnected blocks. The minimum relay fee will never be more
-        // than LEGACY_DEFAULT_FEE zatoshis.
-        CAmount minRelayFee = ::minRelayTxFee.GetFeeForRelay(nSize);
+        // except from disconnected blocks. As in Zakura's zip317::mempool_checks, the
+        // minimum relay fee is never more than the fee for the two grace actions, so the
+        // fee per logical action decides.
+        CAmount minRelayFee = std::min(::minRelayTxFee.GetFeeForRelay(nSize), MEMPOOL_MINIMUM_FEE);
         if (fLimitFree && nModifiedFees < minRelayFee) {
             LogPrint("mempool",
                     "Not accepting transaction with txid %s, size %d bytes, effective fee %d " + MINOR_CURRENCY_UNIT +
@@ -2684,7 +2661,7 @@ static bool AcceptToMemoryPoolUnguarded(
                     ", and fee delta %d " + MINOR_CURRENCY_UNIT + " to the mempool because it has %d unpaid actions"
                     ", which is over the limit of %d. The conventional fee for this transaction is %d " + MINOR_CURRENCY_UNIT,
                     tx.GetHash().ToString(), nSize, nModifiedFees, nModifiedFees - nFees, nUnpaidActionCount,
-                    nTxUnpaidActionLimit, tx.GetConventionalFee());
+                    nTxUnpaidActionLimit, tx.GetMempoolConventionalFee());
             return state.DoS(0, false, REJECT_INSUFFICIENTFEE,
                              strprintf("tx unpaid action limit exceeded: %d action(s) exceeds limit of %d", nUnpaidActionCount, nTxUnpaidActionLimit));
         }
@@ -2704,6 +2681,14 @@ static bool AcceptToMemoryPoolUnguarded(
         std::string errString;
         if (!pool.CalculateMemPoolAncestors(entry, setAncestors, nLimitAncestors, nLimitAncestorSize, nLimitDescendants, nLimitDescendantSize, errString)) {
             return state.DoS(0, false, REJECT_NONSTANDARD, "too-long-mempool-chain", BodyCorruption::Default, errString);
+        }
+        // Zakura admits a transaction only if its package, with it, holds at most
+        // MAX_MEMPOOL_PACKAGE_TRANSACTIONS transactions, whatever the ancestor and
+        // descendant limits allow (VerifiedSet::check_insert). A package also holds the
+        // other children and parents of its members.
+        if (pool.CountPackage(setAncestors, MAX_MEMPOOL_PACKAGE_TRANSACTIONS) >= MAX_MEMPOOL_PACKAGE_TRANSACTIONS) {
+            return state.DoS(0, false, REJECT_NONSTANDARD, "too-long-mempool-chain", BodyCorruption::Default,
+                strprintf("too many package transactions [limit: %u]", MAX_MEMPOOL_PACKAGE_TRANSACTIONS));
         }
 
         // Check against previous transactions
@@ -2727,28 +2712,13 @@ static bool AcceptToMemoryPoolUnguarded(
             return state.Error(strprintf("AcceptToMemoryPool(): v7 signature digests: %s", e.what()));
         }
         PrecomputedTransactionData& txdata = txdataOpt.value();
-        if (!ContextualCheckInputs(tx, state, view, true, STANDARD_SCRIPT_VERIFY_FLAGS, true, txdata, chainparams.GetConsensus(), consensusBranchId))
+        // The mempool checks scripts with the consensus flags, as Zakura does, so it
+        // accepts every input that a block accepts (decision D-14). It used to check the
+        // standard flags (STANDARD_SCRIPT_VERIFY_FLAGS) and then the mandatory flags again;
+        // with the consensus flags that second check could not differ.
+        if (!ContextualCheckInputs(tx, state, view, true, MEMPOOL_SCRIPT_VERIFY_FLAGS, true, txdata, chainparams.GetConsensus(), consensusBranchId))
         {
             return false;
-        }
-
-        // Check again against just the consensus-critical mandatory script
-        // verification flags, in case of bugs in the standard flags that cause
-        // transactions to pass as valid when they're actually invalid. For
-        // instance the STRICTENC flag was incorrectly allowing certain
-        // CHECKSIG NOT scripts to pass, even though they were invalid.
-        //
-        // There is a similar check in CreateNewBlock() to prevent creating
-        // invalid blocks, however allowing such transactions into the mempool
-        // can be exploited as a DoS attack.
-        //
-        // The inputs of a v7 transaction take no flags (CheckV7Inputs), so this check
-        // cannot differ for them, and no signature cache covers them: it would repeat
-        // every Bonsai verification.
-        if (!tx.IsV7() && !ContextualCheckInputs(tx, state, view, true, MANDATORY_SCRIPT_VERIFY_FLAGS, true, txdata, chainparams.GetConsensus(), consensusBranchId))
-        {
-            return error("%s: BUG! PLEASE REPORT THIS! ConnectInputs failed against MANDATORY but not STANDARD flags %s, %s",
-                __func__, hash.ToString(), FormatStateMessage(state));
         }
 
         // This will be a single-transaction batch, which will be more efficient
@@ -6011,6 +5981,11 @@ bool static DisconnectTip(CValidationState &state, const CChainParams& chainpara
         // UpdateTransactionsFromBlock finds descendants of any transactions in this
         // block that were added back and cleans up the mempool state.
         mempool.UpdateTransactionsFromBlock(vHashUpdate);
+        // Zakura's mempool never holds a package of more than three transactions.
+        {
+            std::list<CTransaction> removed;
+            mempool.RemoveOverfullPackages(vHashUpdate, MAX_MEMPOOL_PACKAGE_TRANSACTIONS, removed);
+        }
         if (sproutAnchorBeforeDisconnect != sproutAnchorAfterDisconnect) {
             // The anchor may not change between block disconnects,
             // in which case we don't want to evict from the mempool yet!
@@ -6088,8 +6063,10 @@ bool static ConnectTip(CValidationState& state, const CChainParams& chainparams,
     std::list<CTransaction> txConflicted;
     mempool.removeForBlock(pblock->vtx, pindexNew->nHeight, txConflicted);
 
-    // Remove transactions that expire at new block height from mempool
-    auto ids = mempool.removeExpired(pindexNew->nHeight);
+    // Remove the transactions that the next block cannot include: those whose expiry
+    // height is at most the new tip's. Zakura removes them at the same tip
+    // (`expired_transaction_ids`).
+    auto ids = mempool.removeExpired(pindexNew->nHeight + 1);
 
     for (auto id : ids) {
         uiInterface.NotifyTxExpiration(id);
@@ -6567,15 +6544,7 @@ CBlockIndex* AddToBlockIndex(const CBlockHeader& block, const Consensus::Params&
     pindexNew->nChainWork = (pindexNew->pprev ? pindexNew->pprev->nChainWork : 0) + GetBlockProof(*pindexNew);
     pindexNew->RaiseValidity(BLOCK_VALID_TREE);
     if (pindexBestHeader == NULL || pindexBestHeader->nChainWork < pindexNew->nChainWork) {
-        // A higher best header can move RelayHeight onto the next branch before any block
-        // connects.
-        const int nextBlockHeight = chainActive.Height() + 1;
-        const uint32_t relayBranchBefore = CurrentEpochBranchId(RelayHeight(nextBlockHeight), consensusParams);
         pindexBestHeader = pindexNew;
-        if (chainActive.Tip() != nullptr &&
-                CurrentEpochBranchId(RelayHeight(nextBlockHeight), consensusParams) != relayBranchBefore) {
-            RemoveMempoolTxsForOtherBranches(consensusParams);
-        }
     }
 
     setDirtyBlockIndex.insert(pindexNew);
@@ -9415,11 +9384,10 @@ void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParam
     // Read under cs_main, so the branches below match the mempool and relay map.
     const int currentHeight = chainActive.Height();
 
-    // A relayed transaction may no longer be valid for the branch at the next block or at
-    // RelayHeight, whatever removed it from the mempool, so getdata serves it only while
-    // both are its branch.
+    // A relayed transaction may no longer be valid for the branch at the next block,
+    // whatever removed it from the mempool, so getdata serves it only while that is its
+    // branch.
     const uint32_t nextBranchId = CurrentEpochBranchId(currentHeight + 1, consensusParams);
-    const uint32_t relayBranchId = CurrentEpochBranchId(RelayHeight(currentHeight + 1), consensusParams);
 
     while (it != pfrom->vRecvGetData.end()) {
         // Don't bother if send buffer is too full to respond anyway
@@ -9523,9 +9491,11 @@ void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParam
                 // Send stream from relay memory
                 bool push = false;
                 auto mi = mapRelay.find(inv.hash);
+                // Serve only what the next block can include: a transaction for its
+                // branch that has not expired. The mempool drops the others too.
                 if (mi != mapRelay.end() &&
-                    mi->second.branchId == nextBranchId && mi->second.branchId == relayBranchId &&
-                    !IsExpiringSoonTx(*mi->second.tx, currentHeight + 1)) {
+                    mi->second.branchId == nextBranchId &&
+                    !IsExpiredTx(*mi->second.tx, currentHeight + 1)) {
                     const CTransaction& relayedTx = *mi->second.tx;
                     // ZIP 239: MSG_TX should be used if and only if the tx is v4 or earlier.
                     if ((relayedTx.nVersion <= 4) != (inv.type == MSG_TX)) {
@@ -9547,7 +9517,7 @@ void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParam
                     auto txinfo = mempool.info(inv.hash);
                     // To protect privacy, do not answer getdata using the mempool when
                     // that TX couldn't have been INVed in reply to a MEMPOOL request.
-                    if (txinfo.tx && txinfo.nTime <= pfrom->timeLastMempoolReq && !IsExpiringSoonTx(*txinfo.tx, currentHeight + 1)) {
+                    if (txinfo.tx && txinfo.nTime <= pfrom->timeLastMempoolReq) {
                         // ZIP 239: MSG_TX should be used if and only if the tx is v4 or earlier.
                         if ((txinfo.tx->nVersion <= 4) != (inv.type == MSG_TX)) {
                             Misbehaving(pfrom->GetId(), 100);
@@ -10969,7 +10939,6 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
                     // NU5 activates, at which point we will only be connected to peers
                     // that understand MSG_WTX.
                     if (inv.type == MSG_WTX) assert(pto->nVersion >= CINV_WTX_VERSION);
-                    if (IsExpiringSoonTx(*txinfo.tx, currentHeight + 1)) continue;
                     if (pto->pfilter) {
                         if (!pto->pfilter->IsRelevantAndUpdate(*txinfo.tx)) continue;
                     }
@@ -11021,7 +10990,6 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
                     // NU5 activates, at which point we will only be connected to peers
                     // that understand MSG_WTX.
                     if (inv.type == MSG_WTX) assert(pto->nVersion >= CINV_WTX_VERSION);
-                    if (IsExpiringSoonTx(*txinfo.tx, currentHeight + 1)) continue;
                     if (pto->pfilter && !pto->pfilter->IsRelevantAndUpdate(*txinfo.tx)) continue;
                     // Send
                     vInv.push_back(inv);
@@ -11241,9 +11209,8 @@ CMutableTransaction CreateNewContextualCMutableTransaction(
             throw std::runtime_error("CreateNewContextualCMutableTransaction: invalid expiry height");
         }
 
-        // NOTE: If the expiry height crosses into an incompatible consensus epoch, and it is changed to the last block
-        // of the current epoch, the transaction will be rejected if it falls within the expiring soon threshold of
-        // TX_EXPIRING_SOON_THRESHOLD (3) blocks (for DoS mitigation) based on the current height.
+        // NOTE: If the expiry height crosses into an incompatible consensus epoch, it is changed to the last block
+        // of the current epoch.
         auto nextActivationHeight = NextActivationHeight(nHeight, consensusParams);
         if (nextActivationHeight) {
             mtx.nExpiryHeight = std::min(mtx.nExpiryHeight, static_cast<uint32_t>(nextActivationHeight.value()) - 1);

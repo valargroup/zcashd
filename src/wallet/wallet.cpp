@@ -953,6 +953,97 @@ bool CWallet::LoadPqIssued(const PqKeyOrigin& origin, const PqIssuance& issuance
     return true;
 }
 
+void CWallet::LoadPqSigCount(const PqKeyOrigin& origin, uint64_t count)
+{
+    AssertLockHeld(cs_wallet);
+    mapPqSigCounts[origin] = count;
+}
+
+uint64_t CWallet::GetPqSigCount(const PqKeyOrigin& origin) const
+{
+    AssertLockHeld(cs_wallet);
+    auto it = mapPqSigCounts.find(origin);
+    return it == mapPqSigCounts.end() ? 0 : it->second;
+}
+
+std::optional<PqKeyMode> CWallet::GetPqKeyMode(const PqKeyOrigin& origin) const
+{
+    AssertLockHeld(cs_wallet);
+    auto it = mapPqKeys.find(origin);
+    if (it == mapPqKeys.end() || it->second.commitment.IsNull()) {
+        return std::nullopt;
+    }
+    return it->second.mode;
+}
+
+std::optional<std::string> CWallet::CheckPqSignatureBudget(const std::vector<PqCoin>& coins) const
+{
+    AssertLockHeld(cs_wallet);
+    std::map<PqKeyOrigin, uint64_t> signatures;
+    for (const auto& coin : coins) {
+        signatures[coin.origin] += 1;
+    }
+    for (const auto& [origin, count] : signatures) {
+        auto mode = GetPqKeyMode(origin);
+        if (!mode.has_value()) {
+            return strprintf("The wallet has no PQ key at index %d of account %d.", origin.index, origin.account);
+        }
+        auto used = GetPqSigCount(origin);
+        auto budget = PqSignatureBudget(mode.value());
+        if (used > budget || count > budget - used) {
+            return strprintf(
+                "The PQ key at index %d of account %d has made %d of its %d signatures (ZIP 274), "
+                "so it cannot sign %d more.",
+                origin.index, origin.account, used, budget, count);
+        }
+    }
+    return std::nullopt;
+}
+
+bool CWallet::RecordPqSignatures(const CTransaction& tx)
+{
+    AssertLockHeld(cs_wallet);
+    std::map<PqKeyOrigin, uint64_t> signatures;
+    for (const auto& prevout : tx.GetPqPrevouts()) {
+        auto it = mapPqCoins.find(prevout);
+        if (it != mapPqCoins.end()) {
+            signatures[it->second] += 1;
+        }
+    }
+    std::map<PqKeyOrigin, uint64_t> counts;
+    for (const auto& [origin, count] : signatures) {
+        auto mode = GetPqKeyMode(origin);
+        auto used = GetPqSigCount(origin);
+        if (!mode.has_value()) return false;
+        auto budget = PqSignatureBudget(mode.value());
+        if (used > budget || count > budget - used) return false;
+        counts[origin] = used + count;
+    }
+    if (counts.empty()) {
+        return true;
+    }
+    // Write the counts and flush them before the transaction leaves the wallet, so a crash
+    // never forgets a published signature (ZIP 274 "Signing", wd-13). Closing the
+    // database checkpoints its log.
+    if (fFileBacked) {
+        bool written = true;
+        {
+            CWalletDB walletdb(strWalletFile, "r+", true);
+            for (const auto& [origin, count] : counts) {
+                written = written && walletdb.WritePqSigCount(origin, PqSigCount(count));
+            }
+        }
+        if (!written) {
+            LogPrintf("%s: could not write the PQ signature counts\n", __func__);
+            return false;
+        }
+    }
+    for (const auto& [origin, count] : counts) {
+        mapPqSigCounts[origin] = count;
+    }
+    return true;
+}
+
 std::variant<PqKeyRecord, PqKeyError> CWallet::AddPqKey(const PqDerivedKey& key)
 {
     AssertLockHeld(cs_wallet);
@@ -6743,6 +6834,13 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, std::optional<std::reference_
     {
         LOCK2(cs_main, cs_wallet);
         LogPrintf("CommitTransaction:\n%s", wtxNew.ToString()); /* Continued */
+        // Count the PQ signatures before the transaction can reach the mempool or a peer
+        // (ZIP 274 "Signing", wd-13).
+        if (!RecordPqSignatures(wtxNew)) {
+            state.DoS(0, false, REJECT_INVALID, "pq-signature-budget");
+            LogPrintf("CommitTransaction(): could not record the PQ signatures\n");
+            return false;
+        }
         const bool ironwood = wtxNew.GetIronwoodBundle().GetNumActions() > 0;
         // Reject an unrelayable Ironwood payout before recording its pending spends.
         // Both locks remain held until the wallet records an accepted transaction.
@@ -8850,6 +8948,46 @@ bool SpendableInputs::LimitToAmount(
         auto totalWithExtra = totalSelected + extra;
         return totalWithExtra == amountRequired || totalWithExtra - amountRequired > dustThreshold;
     };
+
+    // A transaction never spends notes together with PQ coins (wd-10, wallet-libraries
+    // `MixedInputs`). The wallet tries the notes first. If they cannot pay, it drops them
+    // and selects legacy coins, then PQ coins, largest first.
+    if (!pqCoins.empty()) {
+        if (!allowOrchard) {
+            orchardNoteMetadata.clear();
+        }
+        CAmount availableNotes{0};
+        for (const auto& entry : sproutNoteEntries) availableNotes += entry.note.value();
+        for (const auto& entry : saplingNoteEntries) availableNotes += entry.note.value();
+        for (const auto& entry : orchardNoteMetadata) availableNotes += entry.GetNoteValue();
+        if (availableNotes > 0 && wouldSuffice(availableNotes)) {
+            pqCoins.clear();
+        } else {
+            sproutNoteEntries.clear();
+            saplingNoteEntries.clear();
+            orchardNoteMetadata.clear();
+            std::sort(utxos.begin(), utxos.end(), [](const COutput& i, const COutput& j) {
+                return i.Value() > j.Value();
+            });
+            auto utxoIt = utxos.begin();
+            while (utxoIt != utxos.end() && !haveSufficientFunds()) {
+                totalSelected += utxoIt->Value();
+                ++utxoIt;
+            }
+            utxos.erase(utxoIt, utxos.end());
+            std::sort(pqCoins.begin(), pqCoins.end(), [](const PqCoin& i, const PqCoin& j) {
+                return i.value > j.value;
+            });
+            auto pqIt = pqCoins.begin();
+            while (pqIt != pqCoins.end() && !haveSufficientFunds()) {
+                totalSelected += pqIt->value;
+                ++pqIt;
+            }
+            pqCoins.erase(pqIt, pqCoins.end());
+            limited = true;
+            return haveSufficientFunds();
+        }
+    }
 
     if (recipientPools.count(OutputPool::Orchard)) {
         // We cannot select Sprout notes with Orchard recipients.
