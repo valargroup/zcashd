@@ -1274,6 +1274,21 @@ bool ContextualCheckTransaction(
             REJECT_INVALID, "bad-tx-v7-before-nu8");
     }
 
+    // TEMPORARY (lanes coins-1 and pools-1 remove this): zcashd does not yet store or
+    // spend PQ coins, count PQ input sequences in IsFinalTx, or count a v7 transaction's
+    // ZIP 233 amount, so it would read PQ outputs and NSM removals as fee. Reject these v7
+    // transactions instead of miscounting them. No public network activates NU8 before
+    // both lanes land.
+    if (tx.IsV7()) {
+        const auto& shape = tx.GetV7().GetShape();
+        if (!shape.pq_inputs.empty() || !shape.pq_outputs.empty() || shape.nsm_delta != 0) {
+            return state.DoS(
+                dosLevelPotentiallyRelaxing,
+                error("ContextualCheckTransaction(): v7 PQ entries and NSM removals are not supported yet"),
+                REJECT_INVALID, "bad-tx-v7-unsupported");
+        }
+    }
+
     // Rules that apply to NU5 or later:
     if (nu5Active) {
         // Reject transactions with invalid version group id

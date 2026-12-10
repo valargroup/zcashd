@@ -1,10 +1,13 @@
 #include "test/nu8_chain_setup.h"
 
 #include "coins.h"
+#include "core_io.h"
 #include "primitives/block.h"
 #include "script/standard.h"
 #include "streams.h"
+#include "test/test_util.h"
 #include "txmempool.h"
+#include "univalue.h"
 
 #include <rust/bridge.h>
 
@@ -122,10 +125,11 @@ struct Nu8GateSetup : public Nu8ChainSetup {
     }
 
     /**
-     * A v7 transaction with the NU8 branch ID that spends the P2SH(OP_TRUE) coin `prevout`
-     * of value `value` to one P2SH(OP_TRUE) output, paying no fee.
+     * A v7 builder with the NU8 branch ID that spends the P2SH(OP_TRUE) coin `prevout` of
+     * value `value`, paying `legacyValue` to one P2SH(OP_TRUE) output.
      */
-    static CMutableTransaction V7Spend(const COutPoint& prevout, CAmount value)
+    static rust::Box<v7_test::V7TestBuilder> V7Builder(
+        const COutPoint& prevout, CAmount value, CAmount legacyValue)
     {
         const CScript scriptSig = CScript() << ToByteVector(OpTrue());
         std::array<uint8_t, 32> hash;
@@ -136,7 +140,13 @@ struct Nu8GateSetup : public Nu8ChainSetup {
         const auto sig = ToBytes(scriptSig);
         builder->add_legacy_input(hash, prevout.n, {sig.data(), sig.size()}, SEQUENCE_FINAL, value);
         const auto spk = ToBytes(P2shOpTrue());
-        builder->add_legacy_output(value, {spk.data(), spk.size()});
+        builder->add_legacy_output(legacyValue, {spk.data(), spk.size()});
+        return builder;
+    }
+
+    /** Builds `builder`'s transaction into a CMutableTransaction. */
+    static CMutableTransaction Build(const rust::Box<v7_test::V7TestBuilder>& builder)
+    {
         const auto bytes = builder->build();
 
         CDataStream ss(
@@ -147,6 +157,15 @@ struct Nu8GateSetup : public Nu8ChainSetup {
         ss >> mtx;
         BOOST_REQUIRE(mtx.v7Data.has_value());
         return mtx;
+    }
+
+    /**
+     * A v7 transaction with the NU8 branch ID that spends the P2SH(OP_TRUE) coin `prevout`
+     * of value `value` to one P2SH(OP_TRUE) output, paying no fee.
+     */
+    static CMutableTransaction V7Spend(const COutPoint& prevout, CAmount value)
+    {
+        return Build(V7Builder(prevout, value, value));
     }
 
     CMutableTransaction V7SpendFunding(uint32_t n)
@@ -237,6 +256,49 @@ BOOST_AUTO_TEST_CASE(v7_rejects_at_h_minus_1)
     MineRequired({v7});
     BOOST_CHECK_EQUAL(chainActive.Height(), nu8Height);
     BOOST_CHECK(!HaveCoin(COutPoint(funding->GetHash(), 0)));
+}
+
+// Until coins-1 and pools-1 land, a v7 transaction with a PQ input, a PQ output or an NSM
+// removal is invalid, so zcashd never counts a PQ output or an NSM removal as fee.
+BOOST_AUTO_TEST_CASE(v7_pq_entries_and_nsm_removals_wait_for_coins_1_and_pools_1)
+{
+    Fund();
+    MineTo(nu8Height);
+    const COutPoint prevout(funding->GetHash(), 0);
+
+    auto pqOutput = V7Builder(prevout, fundValue, fundValue - 1000);
+    pqOutput->add_pq_output(1000, v7_test::pq_commitment(0));
+    auto pqInput = V7Builder(prevout, fundValue, fundValue);
+    const auto pqScriptSig = ToBytes(CScript() << OP_TRUE);
+    pqInput->add_pq_input(
+        std::array<uint8_t, 32>{7}, 0, {pqScriptSig.data(), pqScriptSig.size()}, SEQUENCE_FINAL, 0);
+    auto nsm = V7Builder(prevout, fundValue, fundValue - 1000);
+    nsm->set_zip233_amount(1000);
+
+    for (const auto* builder : {&pqOutput, &pqInput, &nsm}) {
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_CHECK(!AcceptToMemoryPool(Params(), mempool, state, CTransaction(Build(*builder)), false, nullptr));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-tx-v7-unsupported");
+    }
+
+    CValidationState state;
+    BOOST_CHECK(!MineWith({Build(pqOutput)}, state).second);
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-tx-v7-unsupported");
+    BOOST_CHECK(HaveCoin(prevout));
+}
+
+// signrawtransaction cannot write signatures into a v7 transaction, so it refuses one
+// instead of returning it unchanged.
+BOOST_AUTO_TEST_CASE(signrawtransaction_refuses_v7)
+{
+    const CMutableTransaction v7 = V7Spend(COutPoint(uint256(), 0), 1000);
+    try {
+        CallRPC("signrawtransaction " + EncodeHexTx(CTransaction(v7)));
+        BOOST_ERROR("signrawtransaction accepted a v7 transaction");
+    } catch (const std::runtime_error& e) {
+        BOOST_CHECK_EQUAL(e.what(), std::string("signrawtransaction does not support v7 transactions"));
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

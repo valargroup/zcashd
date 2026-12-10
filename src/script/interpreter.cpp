@@ -1224,6 +1224,13 @@ uint256 SignatureHash(
         throw logic_error("input index is out of range");
     }
 
+    // TEMPORARY (lane digests-1 replaces this): v7 transactions sign the ZIP 248 digests,
+    // which this function does not compute. Every caller treats the error as a failed
+    // signature, so no v7 signature verifies against a digest of another version.
+    if (txTo.IsV7()) {
+        throw logic_error("v7 signature digests are not supported yet");
+    }
+
     auto sigversion = SignatureHashVersion(txTo);
 
     if (sigversion == SIGVERSION_ZIP244) {

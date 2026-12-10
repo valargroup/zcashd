@@ -4,6 +4,7 @@
 #include "main.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
+#include "script/interpreter.h"
 #include "script/script.h"
 #include "script/standard.h"
 #include "streams.h"
@@ -482,6 +483,19 @@ TEST(NU8Codec, V7DataCopiesAssignsAndDestroys) {
     CMutableTransaction reused(copy);
     ss >> reused;
     EXPECT_FALSE(CTransaction(reused).IsV7());
+}
+
+// Until digests-1 lands, SignatureHash refuses v7 transactions, and every caller treats
+// that as a failed signature. It never returns a digest of another transaction version.
+TEST(NU8Codec, SignatureHashRefusesV7) {
+    const CTransaction tx = Parse<CTransaction>(Build(LegacyBuilder()));
+    const PrecomputedTransactionData txdata(tx, {CTxOut(100000, P2shOpTrue())});
+    EXPECT_THROW(
+        SignatureHash(P2shOpTrue(), tx, 0, SIGHASH_ALL, 100000, NU8_BRANCH_ID, txdata),
+        std::logic_error);
+    EXPECT_THROW(
+        SignatureHash(CScript(), tx, NOT_AN_INPUT, SIGHASH_ALL, 0, NU8_BRANCH_ID, txdata),
+        std::logic_error);
 }
 
 // D-16: each v7 bridge entry that this lane fills returns a panic as an error.
