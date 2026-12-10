@@ -1976,6 +1976,11 @@ void TransactionEffects::LockSpendable(CWallet& wallet) const
         COutPoint outpt(utxo.tx->GetHash(), utxo.i);
         wallet.LockCoin(outpt);
     }
+    // Locking keeps a concurrent send from signing the same PQ coin, which would spend
+    // signatures of a limited budget (ZIP 274) on a double spend.
+    for (auto coin : spendable.pqCoins) {
+        wallet.LockCoin(coin.outpoint);
+    }
     for (auto note : spendable.sproutNoteEntries) {
         wallet.LockNote(note.jsop);
     }
@@ -1994,6 +1999,9 @@ void TransactionEffects::UnlockSpendable(CWallet& wallet) const
     for (auto utxo : spendable.utxos) {
         COutPoint outpt(utxo.tx->GetHash(), utxo.i);
         wallet.UnlockCoin(outpt);
+    }
+    for (auto coin : spendable.pqCoins) {
+        wallet.UnlockCoin(coin.outpoint);
     }
     for (auto note : spendable.sproutNoteEntries) {
         wallet.UnlockNote(note.jsop);

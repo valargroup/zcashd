@@ -772,6 +772,25 @@ TEST(WalletPqSpend, SignCountFlushedBeforeCommit)
 }
 
 // wd-10: an account tries its notes first and never spends notes together with PQ coins.
+// A send locks the PQ coins it selected, so a concurrent send cannot sign them again.
+TEST(WalletPqSpend, SelectedPqCoinsAreLocked)
+{
+    PqSpend s;
+    s.FundPq(0, {1000000});
+    CKeyID to = CKeyID(uint160(ParseHex("a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4")));
+    auto selector = s.PqSelector();
+    TransactionStrategy strategy(PrivacyPolicy::NoPrivacy);
+    WalletTxBuilder builder(Params(), minRelayTxFee);
+    auto effects = builder.PrepareTransaction(
+        s.wallet, selector, builder.FindAllSpendableInputs(s.wallet, selector, 1),
+        Pay(to, 100000), chainActive, strategy, std::nullopt, 1);
+    ASSERT_TRUE(effects.has_value());
+    effects->LockSpendable(s.wallet);
+    EXPECT_TRUE(builder.FindAllSpendableInputs(s.wallet, selector, 1).pqCoins.empty());
+    effects->UnlockSpendable(s.wallet);
+    EXPECT_EQ(builder.FindAllSpendableInputs(s.wallet, selector, 1).pqCoins.size(), 1);
+}
+
 TEST(WalletPqSpend, NeverMixesNotesAndPq)
 {
     SpendableInputs inputs;
