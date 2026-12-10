@@ -1067,7 +1067,8 @@ public:
         result += GetSproutTotal();
         result += GetSaplingTotal();
         result += GetOrchardTotal();
-        result += GetPqTotal();
+        // PQ coins stay out of the total until the builder can spend them (im-wallet-4),
+        // so a send from a PQ address never counts funds it cannot use.
         return result;
     }
 
