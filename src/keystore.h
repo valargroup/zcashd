@@ -217,6 +217,7 @@ protected:
     std::map<CKeyID, std::pair<libzcash::UFVKId, libzcash::diversifier_index_t>> mapP2PKHUnified;
     std::map<CKeyID, libzcash::UFVKId> mapP2PKHUnifiedInternal;
     std::map<CScriptID, std::pair<libzcash::UFVKId, libzcash::diversifier_index_t>> mapP2SHUnified;
+    std::map<libzcash::PqTransparentReceiver, std::pair<libzcash::UFVKId, libzcash::diversifier_index_t>> mapPqUnified;
     std::map<libzcash::SaplingIncomingViewingKey, libzcash::UFVKId> mapSaplingKeyUnified;
     std::map<libzcash::OrchardIncomingViewingKey, libzcash::UFVKId> mapOrchardKeyUnified;
     std::map<libzcash::UFVKId, libzcash::ZcashdUnifiedFullViewingKey> mapUnifiedFullViewingKeys;
@@ -462,6 +463,7 @@ public:
     std::optional<AddressUFVKMetadata> operator()(const libzcash::SaplingPaymentAddress& saplingAddr) const;
     std::optional<AddressUFVKMetadata> operator()(const CScriptID& scriptId) const;
     std::optional<AddressUFVKMetadata> operator()(const CKeyID& keyId) const;
+    std::optional<AddressUFVKMetadata> operator()(const libzcash::PqTransparentReceiver& pq) const;
     std::optional<AddressUFVKMetadata> operator()(const libzcash::UnknownReceiver& receiver) const;
 };
 

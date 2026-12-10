@@ -355,12 +355,20 @@ jobs:
         run: |
           python3 qa/rpc-tests/wallet_nu8_sends.py \
             --zcashd ./src/zcashd --workdir "$RUNNER_TEMP/nu8-sends"
+
+      - name: Issue ZIP 333 PQ addresses and check wallet file compatibility
+        timeout-minutes: 10
+        run: |
+          python3 qa/rpc-tests/wallet_pq_addresses.py \
+            --zcashd ./src/zcashd --previous-zcashd "$RUNNER_TEMP/previous-zcashd" \
+            --workdir "$RUNNER_TEMP/pq-addresses"
       - name: Show regtest diagnostics on failure
         if: failure()
         run: |
           tail -n 60 "$RUNNER_TEMP"/payouts/{wallet.log,wallet/regtest/debug.log,zakura.log} || true
           tail -n 60 "$RUNNER_TEMP"/birthday-restart/{wallet.log,wallet/regtest/debug.log,funder.log,zakura.log} || true
           tail -n 60 "$RUNNER_TEMP"/nu8-sends/{wallet.log,wallet/regtest/debug.log} || true
+          tail -n 60 "$RUNNER_TEMP"/pq-addresses/{wallet.log,previous.log,wallet/regtest/debug.log} || true
 
       - name: Test the NU7 dump comparer
         run: python3 qa/zcash/nu7-diff/test_compare.py

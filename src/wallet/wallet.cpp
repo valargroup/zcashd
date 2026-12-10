@@ -689,11 +689,38 @@ WalletUAGenerationResult ToWalletUAGenerationResult(UnifiedAddressGenerationResu
     });
 }
 
+/**
+ * Builds the ZIP 333 address of a PQ key: Revision 2, the Orchard receiver at the key's
+ * diversifier index if the issuance included it, then the PQ receiver.
+ */
+static std::optional<UnifiedAddress> BuildPqAddress(
+    const ZcashdUnifiedFullViewingKey& ufvk,
+    const PqKeyRecord& record,
+    bool withOrchard)
+{
+    UnifiedAddress ua(UnifiedAddressRevision::R2);
+    if (withOrchard) {
+        auto orchardOnly = ufvk.Address(diversifier_index_t(record.origin.index), {ReceiverType::Orchard});
+        auto addr = std::get_if<std::pair<UnifiedAddress, diversifier_index_t>>(&orchardOnly);
+        if (addr == nullptr || !addr->first.GetOrchardReceiver().has_value()) {
+            return std::nullopt;
+        }
+        ua.AddReceiver(addr->first.GetOrchardReceiver().value());
+    }
+    ua.AddReceiver(record.Receiver());
+    return ua;
+}
+
 WalletUAGenerationResult CWallet::GenerateUnifiedAddress(
     const libzcash::AccountId& accountId,
     const std::set<libzcash::ReceiverType>& receiverTypes,
-    std::optional<libzcash::diversifier_index_t> j)
+    std::optional<libzcash::diversifier_index_t> j,
+    std::optional<PqKeyMode> pqMode)
 {
+    if (receiverTypes.count(ReceiverType::PQ) > 0) {
+        return GeneratePqAddress(accountId, receiverTypes, j, pqMode);
+    }
+
     bool searchDiversifiers = !j.has_value();
     if (!libzcash::HasShielded(receiverTypes)) {
         return UnifiedAddressGenerationError::ShieldedReceiverNotFound;
@@ -722,6 +749,13 @@ WalletUAGenerationResult CWallet::GenerateUnifiedAddress(
     if (ufvk.has_value()) {
         auto ufvkid = ufvk.value().GetKeyID();
 
+        // A PQ address may hold the Orchard receiver at its index, so the default path
+        // never uses an index that a PQ address used (ZIP 333 "Unified Addresses").
+        std::set<diversifier_index_t> pqIndices;
+        for (const auto& [index, ua] : GetIssuedPqAddresses(accountId)) {
+            pqIndices.insert(diversifier_index_t(index));
+        }
+
         // Check whether an address has already been generated for any provided
         // diversifier index. Return that address, or set the diversifier index
         // at which we'll begin searching for the next available diversified
@@ -740,6 +774,9 @@ WalletUAGenerationResult CWallet::GenerateUnifiedAddress(
                         return WalletUAGenerationError::ExistingAddressMismatch;
                     }
                 }
+                if (pqIndices.count(j.value()) > 0) {
+                    return WalletUAGenerationError::ExistingAddressMismatch;
+                }
             } else {
                 // Set the diversifier index to one greater than the last used
                 // diversifier
@@ -754,6 +791,8 @@ WalletUAGenerationResult CWallet::GenerateUnifiedAddress(
             // diversifier index has been specified.
             if (!j.has_value()) {
                 j = libzcash::diversifier_index_t(0);
+            } else if (pqIndices.count(j.value()) > 0) {
+                return WalletUAGenerationError::ExistingAddressMismatch;
             }
         }
 
@@ -762,6 +801,19 @@ WalletUAGenerationResult CWallet::GenerateUnifiedAddress(
         auto addressGenerationResult = searchDiversifiers ?
             ufvk.value().FindAddress(j.value(), receiverTypes) :
             ufvk.value().Address(j.value(), receiverTypes);
+
+        // Skip every index that a PQ address used.
+        while (searchDiversifiers) {
+            auto found = std::get_if<std::pair<UnifiedAddress, diversifier_index_t>>(&addressGenerationResult);
+            if (found == nullptr || pqIndices.count(found->second) == 0) {
+                break;
+            }
+            auto next = found->second.succ();
+            if (!next.has_value()) {
+                return UnifiedAddressGenerationError::DiversifierSpaceExhausted;
+            }
+            addressGenerationResult = ufvk.value().FindAddress(next.value(), receiverTypes);
+        }
 
         if (std::holds_alternative<UnifiedAddressGenerationError>(addressGenerationResult)) {
             return std::get<UnifiedAddressGenerationError>(addressGenerationResult);
@@ -860,6 +912,310 @@ bool CWallet::LoadUnifiedAddressMetadata(const ZcashdUnifiedAddressMetadata &add
     return mapUfvkAddressMetadata[addrmeta.GetKeyID()].SetReceivers(
                 addrmeta.GetDiversifierIndex(),
                 addrmeta.GetReceiverTypes());
+}
+
+//
+// ZIP 333 PQ keys and addresses
+//
+
+bool CWallet::LoadPqAccount(
+    const libzcash::SeedFingerprint& seedFp,
+    libzcash::AccountId account,
+    const PqAccount& pqAccount)
+{
+    AssertLockHeld(cs_wallet);
+    return mapPqAccounts.insert({std::make_pair(seedFp, account), pqAccount}).second;
+}
+
+bool CWallet::LoadPqKey(const PqKeyRecord& record)
+{
+    AssertLockHeld(cs_wallet);
+    if (record.commitment.IsNull()) {
+        return false;
+    }
+    // `pqissued` records sort before `pqkey` records, so the issuance may be here first.
+    auto& entry = mapPqKeys[record.origin];
+    if (!entry.commitment.IsNull()) {
+        return false;
+    }
+    bool issued = entry.issued;
+    bool issuedWithOrchard = entry.issuedWithOrchard;
+    entry = record;
+    entry.issued = issued;
+    entry.issuedWithOrchard = issuedWithOrchard;
+    return mapPqCommitments.insert({record.commitment, record.origin}).second;
+}
+
+bool CWallet::LoadPqIssued(const PqKeyOrigin& origin, const PqIssuance& issuance)
+{
+    AssertLockHeld(cs_wallet);
+    auto& entry = mapPqKeys[origin];
+    entry.origin = origin;
+    entry.issued = true;
+    entry.issuedWithOrchard = issuance.withOrchard;
+    return true;
+}
+
+std::variant<PqKeyRecord, PqKeyError> CWallet::AddPqKey(const PqDerivedKey& key)
+{
+    AssertLockHeld(cs_wallet);
+
+    auto committed = PqCommitKey(key);
+    if (std::holds_alternative<PqKeyError>(committed)) {
+        return committed;
+    }
+    auto record = std::get<PqKeyRecord>(committed);
+
+    auto existing = mapPqKeys.find(record.origin);
+    if (existing != mapPqKeys.end()) {
+        if (!existing->second.commitment.IsNull()) {
+            if (existing->second.commitment != record.commitment) {
+                return PqKeyError("the wallet already holds a different key at this origin");
+            }
+            return existing->second;
+        }
+        // Preserve orphaned `pqissued` flags if a salvaged wallet loaded issuance without its key.
+        record.issued = existing->second.issued;
+        record.issuedWithOrchard = existing->second.issuedWithOrchard;
+    }
+
+    // Raise `minversion` and write `pqkey` atomically, so that an older binary never opens
+    // a wallet whose PQ funds it cannot see (wd-4).
+    if (fFileBacked) {
+        int nOldVersion = nWalletVersion;
+        int nOldMaxVersion = nWalletMaxVersion;
+        CWalletDB walletdb(strWalletFile);
+        if (!walletdb.TxnBegin()) {
+            throw std::runtime_error("CWallet::AddPqKey(): starting wallet transaction failed");
+        }
+        if (!SetMinVersion(FEATURE_PQ, &walletdb) ||
+            !walletdb.WritePqKey(record) ||
+            !walletdb.TxnCommit()) {
+            walletdb.TxnAbort();
+            nWalletVersion = nOldVersion;
+            nWalletMaxVersion = nOldMaxVersion;
+            throw std::runtime_error("CWallet::AddPqKey(): writing the pqkey record failed");
+        }
+    } else {
+        SetMinVersion(FEATURE_PQ);
+    }
+
+    mapPqKeys[record.origin] = record;
+    mapPqCommitments.insert({record.commitment, record.origin});
+    return record;
+}
+
+std::optional<PqAccount> CWallet::GetPqAccount(libzcash::AccountId account) const
+{
+    if (!mnemonicHDChain.has_value()) {
+        return std::nullopt;
+    }
+    auto it = mapPqAccounts.find(std::make_pair(mnemonicHDChain.value().GetSeedFingerprint(), account));
+    if (it == mapPqAccounts.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+std::map<uint32_t, int> CWallet::GetPqPaymentDepths(libzcash::AccountId account) const
+{
+    return {};
+}
+
+std::optional<UnifiedAddress> CWallet::GetIssuedPqAddress(const PqKeyOrigin& origin) const
+{
+    auto record = mapPqKeys.find(origin);
+    if (record == mapPqKeys.end() || !record->second.issued || record->second.commitment.IsNull()) {
+        return std::nullopt;
+    }
+    auto ufvkId = mapUnifiedAccountKeys.find(std::make_pair(origin.seedFp, origin.account));
+    if (ufvkId == mapUnifiedAccountKeys.end()) {
+        return std::nullopt;
+    }
+    auto ufvk = GetUnifiedFullViewingKey(ufvkId->second);
+    if (!ufvk.has_value()) {
+        return std::nullopt;
+    }
+    return BuildPqAddress(ufvk.value(), record->second, record->second.issuedWithOrchard);
+}
+
+std::map<uint32_t, UnifiedAddress> CWallet::GetIssuedPqAddresses(libzcash::AccountId account) const
+{
+    std::map<uint32_t, UnifiedAddress> result;
+    if (!mnemonicHDChain.has_value()) {
+        return result;
+    }
+    PqKeyOrigin first(mnemonicHDChain.value().GetSeedFingerprint(), account, 0);
+    for (auto it = mapPqKeys.lower_bound(first);
+         it != mapPqKeys.end() && it->first.seedFp == first.seedFp && it->first.account == account;
+         ++it) {
+        auto ua = GetIssuedPqAddress(it->first);
+        if (ua.has_value()) {
+            result.insert({it->first.index, ua.value()});
+        }
+    }
+    return result;
+}
+
+WalletUAGenerationResult CWallet::GeneratePqAddress(
+    const libzcash::AccountId& accountId,
+    const std::set<libzcash::ReceiverType>& receiverTypes,
+    std::optional<libzcash::diversifier_index_t> j,
+    std::optional<PqKeyMode> pqMode)
+{
+    AssertLockHeld(cs_wallet);
+
+    // ZIP 333 "Unified Addresses": a PQ address holds the PQ receiver and at most the
+    // Orchard receiver, never Sapling or a legacy transparent receiver.
+    for (auto t : receiverTypes) {
+        if (t != ReceiverType::PQ && t != ReceiverType::Orchard) {
+            return WalletUAGenerationError::PqReceiverTypes;
+        }
+    }
+
+    // Only unified accounts get PQ keys (wd-2).
+    auto ufvk = GetUnifiedFullViewingKeyByAccount(accountId);
+    if (!ufvk.has_value()) {
+        return WalletUAGenerationError::NoSuchAccount;
+    }
+    auto ufvkid = ufvk.value().GetKeyID();
+    auto seedFp = mnemonicHDChain.value().GetSeedFingerprint();
+
+    // The mode is fixed at the account's first PQ derivation (wd-3).
+    auto pqAccount = GetPqAccount(accountId);
+    if (pqAccount.has_value() && pqMode.has_value() && pqMode.value() != pqAccount.value().mode) {
+        return WalletUAGenerationError::PqModeMismatch;
+    }
+    PqKeyMode mode = pqAccount.has_value() ? pqAccount.value().mode : pqMode.value_or(PqKeyMode::Regular);
+
+    // ZIP 333 "Window": issue below the end of the window at the issue depth (wd-5).
+    uint32_t windowEnd = PqWindowEnd(GetPqPaymentDepths(accountId), PQ_ISSUE_SETTLEMENT_DEPTH);
+
+    uint32_t index;
+    if (j.has_value()) {
+        auto requested = j.value().ToTransparentChildIndex();
+        if (!requested.has_value()) {
+            return WalletUAGenerationError::PqIndexNotIssuable;
+        }
+        index = requested.value();
+        // An issued address is shown again on request (wd-6).
+        auto shown = GetIssuedPqAddress(PqKeyOrigin(seedFp, accountId, index));
+        if (shown.has_value()) {
+            return std::make_pair(shown.value(), diversifier_index_t(index));
+        }
+        if (index >= windowEnd) {
+            return WalletUAGenerationError::PqIndexNotIssuable;
+        }
+    } else {
+        // The lowest unissued index below the end of the window.
+        std::optional<uint32_t> next;
+        for (uint32_t i = 0; i < windowEnd; i++) {
+            auto record = mapPqKeys.find(PqKeyOrigin(seedFp, accountId, i));
+            if (record == mapPqKeys.end() || !record->second.issued) {
+                next = i;
+                break;
+            }
+        }
+        if (!next.has_value()) {
+            return WalletUAGenerationError::PqNoNewReceiver;
+        }
+        index = next.value();
+    }
+
+    auto seed = GetMnemonicSeed();
+    if (IsCrypted() || !seed.has_value()) {
+        return WalletUAGenerationError::WalletEncrypted;
+    }
+
+    PqKeyOrigin origin(seedFp, accountId, index);
+    auto derived = PqDeriveKey(Params().NetworkIDString(), seed.value(), origin, mode);
+    if (std::holds_alternative<PqKeyError>(derived)) {
+        LogPrintf("CWallet::GeneratePqAddress(): %s\n", std::get<PqKeyError>(derived).message);
+        return WalletUAGenerationError::PqDerivationFailed;
+    }
+
+    // Per ZIP 333 "Unified Addresses" (wd-7), a PQ address always pairs with the
+    // account's Orchard receiver at index j unless another address at index j has
+    // already shown Orchard, regardless of whether Orchard was listed in receiverTypes.
+    bool withOrchard = true;
+    auto metadata = mapUfvkAddressMetadata.find(ufvkid);
+    if (metadata != mapUfvkAddressMetadata.end()) {
+        auto shownReceivers = metadata->second.GetReceivers(diversifier_index_t(index));
+        if (shownReceivers.has_value() && shownReceivers.value().count(ReceiverType::Orchard) > 0) {
+            withOrchard = false;
+        }
+    }
+
+    // Commit to the single-key body and build the address before writing to the wallet DB,
+    // so any failure leaves both disk and memory unchanged.
+    auto committed = PqCommitKey(std::get<PqDerivedKey>(derived));
+    if (std::holds_alternative<PqKeyError>(committed)) {
+        LogPrintf("CWallet::GeneratePqAddress(): %s\n", std::get<PqKeyError>(committed).message);
+        return WalletUAGenerationError::PqDerivationFailed;
+    }
+    auto record = std::get<PqKeyRecord>(committed);
+
+    bool needWriteKey = true;
+    auto existing = mapPqKeys.find(origin);
+    if (existing != mapPqKeys.end() && !existing->second.commitment.IsNull()) {
+        if (existing->second.commitment != record.commitment) {
+            LogPrintf("CWallet::GeneratePqAddress(): the wallet already holds a different key at this origin\n");
+            return WalletUAGenerationError::PqDerivationFailed;
+        }
+        record = existing->second;
+        needWriteKey = false;
+    }
+
+    auto ua = BuildPqAddress(ufvk.value(), record, withOrchard);
+    if (!ua.has_value()) {
+        return UnifiedAddressGenerationError::NoAddressForDiversifier;
+    }
+
+    // Persist `minversion`, the account's mode, the key and the issuance in one DB
+    // transaction before the address is shown (wd-4).
+    if (fFileBacked) {
+        int nOldVersion = nWalletVersion;
+        int nOldMaxVersion = nWalletMaxVersion;
+        CWalletDB walletdb(strWalletFile);
+        if (!walletdb.TxnBegin()) {
+            throw std::runtime_error("CWallet::GeneratePqAddress(): starting wallet transaction failed");
+        }
+        bool ok = SetMinVersion(FEATURE_PQ, &walletdb);
+        if (ok && !pqAccount.has_value()) {
+            ok = walletdb.WritePqAccount(seedFp, accountId, PqAccount(mode));
+        }
+        if (ok && needWriteKey) {
+            ok = walletdb.WritePqKey(record);
+        }
+        if (ok) {
+            ok = walletdb.WritePqIssued(origin, PqIssuance(withOrchard));
+        }
+        if (!ok || !walletdb.TxnCommit()) {
+            walletdb.TxnAbort();
+            nWalletVersion = nOldVersion;
+            nWalletMaxVersion = nOldMaxVersion;
+            throw std::runtime_error("CWallet::GeneratePqAddress(): writing PQ wallet records failed");
+        }
+    } else {
+        SetMinVersion(FEATURE_PQ);
+    }
+
+    if (!pqAccount.has_value()) {
+        mapPqAccounts[std::make_pair(seedFp, accountId)] = PqAccount(mode);
+    }
+    record.issued = true;
+    record.issuedWithOrchard = withOrchard;
+    mapPqKeys[origin] = record;
+    mapPqCommitments.insert({record.commitment, origin});
+
+    assert(CCryptoKeyStore::AddTransparentReceiverForUnifiedAddress(ufvkid, diversifier_index_t(index), ua.value()));
+    if (withOrchard) {
+        auto fvk = ufvk.value().GetOrchardKey();
+        assert(fvk.has_value());
+        AddOrchardRawAddress(fvk.value().ToIncomingViewingKey(), ua.value().GetOrchardReceiver().value());
+    }
+
+    return std::make_pair(ua.value(), diversifier_index_t(index));
 }
 
 std::pair<PaymentAddress, RecipientType> CWallet::GetPaymentAddressForRecipient(
@@ -983,6 +1339,18 @@ std::pair<PaymentAddress, RecipientType> CWallet::GetPaymentAddressForRecipient(
             }
 
             return std::make_pair(PaymentAddress{UnifiedAddress::ForSingleReceiver(addr)}, RecipientType::CounterpartyAddress);
+        },
+        [&](const PqTransparentReceiver& addr) {
+            auto ua = self->FindUnifiedAddressByReceiver(addr);
+            if (ua.has_value()) {
+                // The wallet issues PQ receivers only in external addresses.
+                return std::make_pair(PaymentAddress{ua.value()}, RecipientType::WalletExternalAddress);
+            }
+            // A foreign PQ receiver is shown as its lookup string: the Revision 2
+            // address that holds it alone.
+            UnifiedAddress single(UnifiedAddressRevision::R2);
+            single.AddReceiver(addr);
+            return std::make_pair(PaymentAddress{single}, RecipientType::CounterpartyAddress);
         }
     });
 
@@ -1036,6 +1404,10 @@ bool CWallet::IsInternalRecipient(const libzcash::RecipientAddress& recipient) c
                     return changeAddr.value() == recipient;
                 }
             }
+            return false;
+        },
+        [&](const PqTransparentReceiver& addr) {
+            // The wallet sends no PQ change yet (im-wallet-4).
             return false;
         }
     });
@@ -1148,6 +1520,49 @@ bool CWallet::LoadCaches()
         } else {
             LogPrintf("%s: Error: Unified viewing key missing for an account.\n",
                 __func__);
+            return false;
+        }
+    }
+
+    // Restore the ZIP 333 PQ addresses that the wallet issued. `-salvagewallet` keeps the
+    // PQ records but may drop their unified account, so a record without its account or
+    // key is skipped with a log line instead of failing the load.
+    for (const auto& [origin, record] : mapPqKeys) {
+        if (record.commitment.IsNull()) {
+            LogPrintf("%s: Warning: skipping a pqissued record without its pqkey record.\n", __func__);
+            continue;
+        }
+        // A crash between the pqkey and pqaccount writes of an older build, or a salvage,
+        // can leave a key without its account's mode; the key records the mode too.
+        mapPqAccounts.emplace(std::make_pair(origin.seedFp, origin.account), PqAccount(record.mode));
+        if (!record.issued) continue;
+
+        auto ufvkId = mapUnifiedAccountKeys.find(std::make_pair(origin.seedFp, origin.account));
+        auto ua = GetIssuedPqAddress(origin);
+        if (ufvkId == mapUnifiedAccountKeys.end() || !ua.has_value()) {
+            LogPrintf("%s: Warning: skipping an issued PQ address whose account is missing.\n", __func__);
+            continue;
+        }
+        if (!CCryptoKeyStore::AddTransparentReceiverForUnifiedAddress(
+                ufvkId->second, diversifier_index_t(origin.index), ua.value())) {
+            return false;
+        }
+        auto orchardReceiver = ua.value().GetOrchardReceiver();
+        if (orchardReceiver.has_value()) {
+            auto orchardFvk = GetUnifiedFullViewingKey(ufvkId->second).value().GetOrchardKey();
+            if (!orchardFvk.has_value() ||
+                !AddOrchardRawAddress(orchardFvk.value().ToIncomingViewingKey(), orchardReceiver.value())) {
+                LogPrintf("%s: Error: Unable to add Orchard address -> IVK mapping.\n", __func__);
+                return false;
+            }
+        }
+    }
+
+    // Restore `minversion` if PQ records survived without it (for example after salvage),
+    // so older pre-PQ binaries never open a wallet containing PQ keys.
+    if (fFileBacked && (!mapPqAccounts.empty() || !mapPqKeys.empty()) && nWalletVersion < FEATURE_PQ) {
+        if (!SetMinVersion(FEATURE_PQ)) {
+            LogPrintf("%s: Error: Unable to restore wallet minversion to FEATURE_PQ.\n", __func__);
             return false;
         }
     }
@@ -1697,6 +2112,8 @@ bool CWallet::SetMinVersion(enum WalletFeature nVersion, CWalletDB* pwalletdbIn,
     if (fExplicit && nVersion > nWalletMaxVersion)
             nVersion = FEATURE_LATEST;
 
+    int nOldVersion = nWalletVersion;
+    int nOldMaxVersion = nWalletMaxVersion;
     nWalletVersion = nVersion;
 
     if (nVersion > nWalletMaxVersion)
@@ -1705,10 +2122,16 @@ bool CWallet::SetMinVersion(enum WalletFeature nVersion, CWalletDB* pwalletdbIn,
     if (fFileBacked)
     {
         CWalletDB* pwalletdb = pwalletdbIn ? pwalletdbIn : new CWalletDB(strWalletFile);
+        bool fWritten = true;
         if (nWalletVersion > 40000)
-            pwalletdb->WriteMinVersion(nWalletVersion);
+            fWritten = pwalletdb->WriteMinVersion(nWalletVersion);
         if (!pwalletdbIn)
             delete pwalletdb;
+        if (!fWritten) {
+            nWalletVersion = nOldVersion;
+            nWalletMaxVersion = nOldMaxVersion;
+            return false;
+        }
     }
 
     return true;
@@ -2002,9 +2425,12 @@ std::optional<ZTXOSelector> CWallet::ZTXOSelectorForAddress(
                             case UnifiedAccountSpendingPolicy::ShieldedOnly:
                                 receiverTypes.erase(ReceiverType::P2SH);
                                 receiverTypes.erase(ReceiverType::P2PKH);
+                                receiverTypes.erase(ReceiverType::PQ);
                                 [[fallthrough]];
                             case UnifiedAccountSpendingPolicy::AnyAddresses:
-                                pattern = AccountZTXOPattern(accountId.value(), receiverTypes);
+                                if (!receiverTypes.empty()) {
+                                    pattern = AccountZTXOPattern(accountId.value(), receiverTypes);
+                                }
                                 break;
                         }
                     } else {
@@ -2145,6 +2571,8 @@ bool CWallet::SelectorMatchesAddress(
                     [&](const libzcash::OrchardRawAddress& orchardAddr) { return false; },
                     [&](const libzcash::SaplingPaymentAddress& saplingAddr) { return false; },
                     [&](const libzcash::UnknownReceiver& receiver) { return false; },
+                    // A PQ receiver is not a `CTxDestination`.
+                    [&](const libzcash::PqTransparentReceiver& pq) { return false; },
                     [&](const CScriptID& scriptId) {
                         CTxDestination scriptIdDest = scriptId;
                         return address == scriptIdDest;
@@ -7880,6 +8308,14 @@ std::optional<libzcash::ZcashdUnifiedFullViewingKey> UFVKForReceiver::operator()
         return std::nullopt;
     }
 }
+std::optional<libzcash::ZcashdUnifiedFullViewingKey> UFVKForReceiver::operator()(const libzcash::PqTransparentReceiver& pq) const {
+    auto ufvkMeta = wallet.GetUFVKMetadataForReceiver(pq);
+    if (ufvkMeta.has_value()) {
+        return wallet.GetUnifiedFullViewingKey(ufvkMeta.value().GetUFVKId());
+    } else {
+        return std::nullopt;
+    }
+}
 std::optional<libzcash::ZcashdUnifiedFullViewingKey> UFVKForReceiver::operator()(const libzcash::UnknownReceiver& receiver) const {
     return std::nullopt;
 }
@@ -7905,8 +8341,21 @@ std::optional<libzcash::UnifiedAddress> UnifiedAddressForReceiver::operator()(
                 if (receivers.has_value()) {
                     auto addr = ufvk.value().Address(j.value(), receivers.value());
                     auto addrPtr = std::get_if<std::pair<UnifiedAddress, diversifier_index_t>>(&addr);
-                    if (addrPtr != nullptr) {
+                    // The regular address at j may lack Orchard j, which a PQ address
+                    // then showed.
+                    if (addrPtr != nullptr && addrPtr->first.ContainsReceiver(orchardAddr)) {
                         return addrPtr->first;
+                    }
+                }
+                // The Orchard receiver may have been shown only in a PQ address.
+                auto account = metadata.GetAccountId();
+                auto index = j.value().ToTransparentChildIndex();
+                auto hdChain = wallet.GetMnemonicHDChain();
+                if (account.has_value() && index.has_value() && hdChain.has_value()) {
+                    auto pqAddr = wallet.GetIssuedPqAddress(
+                        PqKeyOrigin(hdChain.value().GetSeedFingerprint(), account.value(), index.value()));
+                    if (pqAddr.has_value() && pqAddr.value().ContainsReceiver(orchardAddr)) {
+                        return pqAddr;
                     }
                 }
             }
@@ -7976,6 +8425,13 @@ std::optional<libzcash::UnifiedAddress> UnifiedAddressForReceiver::operator()(co
     }
 
     return std::nullopt;
+}
+std::optional<libzcash::UnifiedAddress> UnifiedAddressForReceiver::operator()(const libzcash::PqTransparentReceiver& pq) const {
+    auto origin = wallet.mapPqCommitments.find(pq.commitment);
+    if (pq.scheme != PQ_SCHEME_BONSAI || origin == wallet.mapPqCommitments.end()) {
+        return std::nullopt;
+    }
+    return wallet.GetIssuedPqAddress(origin->second);
 }
 std::optional<libzcash::UnifiedAddress> UnifiedAddressForReceiver::operator()(const libzcash::UnknownReceiver& receiver) const {
     return std::nullopt;
