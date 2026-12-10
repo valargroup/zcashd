@@ -9429,15 +9429,17 @@ bool static ProcessMessage(const CChainParams& chainparams, CNode* pfrom, string
                  !tx.GetIronwoodBundle().IsPresent())
         {
             bool fRejectedParents = false; // It may be the case that the orphan's parents have all been rejected
-            for (const CTxIn& txin : tx.vin) {
-                if (recentRejects->contains(txin.prevout.hash)) {
+            // The parents include those that a PQ input spends from.
+            const std::vector<COutPoint> prevouts = tx.GetAllPrevouts();
+            for (const COutPoint& prevout : prevouts) {
+                if (recentRejects->contains(prevout.hash)) {
                     fRejectedParents = true;
                     break;
                 }
             }
             if (!fRejectedParents) {
-                for (const CTxIn& txin : tx.vin) {
-                    CInv inv(MSG_TX, txin.prevout.hash);
+                for (const COutPoint& prevout : prevouts) {
+                    CInv inv(MSG_TX, prevout.hash);
                     pfrom->AddKnownTxId(inv.hash);
                     if (!AlreadyHave(inv)) pfrom->AskFor(inv);
                 }
