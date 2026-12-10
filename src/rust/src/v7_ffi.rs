@@ -507,9 +507,37 @@ pub(crate) fn test_only_v7_signature_digests(
     })
 }
 
-/// Counts the signature operations of the PQ inputs of `tx`.
-pub(crate) fn v7_pq_sigops(_tx: &Tx, _pq_spent: &[u8]) -> Result<u32, String> {
-    stub("v7::pq_sigops")
+/// Counts the signature operations of the PQ inputs of `tx`, whose coins `pq_spent` holds
+/// in PQ input order, encoded as for [`v7_precompute`].
+///
+/// Each PQ input counts the PQ checking opcodes of the script that its coin commits to, or
+/// the checks that its input's size pays for, whichever is fewer ([ZIP 273] "Signature
+/// operation count"). An input that does not reveal the committed script counts 0, and
+/// verification rejects it. This is Zakura's `pq_sigop_count`
+/// (`zakura-script/src/lib.rs`); PQ outputs count nothing.
+///
+/// [ZIP 273]: https://zips.z.cash/zip-0273
+pub(crate) fn v7_pq_sigops(tx: &Tx, pq_spent: &[u8]) -> Result<u32, String> {
+    guard_result("v7::pq_sigops", || {
+        let pq_spent = read_outputs(pq_spent, "pq_spent")?;
+        let inputs = tx
+            .inner()
+            .pq_parts()
+            .map_or(&[][..], |parts| parts.inputs());
+        Ok::<_, String>(
+            inputs
+                .iter()
+                .zip(&pq_spent)
+                .map(|(input, coin)| {
+                    pq_coin(coin).map_or(0, |coin| {
+                        coin.pq_output()
+                            .authenticate_spend(&input.script_sig().0 .0)
+                            .map_or(0, |spend| spend.sig_op_count())
+                    })
+                })
+                .fold(0, u32::saturating_add),
+        )
+    })
 }
 
 /// The interpreter flags of every legacy input of a v7 transaction, in blocks and in the
