@@ -858,6 +858,45 @@ BOOST_AUTO_TEST_CASE(package_limit_of_three)
     Evict(p3.tx);
 }
 
+// case-148 (nu8-334): a reorg cannot leave a package of more than three. tx0 pays tx1 and
+// tx2, which a block mines; tx3 spends tx1 and tx2 from the mempool. Disconnecting the
+// block returns tx0, tx1 and tx2 to the mempool, which then drops tx3.
+BOOST_AUTO_TEST_CASE(reorg_keeps_packages_within_three)
+{
+    Fund(2);
+    MineEmptyTo(NU8_HEIGHT);
+    auto spend = [&](const std::vector<Input>& from, size_t outputs) {
+        Spend s;
+        s.legacy = from;
+        CAmount in = 0;
+        for (const Input& input : from) in += input.coin.nValue;
+        const CAmount each = (in - FEE) / CAmount(outputs);
+        for (size_t i = 0; i < outputs; i++) {
+            s.outputs.push_back(LegacyOutput(i + 1 == outputs ? in - FEE - each * CAmount(outputs - 1) : each, P2shOpTrue()));
+        }
+        s.fee = FEE;
+        return s.Build();
+    };
+    auto coin = [](const Spend& s, uint32_t n) {
+        return Input{COutPoint(s.tx.GetHash(), n), CTxOut(s.tx.vout[n].nValue, P2shOpTrue()), P2shOpTrueScriptSig()};
+    };
+    const Spend tx0 = spend({FundInput(0)}, 2);
+    const Spend tx1 = spend({coin(tx0, 0)}, 1);
+    const Spend tx2 = spend({coin(tx0, 1)}, 1);
+    MineRequired({tx0.tx, tx1.tx, tx2.tx}, 3 * FEE);
+    const Spend tx3 = spend({coin(tx1, 0), coin(tx2, 0)}, 1);
+    BOOST_REQUIRE_EQUAL(Submit(tx3.tx).value_or("accepted"), "accepted");
+
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_REQUIRE(InvalidateBlock(state, Params(), chainActive.Tip()));
+    }
+    BOOST_CHECK(InPool(tx0.tx) && InPool(tx1.tx) && InPool(tx2.tx));
+    BOOST_CHECK(!InPool(tx3.tx));
+    BOOST_CHECK_EQUAL(mempool.size(), 3u);
+}
+
 // case-149 (nu8-153): of two spends of one PQ coin, the mempool keeps the first; the
 // second, paying 1,000 more, is a conflict and replaces nothing.
 BOOST_AUTO_TEST_CASE(conflicting_pq_spends)

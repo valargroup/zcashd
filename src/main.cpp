@@ -5818,6 +5818,11 @@ bool static DisconnectTip(CValidationState &state, const CChainParams& chainpara
         // UpdateTransactionsFromBlock finds descendants of any transactions in this
         // block that were added back and cleans up the mempool state.
         mempool.UpdateTransactionsFromBlock(vHashUpdate);
+        // Zakura's mempool never holds a package of more than three transactions.
+        {
+            std::list<CTransaction> removed;
+            mempool.RemoveOverfullPackages(vHashUpdate, MAX_MEMPOOL_PACKAGE_TRANSACTIONS, removed);
+        }
         if (sproutAnchorBeforeDisconnect != sproutAnchorAfterDisconnect) {
             // The anchor may not change between block disconnects,
             // in which case we don't want to evict from the mempool yet!

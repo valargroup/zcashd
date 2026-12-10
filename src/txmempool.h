@@ -570,6 +570,16 @@ public:
      */
     size_t CountPackage(const setEntries& starts, size_t limit) const;
 
+    /**
+     * Keeps the packages of `resurrected`, the transactions that a disconnected block
+     * returned to the mempool, within `limit` transactions. AcceptToMemoryPool counted
+     * each of them before UpdateTransactionsFromBlock linked it to its children in the
+     * mempool, so a package can exceed the limit. This removes, with their descendants,
+     * the children that are not in `resurrected` from every package over the limit.
+     */
+    void RemoveOverfullPackages(const std::vector<uint256>& resurrected, size_t limit,
+                                std::list<CTransaction>& removed);
+
     bool nullifierExists(const uint256& nullifier, ShieldedType type) const;
 
     std::pair<std::vector<CTransaction>, uint64_t> DrainRecentlyAdded();

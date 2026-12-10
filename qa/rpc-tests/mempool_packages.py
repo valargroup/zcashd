@@ -162,7 +162,7 @@ class MempoolPackagesTest(BitcoinTestFramework):
         # Now test the case where node1 has a transaction T in its mempool that
         # depends on transactions A and B which are in a mined block, and the
         # block containing A and B is disconnected, so that T and its ancestors
-        # make a package too large for the mempool.
+        # make a package too large for the mempool, which then drops T.
 
         # Create 3 transactions, like so:
         # Tx0 -> Tx1 (vout0)
@@ -208,6 +208,13 @@ class MempoolPackagesTest(BitcoinTestFramework):
         self.nodes[1].invalidateblock(self.nodes[1].getbestblockhash())
         self.nodes[0].invalidateblock(self.nodes[0].getbestblockhash())
         sync_blocks(self.nodes)
+
+        # Each node takes tx0, tx1 and tx2 back and drops tx3, which would make a
+        # package of four.
+        for node in self.nodes:
+            mempool = set(node.getrawmempool())
+            assert {tx0_id, tx1_id, tx2_id}.issubset(mempool), mempool
+            assert txid not in mempool
 
 if __name__ == '__main__':
     MempoolPackagesTest().main()

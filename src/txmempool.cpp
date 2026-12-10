@@ -250,6 +250,28 @@ size_t CTxMemPool::CountPackage(const setEntries& starts, size_t limit) const
     return group.size();
 }
 
+void CTxMemPool::RemoveOverfullPackages(const std::vector<uint256>& resurrected, size_t limit,
+                                        std::list<CTransaction>& removed)
+{
+    LOCK(cs);
+    const std::set<uint256> fromBlock(resurrected.begin(), resurrected.end());
+    for (const uint256& hash : resurrected) {
+        const txiter it = mapTx.find(hash);
+        if (it == mapTx.end() || CountPackage({it}, limit + 1) <= limit) {
+            continue;
+        }
+        std::vector<CTransaction> children;
+        for (const txiter& child : GetMemPoolChildren(it)) {
+            if (!fromBlock.count(child->GetTx().GetHash())) {
+                children.push_back(child->GetTx());
+            }
+        }
+        for (const CTransaction& child : children) {
+            remove(child, removed, true);
+        }
+    }
+}
+
 void CTxMemPool::UpdateAncestorsOf(bool add, txiter it, setEntries &setAncestors)
 {
     setEntries parentIters = GetMemPoolParents(it);
