@@ -6144,9 +6144,14 @@ static bool CheckBlockMerkleRoot(const CBlock& block, bool* mutated);
 // malformed block) or a hint telling the user to reindex (for the on-load
 // path where an overflow implies persisted-data corruption).
 //
-// On success, sets sproutValue, saplingValue, orchardValue, ironwoodValue, and lockboxValue
-// to the corresponding per-block deltas, and returns true. Returns false if
+// On success, sets sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue,
+// and fdldfValue to the corresponding per-block deltas, and returns true. Returns false if
 // any running sum goes out of MoneyDeltaRange.
+//
+// The Sapling, Orchard, and Ironwood deltas of a v7 transaction come from its bundle
+// wrappers, which carry its value pool deltas as their value balances (ZIP 248 "Chain value
+// pool balances"). Its transparent and PQ values are counted in ConnectBlock, which has
+// the spent coins.
 static bool ComputePoolDeltas(
     const CBlock& block,
     const CChainParams& chainparams,
@@ -6156,16 +6161,20 @@ static bool ComputePoolDeltas(
     CAmount& saplingValue,
     CAmount& orchardValue,
     CAmount& ironwoodValue,
-    CAmount& lockboxValue)
+    CAmount& lockboxValue,
+    CAmount& fdldfValue)
 {
     sproutValue = 0;
     saplingValue = 0;
     orchardValue = 0;
     ironwoodValue = 0;
 
-    // Each lockbox disbursement produces a negative change to the lockbox value.
-    // Each lockbox funding stream produces a positive change to the lockbox value.
+    // Each lockbox disbursement produces a negative change to the deferred lockbox value
+    // (ZIP 271). Each lockbox funding stream produces a positive change to the value of its
+    // lockbox: the deferred lockbox (ID 0), or the FDLDF lockbox (ID 1, ZIP 1018), which no
+    // rule ever draws from.
     lockboxValue = 0;
+    fdldfValue = 0;
     for (auto disbursement : chainparams.GetConsensus().GetLockboxDisbursementsForHeight(nHeight)) {
         lockboxValue -= disbursement.GetAmount();
         if (!MoneyDeltaRange(lockboxValue)) {
@@ -6174,11 +6183,12 @@ static bool ComputePoolDeltas(
         }
     }
     for (auto elem : chainparams.GetConsensus().GetActiveFundingStreamElements(nHeight)) {
-        if (std::holds_alternative<Consensus::Lockbox>(elem.first)) {
-            lockboxValue += elem.second;
-            if (!MoneyDeltaRange(lockboxValue)) {
-                return error("%s: lockbox value delta out of range: %d at height %d.%s", __func__,
-                    lockboxValue, nHeight, corruptionHint);
+        if (const auto* lockbox = std::get_if<Consensus::Lockbox>(&elem.first)) {
+            CAmount& value = lockbox->Id() == Consensus::Lockbox::FDLDF_POOL ? fdldfValue : lockboxValue;
+            value += elem.second;
+            if (!MoneyDeltaRange(value)) {
+                return error("%s: lockbox %d value delta out of range: %d at height %d.%s", __func__,
+                    lockbox->Id(), value, nHeight, corruptionHint);
             }
         }
     }
@@ -6265,10 +6275,10 @@ static bool CheckRecomputedPoolDeltas(const CBlockIndex* pindex, const CChainPar
     // Recompute pool deltas from the block data. If an overflow is detected
     // here, it indicates persisted-deltas corruption (since the same block
     // was accepted at tip previously), so hint at reindexing.
-    CAmount sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue;
+    CAmount sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue, fdldfValue;
     if (!ComputePoolDeltas(block, chainparams, pindex->nHeight,
                            " This may indicate on-disk corruption; please restart with -reindex.",
-                           sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue)) {
+                           sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue, fdldfValue)) {
         return false;
     }
 
@@ -6296,7 +6306,8 @@ static bool CheckRecomputedPoolDeltas(const CBlockIndex* pindex, const CChainPar
         && checkDelta("nSaplingValue", pindex->nSaplingValue, saplingValue)
         && checkDelta("nOrchardValue", pindex->nOrchardValue, orchardValue)
         && checkDelta("nIronwoodValue", pindex->nIronwoodValue, ironwoodValue)
-        && checkDelta("nLockboxValue", pindex->nLockboxValue, lockboxValue);
+        && checkDelta("nLockboxValue", pindex->nLockboxValue, lockboxValue)
+        && checkDelta("nFdldfValue", pindex->nFdldfValue, fdldfValue);
 }
 
 bool FallbackChainSupplyCheckpoint(CBlockIndex *pindex, const CChainParams& chainparams)
@@ -6360,13 +6371,16 @@ bool FallbackChainSupplyCheckpoint(CBlockIndex *pindex, const CChainParams& chai
                            chainparams.ChainSupplyCheckpointIronwoodValue())
         && applyCheckpoint("nChainLockboxValue",
                            pindex->nChainLockboxValue,
-                           chainparams.ChainSupplyCheckpointLockboxValue());
+                           chainparams.ChainSupplyCheckpointLockboxValue())
+        // The FDLDF lockbox starts at NU8 (ZIP 1018), after every chain supply checkpoint.
+        && applyCheckpoint("nChainFdldfValue", pindex->nChainFdldfValue, 0);
 }
 
 // Set `nChain<pool>Value` fields on `pindex` for Sprout, Sapling, Orchard,
-// Ironwood, and Lockbox pools by accumulating the per-block deltas into the parent's chain
-// totals. The per-block delta fields (`nSproutValue`, `nSaplingValue`,
-// `nOrchardValue`, `nIronwoodValue`, `nLockboxValue`) must already be populated on `pindex`.
+// Ironwood, Lockbox, and FDLDF lockbox pools by accumulating the per-block deltas into the
+// parent's chain totals. The per-block delta fields (`nSproutValue`, `nSaplingValue`,
+// `nOrchardValue`, `nIronwoodValue`, `nLockboxValue`, `nFdldfValue`) must already be
+// populated on `pindex`.
 //
 // For the genesis block (`pprev == nullptr`), the chain values are set equal
 // to the per-block deltas. We assert `nHeight == 0` to catch the mis-use where
@@ -6395,6 +6409,7 @@ static bool AccumulateChainPoolValues(CBlockIndex *pindex)
         pindex->nChainOrchardValue = pindex->nOrchardValue;
         pindex->nChainIronwoodValue = pindex->nIronwoodValue;
         pindex->nChainLockboxValue = pindex->nLockboxValue;
+        pindex->nChainFdldfValue = pindex->nFdldfValue;
         return true;
     }
 
@@ -6458,6 +6473,17 @@ static bool AccumulateChainPoolValues(CBlockIndex *pindex)
         pindex->nChainLockboxValue = std::nullopt;
     }
 
+    // FDLDF lockbox
+    if (pindex->pprev->nChainFdldfValue.has_value()) {
+        CAmount chainFdldfValue = pindex->pprev->nChainFdldfValue.value();
+        if (!MoneyRange(chainFdldfValue) || !MoneyDeltaRange(pindex->nFdldfValue)) {
+            return error("%s: FDLDF lockbox pool value out of range at height %d", __func__, pindex->nHeight);
+        }
+        pindex->nChainFdldfValue = chainFdldfValue + pindex->nFdldfValue;
+    } else {
+        pindex->nChainFdldfValue = std::nullopt;
+    }
+
     return true;
 }
 
@@ -6474,12 +6500,13 @@ bool SetChainPoolValues(
     // pindex->pprev is only permitted to be null for the genesis block
     assert (pindex->pprev || pindex->nHeight == 0);
 
-    CAmount sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue;
+    CAmount sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue, fdldfValue;
     if (!ComputePoolDeltas(block, chainparams, pindex->nHeight, "",
-                           sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue)) {
+                           sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue, fdldfValue)) {
         return false;
     }
-    LogPrint("valuepool", "%s: Lockbox value is %d at height %d", __func__, lockboxValue, pindex->nHeight);
+    LogPrint("valuepool", "%s: Lockbox value is %d and FDLDF lockbox value is %d at height %d", __func__,
+             lockboxValue, fdldfValue, pindex->nHeight);
 
     // These values can only be computed here for the genesis block.
     // For all other blocks, we update them in ConnectBlock instead.
@@ -6512,8 +6539,10 @@ bool SetChainPoolValues(
     pindex->nOrchardValue = orchardValue;
     pindex->nIronwoodValue = ironwoodValue;
     pindex->nLockboxValue = lockboxValue;
+    pindex->nFdldfValue = fdldfValue;
     pindex->nChainIronwoodValue = std::nullopt;
     pindex->nChainLockboxValue = std::nullopt;
+    pindex->nChainFdldfValue = std::nullopt;
 
     // Accumulate per-pool chain values from pprev. This makes chain values
     // available to ConnectBlock in the TestNewBlockAtTipValidity path, where
@@ -7679,6 +7708,7 @@ bool static LoadBlockIndexDB(const CChainParams& chainparams)
                     pindex->nChainOrchardValue = std::nullopt;
                     pindex->nChainIronwoodValue = std::nullopt;
                     pindex->nChainLockboxValue = std::nullopt;
+                    pindex->nChainFdldfValue = std::nullopt;
                     mapBlocksUnlinked.insert(std::make_pair(pindex->pprev, pindex));
                 }
             } else {
