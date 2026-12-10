@@ -218,9 +218,9 @@ TEST(NU8Bridge, PanicBecomesAStateError) {
         orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3)->validate();
     });
 
-    // The v7 stubs (v7_ffi.rs) return a plain error, and a panic error under the guard.
-    // The other stubs need a v7::Tx or v7::Precomputed, which no stub makes yet; the
-    // Rust test v7_ffi::tests::stubs_run_under_the_guard covers them.
+    // v7::parse returns a plain error, and a panic error under the guard.
+    // NU8Codec.V7EntriesRunUnderTheGuard covers the entries that take a v7::Tx, and the
+    // Rust test v7_ffi::tests::stubs_run_under_the_guard covers the remaining stubs.
     auto parseV7 = [&] {
         RustDataStream empty(SER_NETWORK, PROTOCOL_VERSION);
         auto stream = ToRustStream(empty);

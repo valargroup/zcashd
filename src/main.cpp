@@ -1266,13 +1266,40 @@ bool ContextualCheckTransaction(
             REJECT_INVALID, "bad-tx-v4-after-nu7");
     }
 
+    // ZIP 248: v7 transactions are valid from NU8. Their decoder (Common's
+    // `Transaction::read`) already rejected a v7 transaction whose consensus branch ID is not
+    // NU8's, so a decoded v7 transaction reaches this check only before NU8 or with NU8's
+    // branch ID.
+    if (tx.IsV7() && !nu8Active) {
+        return state.DoS(
+            dosLevelPotentiallyRelaxing,
+            error("ContextualCheckTransaction(): v7 transactions are invalid before NU8"),
+            REJECT_INVALID, "bad-tx-v7-before-nu8");
+    }
+
+    // TEMPORARY (lanes coins-1 and pools-1 remove this): zcashd does not yet store or
+    // spend PQ coins, count PQ input sequences in IsFinalTx, or count a v7 transaction's
+    // ZIP 233 amount, so it would read PQ outputs and NSM removals as fee. Reject these v7
+    // transactions instead of miscounting them. No public network activates NU8 before
+    // both lanes land.
+    if (tx.IsV7()) {
+        const auto& shape = tx.GetV7().GetShape();
+        if (!shape.pq_inputs.empty() || !shape.pq_outputs.empty() || shape.nsm_delta != 0) {
+            return state.DoS(
+                dosLevelPotentiallyRelaxing,
+                error("ContextualCheckTransaction(): v7 PQ entries and NSM removals are not supported yet"),
+                REJECT_INVALID, "bad-tx-v7-unsupported");
+        }
+    }
+
     // Rules that apply to NU5 or later:
     if (nu5Active) {
         // Reject transactions with invalid version group id
         if (!futureActive) {
             if (!(tx.nVersionGroupId == SAPLING_VERSION_GROUP_ID ||
                   tx.nVersionGroupId == ZIP225_VERSION_GROUP_ID ||
-                  (nu6point3Active && tx.nVersionGroupId == ZIP248_VERSION_GROUP_ID))) {
+                  (nu6point3Active && tx.nVersionGroupId == V6_VERSION_GROUP_ID) ||
+                  (nu8Active && tx.IsV7()))) {
                 return state.DoS(
                     dosLevelPotentiallyRelaxing,
                     error("ContextualCheckTransaction(): invalid NU5 tx version"),
@@ -1340,19 +1367,30 @@ bool ContextualCheckTransaction(
             }
         }
 
+        // The v7 decoder accepts only version 7 with V7_VERSION_GROUP_ID, and only NU8's
+        // consensus branch ID. The branch ID must also be the current one, as for v5 and v6.
+        if (tx.IsV7() && tx.GetConsensusBranchId() != consensusBranchId) {
+            return state.DoS(
+                dosLevelPotentiallyRelaxing,
+                error(
+                    "ContextualCheckTransaction(): transaction's consensus branch id (%08x) does not match the current consensus branch (%08x)",
+                    tx.GetConsensusBranchId().value_or(0), consensusBranchId),
+                REJECT_INVALID, "bad-tx-consensus-branch-id-mismatch");
+        }
+
         // Reject transactions with invalid version
-        if (tx.nVersionGroupId == ZIP248_VERSION_GROUP_ID) {
-            if (tx.nVersion < ZIP248_MIN_TX_VERSION) {
+        if (tx.nVersionGroupId == V6_VERSION_GROUP_ID) {
+            if (tx.nVersion < V6_MIN_TX_VERSION) {
                 return state.DoS(
                     dosLevelConstricting,
-                    error("ContextualCheckTransaction(): ZIP248 version too low"),
+                    error("ContextualCheckTransaction(): v6 version too low"),
                     REJECT_INVALID, "bad-tx-zip248-version-too-low");
             }
 
-            if (tx.nVersion > ZIP248_MAX_TX_VERSION) {
+            if (tx.nVersion > V6_MAX_TX_VERSION) {
                 return state.DoS(
                     dosLevelPotentiallyRelaxing,
-                    error("ContextualCheckTransaction(): ZIP248 version too high"),
+                    error("ContextualCheckTransaction(): v6 version too high"),
                     REJECT_INVALID, "bad-tx-zip248-version-too-high");
             }
 
@@ -1381,7 +1419,7 @@ bool ContextualCheckTransaction(
             if (!(tx.vJoinSplit.empty())) {
                 return state.DoS(
                     dosLevelPotentiallyRelaxing,
-                    error("ContextualCheckTransaction(): Sprout JoinSplits not allowed in ZIP248 transactions"),
+                    error("ContextualCheckTransaction(): Sprout JoinSplits not allowed in v6 transactions"),
                     REJECT_INVALID, "bad-tx-has-joinsplits");
             }
         }
@@ -1563,8 +1601,11 @@ bool ContextualCheckTransaction(
             case ZIP225_VERSION_GROUP_ID:
                 // Allow V5 transactions while futureActive
                 break;
-            case ZIP248_VERSION_GROUP_ID:
+            case V6_VERSION_GROUP_ID:
                 // Allow V6 transactions while futureActive
+                break;
+            case V7_VERSION_GROUP_ID:
+                // Allow V7 transactions while futureActive
                 break;
             default:
                 return state.DoS(
@@ -1755,12 +1796,23 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         if (tx.nVersionGroupId != OVERWINTER_VERSION_GROUP_ID &&
                 tx.nVersionGroupId != SAPLING_VERSION_GROUP_ID &&
                 tx.nVersionGroupId != ZIP225_VERSION_GROUP_ID &&
-                tx.nVersionGroupId != ZIP248_VERSION_GROUP_ID &&
+                tx.nVersionGroupId != V6_VERSION_GROUP_ID &&
+                tx.nVersionGroupId != V7_VERSION_GROUP_ID &&
                 tx.nVersionGroupId != ZFUTURE_VERSION_GROUP_ID) {
             return state.DoS(100, error("CheckTransaction(): unknown tx version group id"),
                     REJECT_INVALID, "bad-tx-version-group-id");
         }
     }
+
+    // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
+    // coinbase input, so it would otherwise fail the no-source-of-funds check below
+    // and the vin[0] checks later in this function and in ContextualCheckBlock. No
+    // public network activates NU8 before coinbase-1 lands.
+    if (tx.IsV7() && tx.IsCoinBase()) {
+        return state.DoS(100, error("CheckTransaction(): v7 coinbase transactions are not supported yet"),
+                         REJECT_INVALID, "bad-cb-v7-unsupported");
+    }
+
     auto orchard_bundle = tx.GetOrchardBundle();
     // The Ironwood checks in this function are mirrored from Orchard's.
     const auto& ironwood_bundle = tx.GetIronwoodBundle();
@@ -6645,6 +6697,12 @@ static bool ContextualCheckBlockUnguarded(
     // section '6.8 Bitcoin Improvement Proposals').
     if (nHeight > 0)
     {
+        // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
+        // vin[0]; its coinbase bundle carries the block height.
+        if (block.vtx[0].IsV7()) {
+            return state.DoS(100, error("%s: v7 coinbase transactions are not supported yet", __func__),
+                             REJECT_INVALID, "bad-cb-v7-unsupported");
+        }
         CScript expect = CScript() << nHeight;
         if (block.vtx[0].vin[0].scriptSig.size() < expect.size() ||
             !std::equal(expect.begin(), expect.end(), block.vtx[0].vin[0].scriptSig.begin())) {

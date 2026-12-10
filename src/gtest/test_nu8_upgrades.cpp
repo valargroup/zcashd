@@ -51,7 +51,7 @@ CMutableTransaction EmptyTransaction(int32_t version, uint32_t branchId, uint32_
     CMutableTransaction mtx;
     mtx.fOverwintered = true;
     mtx.nVersion = version;
-    mtx.nVersionGroupId = version == ZIP248_TX_VERSION ? ZIP248_VERSION_GROUP_ID : ZIP225_VERSION_GROUP_ID;
+    mtx.nVersionGroupId = version == V6_TX_VERSION ? V6_VERSION_GROUP_ID : ZIP225_VERSION_GROUP_ID;
     mtx.nConsensusBranchId = branchId;
     mtx.nExpiryHeight = expiry;
     return mtx;
@@ -122,7 +122,7 @@ TEST(NU8Upgrades, StaleBranchIdRejectsFromNU8) {
     const auto& params = RegtestActivateNU8(false, H);
     const uint32_t nu7 = BranchId(Consensus::UPGRADE_NU7);
 
-    for (int32_t version : {ZIP225_TX_VERSION, ZIP248_TX_VERSION}) {
+    for (int32_t version : {ZIP225_TX_VERSION, V6_TX_VERSION}) {
         const CTransaction stale(EmptyTransaction(version, nu7, H + 10));
         const CTransaction current(EmptyTransaction(version, NU8_BRANCH_ID, H + 10));
 
@@ -178,7 +178,7 @@ TEST(NU8Upgrades, V6OrchardUnderPreNU63BranchRejects) {
         CDataStream ss(bytes, SER_NETWORK, PROTOCOL_VERSION);
         CTransaction tx;
         ss >> tx;
-        ASSERT_EQ(tx.nVersion, ZIP248_TX_VERSION);
+        ASSERT_EQ(tx.nVersion, V6_TX_VERSION);
         ASSERT_TRUE(tx.GetOrchardBundle().IsPresent());
         rejection = ContextualReject(tx, H, true);
         EXPECT_EQ(rejection, "bad-tx-consensus-branch-id-mismatch");
@@ -214,7 +214,7 @@ TEST(NU8Upgrades, V5AndV6HashTypesSignUnderNU8) {
     const CScript scriptPubKey = CScript() << ToByteVector(key.GetPubKey()) << OP_CHECKSIG;
     const CTxOut prevOut(50000, scriptPubKey);
 
-    for (int32_t version : {ZIP225_TX_VERSION, ZIP248_TX_VERSION}) {
+    for (int32_t version : {ZIP225_TX_VERSION, V6_TX_VERSION}) {
         CMutableTransaction mtx = EmptyTransaction(version, NU8_BRANCH_ID, H + 10);
         mtx.vin.emplace_back(COutPoint(uint256S("01"), 0));
         mtx.vout.emplace_back(40000, scriptPubKey);

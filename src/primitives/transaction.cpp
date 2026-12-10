@@ -8,7 +8,9 @@
 #include "policy/policy.h"
 
 #include "hash.h"
+#include "streams.h"
 #include "tinyformat.h"
+#include "version.h"
 #include "util/strencodings.h"
 #include "zip317.h"
 
@@ -99,8 +101,82 @@ CMutableTransaction::CMutableTransaction(const CTransaction& tx) : nVersion(tx.n
                                                                    saplingBundle(tx.GetSaplingBundle()),
                                                                    orchardBundle(tx.GetOrchardBundle()),
                                                                    ironwoodBundle(tx.GetIronwoodBundle()),
-                                                                   vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig)
+                                                                   vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig),
+                                                                   v7Data(tx.IsV7() ? std::optional<V7Data>(tx.GetV7()) : std::nullopt)
 {
+}
+
+/**
+ * The legacy view of a v7 transaction (N1): `vin` and `vout` hold only the legacy inputs
+ * and outputs. The PQ inputs and outputs and the coinbase bundle stay in V7Data, so a v7
+ * coinbase has no `vin[0]`. The lock time comes from the transparent bundle, and is 0
+ * without inputs; the expiry height and branch ID come from the header.
+ */
+struct V7LegacyView {
+    std::vector<CTxIn> vin;
+    std::vector<CTxOut> vout;
+    SaplingBundle saplingBundle;
+    OrchardBundle orchardBundle;
+    OrchardBundle ironwoodBundle;
+
+    explicit V7LegacyView(const V7Data& data) :
+        saplingBundle(data.GetSaplingBundle()),
+        orchardBundle(data.GetOrchardBundle()),
+        ironwoodBundle(data.GetIronwoodBundle())
+    {
+        auto bytes = data.GetLegacyTransparent();
+        CDataStream ss(
+            reinterpret_cast<const char*>(bytes.data()),
+            reinterpret_cast<const char*>(bytes.data() + bytes.size()),
+            SER_NETWORK, PROTOCOL_VERSION);
+        ss >> vin;
+        ss >> vout;
+        if (!ss.empty()) {
+            throw std::ios_base::failure("v7 legacy transparent fields have trailing data");
+        }
+    }
+};
+
+void CMutableTransaction::SetV7(V7Data&& data)
+{
+    V7LegacyView view(data);
+    const auto& shape = data.GetShape();
+    fOverwintered = true;
+    nVersion = V7_TX_VERSION;
+    nVersionGroupId = V7_VERSION_GROUP_ID;
+    nConsensusBranchId = shape.consensus_branch_id;
+    nLockTime = shape.lock_time;
+    nExpiryHeight = shape.expiry_height;
+    vin = std::move(view.vin);
+    vout = std::move(view.vout);
+    saplingBundle = std::move(view.saplingBundle);
+    orchardBundle = std::move(view.orchardBundle);
+    ironwoodBundle = std::move(view.ironwoodBundle);
+    vJoinSplit.clear();
+    joinSplitPubKey = ed25519::VerificationKey();
+    joinSplitSig = ed25519::Signature();
+    v7Data = std::move(data);
+}
+
+void CTransaction::SetV7(V7Data&& data)
+{
+    V7LegacyView view(data);
+    const auto& shape = data.GetShape();
+    *const_cast<bool*>(&fOverwintered) = true;
+    *const_cast<int32_t*>(&nVersion) = V7_TX_VERSION;
+    *const_cast<uint32_t*>(&nVersionGroupId) = V7_VERSION_GROUP_ID;
+    nConsensusBranchId = shape.consensus_branch_id;
+    *const_cast<uint32_t*>(&nLockTime) = shape.lock_time;
+    *const_cast<uint32_t*>(&nExpiryHeight) = shape.expiry_height;
+    *const_cast<std::vector<CTxIn>*>(&vin) = std::move(view.vin);
+    *const_cast<std::vector<CTxOut>*>(&vout) = std::move(view.vout);
+    saplingBundle = std::move(view.saplingBundle);
+    orchardBundle = std::move(view.orchardBundle);
+    ironwoodBundle = std::move(view.ironwoodBundle);
+    const_cast<std::vector<JSDescription>*>(&vJoinSplit)->clear();
+    *const_cast<ed25519::VerificationKey*>(&joinSplitPubKey) = ed25519::VerificationKey();
+    *const_cast<ed25519::Signature*>(&joinSplitSig) = ed25519::Signature();
+    v7Data = std::move(data);
 }
 
 /**
@@ -179,13 +255,21 @@ CTransaction::CTransaction() : nVersion(CTransaction::SPROUT_MIN_CURRENT_VERSION
                                ironwoodBundle(),
                                vJoinSplit(), joinSplitPubKey(), joinSplitSig() { }
 
+static bool HasV7Header(const CMutableTransaction& tx)
+{
+    return tx.fOverwintered &&
+        tx.nVersion == V7_TX_VERSION &&
+        tx.nVersionGroupId == V7_VERSION_GROUP_ID;
+}
+
 CTransaction::CTransaction(const CMutableTransaction &tx) : nVersion(tx.nVersion), fOverwintered(tx.fOverwintered), nVersionGroupId(tx.nVersionGroupId), nExpiryHeight(tx.nExpiryHeight),
                                                             nConsensusBranchId(tx.nConsensusBranchId),
                                                             vin(tx.vin), vout(tx.vout), nLockTime(tx.nLockTime),
                                                             saplingBundle(tx.saplingBundle),
                                                             orchardBundle(tx.orchardBundle),
                                                             ironwoodBundle(tx.ironwoodBundle),
-                                                            vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig)
+                                                            vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig),
+                                                            v7Data(HasV7Header(tx) ? tx.v7Data : std::nullopt)
 {
     UpdateHash();
 }
@@ -200,7 +284,8 @@ CTransaction::CTransaction(
                               saplingBundle(tx.saplingBundle),
                               orchardBundle(tx.orchardBundle),
                               ironwoodBundle(tx.ironwoodBundle),
-                              vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig)
+                              vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig),
+                              v7Data(HasV7Header(tx) ? tx.v7Data : std::nullopt)
 {
     assert(evilDeveloperFlag);
 }
@@ -214,7 +299,8 @@ CTransaction::CTransaction(CMutableTransaction &&tx) : nVersion(tx.nVersion),
                                                        orchardBundle(std::move(tx.orchardBundle)),
                                                        ironwoodBundle(std::move(tx.ironwoodBundle)),
                                                        vJoinSplit(std::move(tx.vJoinSplit)),
-                                                       joinSplitPubKey(std::move(tx.joinSplitPubKey)), joinSplitSig(std::move(tx.joinSplitSig))
+                                                       joinSplitPubKey(std::move(tx.joinSplitPubKey)), joinSplitSig(std::move(tx.joinSplitSig)),
+                                                       v7Data(HasV7Header(tx) ? std::move(tx.v7Data) : std::nullopt)
 {
     UpdateHash();
 }
@@ -234,6 +320,7 @@ CTransaction& CTransaction::operator=(const CTransaction &tx) {
     *const_cast<std::vector<JSDescription>*>(&vJoinSplit) = tx.vJoinSplit;
     *const_cast<ed25519::VerificationKey*>(&joinSplitPubKey) = tx.joinSplitPubKey;
     *const_cast<ed25519::Signature*>(&joinSplitSig) = tx.joinSplitSig;
+    v7Data = tx.v7Data;
     *const_cast<uint256*>(&wtxid.hash) = tx.wtxid.hash;
     *const_cast<uint256*>(&wtxid.authDigest) = tx.wtxid.authDigest;
     return *this;
@@ -407,7 +494,7 @@ std::string CTransaction::ToString() const
                 orchardBundle.GetValueBalance(),
                 orchardBundle.GetNumActions());
         }
-        if (nVersion >= ZIP248_TX_VERSION) {
+        if (nVersion >= V6_TX_VERSION) {
             str += strprintf(", valueBalanceIronwood=%u, vIronwoodAction.size=%u",
                 ironwoodBundle.GetValueBalance(),
                 ironwoodBundle.GetNumActions());

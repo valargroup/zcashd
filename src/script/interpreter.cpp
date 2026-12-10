@@ -1208,15 +1208,15 @@ void PrecomputedTransactionData::SetPrecomputed(
 SigVersion SignatureHashVersion(const CTransaction& txTo)
 {
     if (txTo.fOverwintered) {
-        // v5 (ZIP 225) and v6 (ZIP 248 / NU6.3 Ironwood) both use the ZIP 244
+        // v5 (ZIP 225) and v6 (NU6.3 Ironwood) both use the ZIP 244
         // signature digest. For v6 the digest additionally commits to the
         // Ironwood bundle; that is handled inside
         // zcash_transaction_zip244_signature_digest, which dispatches on the
-        // parsed transaction version. Omitting ZIP248 here would fall through to
+        // parsed transaction version. Omitting v6 here would fall through to
         // the legacy Sapling/Overwinter sighash and compute a different digest
         // than Zebra, forking at the first v6 transaction after NU6.3.
         if (txTo.nVersionGroupId == ZIP225_VERSION_GROUP_ID ||
-            txTo.nVersionGroupId == ZIP248_VERSION_GROUP_ID) {
+            txTo.nVersionGroupId == V6_VERSION_GROUP_ID) {
             return SIGVERSION_ZIP244;
         } else if (txTo.nVersionGroupId == SAPLING_VERSION_GROUP_ID) {
             return SIGVERSION_SAPLING;
@@ -1240,6 +1240,13 @@ uint256 SignatureHash(
     if (nIn >= txTo.vin.size() && nIn != NOT_AN_INPUT) {
         //  nIn out of range
         throw logic_error("input index is out of range");
+    }
+
+    // TEMPORARY (lane digests-1 replaces this): v7 transactions sign the ZIP 248 digests,
+    // which this function does not compute. Every caller treats the error as a failed
+    // signature, so no v7 signature verifies against a digest of another version.
+    if (txTo.IsV7()) {
+        throw logic_error("v7 signature digests are not supported yet");
     }
 
     auto sigversion = SignatureHashVersion(txTo);
