@@ -1093,6 +1093,16 @@ public:
         consensus.nTestNSMReissuanceHeight = nHeight;
     }
 
+    void UpdateCheckpoints(const MapCheckpoints& checkpoints)
+    {
+        checkpointData.mapCheckpoints = checkpoints;
+    }
+
+    const MapCheckpoints& GetCheckpoints() const
+    {
+        return checkpointData.mapCheckpoints;
+    }
+
     void SetRegTestZIP209Enabled() {
         fZIP209Enabled = true;
     }
@@ -1267,4 +1277,11 @@ void UpdateRegtestInitialNSMValueBalance(std::optional<CAmount> balance)
 void UpdateRegtestNSMReissuanceHeightForTesting(std::optional<int> nHeight)
 {
     regTestParams.UpdateTestNSMReissuanceHeight(nHeight);
+}
+
+MapCheckpoints UpdateRegtestCheckpointsForTesting(const MapCheckpoints& checkpoints)
+{
+    MapCheckpoints previous = regTestParams.GetCheckpoints();
+    regTestParams.UpdateCheckpoints(checkpoints);
+    return previous;
 }

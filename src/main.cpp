@@ -980,6 +980,23 @@ unsigned int GetP2SHSigOpCount(const CTransaction& tx, const CCoinsViewCache& in
     return nSigOps;
 }
 
+unsigned int GetPqSigOpCount(const CTransaction& tx, const CCoinsViewCache& inputs)
+{
+    if (!tx.IsV7()) {
+        return 0;
+    }
+    std::vector<CTxOut> pqPrevOutputs;
+    for (const COutPoint& pqPrevout : tx.GetPqPrevouts()) {
+        pqPrevOutputs.push_back(inputs.GetOutputFor(pqPrevout));
+    }
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << pqPrevOutputs;
+    // Zakura counts the PQ inputs in the same total (`CachedFfiTransaction::p2sh_sigops`,
+    // zakura-script/src/lib.rs).
+    return v7::pq_sigops(
+        tx.GetV7().GetTx(), {reinterpret_cast<const uint8_t*>(ss.data()), ss.size()});
+}
+
 /**
  * Check a transaction contextually against a set of consensus rules valid at a given block height.
  *
@@ -1622,6 +1639,55 @@ bool ContextualCheckTransaction(
     return true;
 }
 
+/**
+ * Queues the shielded bundles of the v7 transaction `tx` for batch validation. Each
+ * signature is checked against its own ZIP 248 digest, which `txdata` holds.
+ *
+ * Missing digests are a local failure (`CValidationState::Error`), as in Zakura
+ * (`V7ShieldedSighashesUnavailable`): `CheckTxInputs` has already rejected every
+ * transaction whose coins leave them undefined.
+ */
+static bool QueueV7ShieldedAuthValidation(
+        const CTransaction& tx,
+        const PrecomputedTransactionData& txdata,
+        CValidationState &state,
+        std::optional<rust::Box<sapling::BatchValidator>>& saplingAuth,
+        std::optional<rust::Box<orchard::BatchValidator>>& orchardAuth,
+        int dosLevelPotentiallyRelaxing)
+{
+    const bool checkSapling = saplingAuth.has_value() && tx.GetSaplingBundle().IsPresent();
+    const bool checkOrchard = orchardAuth.has_value() &&
+        (tx.GetOrchardBundle().IsPresent() || tx.GetIronwoodBundle().IsPresent());
+    // ConnectBlock passes no batch validators below the last checkpoint.
+    if (!checkSapling && !checkOrchard) {
+        return true;
+    }
+    if (!txdata.v7Precomputed.has_value()) {
+        return state.Error("ContextualCheckShieldedInputs(): no v7 signature digests");
+    }
+    const v7::Precomputed& precomputed = *txdata.v7Precomputed.value();
+
+    try {
+        if (checkSapling &&
+            !tx.GetSaplingBundle().QueueAuthValidationV7(*saplingAuth.value(), precomputed))
+        {
+            return state.DoS(
+                dosLevelPotentiallyRelaxing,
+                error("ContextualCheckShieldedInputs(): Sapling bundle invalid"),
+                REJECT_INVALID, "bad-txns-sapling-bundle-invalid");
+        }
+        if (checkOrchard) {
+            tx.GetOrchardBundle().QueueAuthValidationV7(
+                *orchardAuth.value(), precomputed, orchard::OrchardValuePool::Orchard);
+            tx.GetIronwoodBundle().QueueAuthValidationV7(
+                *orchardAuth.value(), precomputed, orchard::OrchardValuePool::Ironwood);
+        }
+    } catch (const rust::Error& e) {
+        return state.Error(strprintf("ContextualCheckShieldedInputs(): %s", e.what()));
+    }
+    return true;
+}
+
 bool ContextualCheckShieldedInputs(
         const CTransaction& tx,
         const PrecomputedTransactionData& txdata,
@@ -1649,6 +1715,12 @@ bool ContextualCheckShieldedInputs(
     // network upgrade is implemented), we need to account for IBD mode.
     auto dosLevelPotentiallyRelaxing = isMined ? DOS_LEVEL_BLOCK : (
         isInitBlockDownload(consensus) ? 0 : DOS_LEVEL_MEMPOOL);
+
+    // A v7 transaction has no JoinSplits, and no digest that its shielded signatures share.
+    if (tx.IsV7()) {
+        return QueueV7ShieldedAuthValidation(
+            tx, txdata, state, saplingAuth, orchardAuth, dosLevelPotentiallyRelaxing);
+    }
 
     auto prevConsensusBranchId = PrevEpochBranchId(consensusBranchId, consensus);
     uint256 dataToBeSigned;
@@ -2410,9 +2482,14 @@ static bool AcceptToMemoryPoolUnguarded(
         // itself can contain sigops MAX_STANDARD_TX_SIGOPS is less than
         // MAX_BLOCK_SIGOPS; we still consider this an invalid rather than
         // merely non-standard transaction.
+        // The count includes PQ inputs, as ConnectBlock's does, so that the mempool entry
+        // gives the miner a sigop count that the block total agrees with.
         unsigned int nSigOps = GetLegacySigOpCount(tx);
         try {
             nSigOps += GetP2SHSigOpCount(tx, view);
+            nSigOps += GetPqSigOpCount(tx, view);
+        } catch (const rust::Error& e) {
+            return state.Error(strprintf("AcceptToMemoryPool(): PQ sigops: %s", e.what()));
         } catch (const std::runtime_error& e) {
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-input-value-out-of-range");
         }
@@ -2496,14 +2573,24 @@ static bool AcceptToMemoryPoolUnguarded(
         // Check against previous transactions
         // This is done near the end to help prevent CPU exhaustion denial-of-service attacks.
         std::vector<CTxOut> allPrevOutputs;
+        std::vector<CTxOut> pqPrevOutputs;
         try {
             for (const auto& input : tx.vin) {
                 allPrevOutputs.push_back(view.GetOutputFor(input));
             }
+            for (const auto& pqPrevout : tx.GetPqPrevouts()) {
+                pqPrevOutputs.push_back(view.GetOutputFor(pqPrevout));
+            }
         } catch (const std::runtime_error& e) {
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-input-value-out-of-range");
         }
-        PrecomputedTransactionData txdata(tx, allPrevOutputs);
+        std::optional<PrecomputedTransactionData> txdataOpt;
+        try {
+            txdataOpt.emplace(tx, allPrevOutputs, pqPrevOutputs);
+        } catch (const rust::Error& e) {
+            return state.Error(strprintf("AcceptToMemoryPool(): v7 signature digests: %s", e.what()));
+        }
+        PrecomputedTransactionData& txdata = txdataOpt.value();
         if (!ContextualCheckInputs(tx, state, view, true, STANDARD_SCRIPT_VERIFY_FLAGS, true, txdata, chainparams.GetConsensus(), consensusBranchId))
         {
             return false;
@@ -2518,7 +2605,11 @@ static bool AcceptToMemoryPoolUnguarded(
         // There is a similar check in CreateNewBlock() to prevent creating
         // invalid blocks, however allowing such transactions into the mempool
         // can be exploited as a DoS attack.
-        if (!ContextualCheckInputs(tx, state, view, true, MANDATORY_SCRIPT_VERIFY_FLAGS, true, txdata, chainparams.GetConsensus(), consensusBranchId))
+        //
+        // The inputs of a v7 transaction take no flags (CheckV7Inputs), so this check
+        // cannot differ for them, and no signature cache covers them: it would repeat
+        // every Bonsai verification.
+        if (!tx.IsV7() && !ContextualCheckInputs(tx, state, view, true, MANDATORY_SCRIPT_VERIFY_FLAGS, true, txdata, chainparams.GetConsensus(), consensusBranchId))
         {
             return error("%s: BUG! PLEASE REPORT THIS! ConnectInputs failed against MANDATORY but not STANDARD flags %s, %s",
                 __func__, hash.ToString(), FormatStateMessage(state));
@@ -3160,12 +3251,69 @@ void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, int nHeight)
     UpdateCoins(tx, inputs, txundo, nHeight);
 }
 
+CScriptCheck CScriptCheck::V7Legacy(const CCoins& txFromIn, const CTransaction& txToIn, unsigned int nInIn, PrecomputedTransactionData* txdataIn)
+{
+    // Common's interpreter takes fixed flags and no branch ID, so neither is stored.
+    CScriptCheck check(txFromIn, txToIn, nInIn, SCRIPT_VERIFY_NONE, false, 0, txdataIn);
+    check.kind = Kind::V7Legacy;
+    return check;
+}
+
+CScriptCheck CScriptCheck::Pq(const CTransaction& txToIn, unsigned int pqIndex, PrecomputedTransactionData* txdataIn)
+{
+    CScriptCheck check;
+    check.ptxTo = &txToIn;
+    check.nIn = pqIndex;
+    check.txdata = txdataIn;
+    check.kind = Kind::Pq;
+    return check;
+}
+
 bool CScriptCheck::operator()() {
-    const CScript &scriptSig = ptxTo->vin[nIn].scriptSig;
-    if (!VerifyScript(scriptSig, scriptPubKey, nFlags, CachingTransactionSignatureChecker(ptxTo, *txdata, nIn, amount, cacheStore), consensusBranchId, &error)) {
+    if (kind == Kind::Legacy) {
+        const CScript &scriptSig = ptxTo->vin[nIn].scriptSig;
+        if (!VerifyScript(scriptSig, scriptPubKey, nFlags, CachingTransactionSignatureChecker(ptxTo, *txdata, nIn, amount, cacheStore), consensusBranchId, &error)) {
+            return false;
+        }
+        return true;
+    }
+
+    // Common verifies both kinds of v7 input against the digests that
+    // `PrecomputedTransactionData` computed from the spent coins. The signature cache does
+    // not cover them (nondeterminism nd-18).
+    //
+    // A local failure cannot come from the chain. CheckTxInputs has checked that each PQ
+    // input spends a PQ coin, which Common can read, and the caller passes one coin per
+    // input. Only a bug or a Rust panic causes one, and ConnectBlock then returns an error
+    // rather than an invalid block.
+    try {
+        if (!txdata->v7Precomputed.has_value()) {
+            throw std::logic_error("v7 input check without v7 signature digests");
+        }
+        const v7::Precomputed& precomputed = *txdata->v7Precomputed.value();
+        uint32_t code;
+        if (kind == Kind::Pq) {
+            code = precomputed.verify_pq_input(nIn);
+        } else {
+            const CTxIn& txin = ptxTo->vin[nIn];
+            auto slice = [](const CScript& script) -> rust::Slice<const uint8_t> {
+                return {script.empty() ? nullptr : &script[0], script.size()};
+            };
+            code = precomputed.verify_legacy_input(
+                nIn, slice(txin.scriptSig), slice(scriptPubKey), ptxTo->nLockTime, txin.IsFinal());
+        }
+        error = code < SCRIPT_ERR_ERROR_COUNT ? ScriptError(code) : SCRIPT_ERR_UNKNOWN_ERROR;
+        return code == SCRIPT_ERR_OK;
+    } catch (const std::exception& e) {
+        LogPrintf("ERROR: %s: %s input %u of %s could not be verified: %s\n", __func__,
+            kind == Kind::Pq ? "PQ" : "legacy", nIn, ptxTo->GetHash().ToString(), e.what());
+        error = SCRIPT_ERR_UNKNOWN_ERROR;
+        localFailure = true;
+        if (localFailureFlag) {
+            *localFailureFlag = true;
+        }
         return false;
     }
-    return true;
 }
 
 int GetSpendHeight(const CCoinsViewCache& inputs)
@@ -3334,6 +3482,70 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
 }
 }// namespace Consensus
 
+/**
+ * Verifies the legacy and PQ inputs of the v7 transaction `tx`, or queues their checks in
+ * `pvChecks`.
+ *
+ * Common verifies both kinds with rules that ZIP 248 and ZIP 273 fix, in blocks and in the
+ * mempool alike, so the caller's script flags do not apply. A legacy input runs in Common's
+ * interpreter with `P2SH | CHECKLOCKTIMEVERIFY | SigHashAllOnly` (decision D-9), as Zakura
+ * runs it (`zakura-script/src/lib.rs`, `CachedFfiTransaction::is_valid`). A PQ input runs
+ * through `PreparedPqInputs::verify`, which takes no flags and no network (Common #871).
+ *
+ * A failed input is invalid at once. Unlike a v5 or v6 input, it gets no retry with the
+ * previous epoch's branch ID, since each v7 digest commits to the NU8 branch, and no retry
+ * without the standard flags, which v7 inputs never use (nondeterminism nd-31).
+ */
+static bool CheckV7Inputs(
+    const CTransaction& tx,
+    CValidationState& state,
+    const CCoinsViewCache& inputs,
+    PrecomputedTransactionData& txdata,
+    std::vector<CScriptCheck>* pvChecks)
+{
+    if (!txdata.v7Precomputed.has_value()) {
+        return state.Error(strprintf("%s: v7 transaction %s has no signature digests",
+            __func__, tx.GetHash().ToString()));
+    }
+
+    const size_t nPqInputs = tx.GetV7().GetShape().pq_inputs.size();
+    if (pvChecks) {
+        pvChecks->reserve(tx.vin.size() + nPqInputs);
+    }
+    auto run = [&](CScriptCheck& check) {
+        if (pvChecks) {
+            pvChecks->push_back(CScriptCheck());
+            check.swap(pvChecks->back());
+            return true;
+        }
+        if (check()) {
+            return true;
+        }
+        if (check.IsLocalFailure()) {
+            return state.Error(strprintf("%s: an input of %s could not be verified",
+                __func__, tx.GetHash().ToString()));
+        }
+        return state.DoS(100, false, REJECT_INVALID, strprintf(
+            "mandatory-script-verify-flag-failed (%s)", ScriptErrorString(check.GetScriptError())));
+    };
+
+    for (unsigned int i = 0; i < tx.vin.size(); i++) {
+        const CCoins* coins = inputs.AccessCoins(tx.vin[i].prevout.hash);
+        assert(coins);
+        CScriptCheck check = CScriptCheck::V7Legacy(*coins, tx, i, &txdata);
+        if (!run(check)) {
+            return false;
+        }
+    }
+    for (unsigned int j = 0; j < nPqInputs; j++) {
+        CScriptCheck check = CScriptCheck::Pq(tx, j, &txdata);
+        if (!run(check)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool ContextualCheckInputs(
     const CTransaction& tx,
     CValidationState &state,
@@ -3363,11 +3575,10 @@ bool ContextualCheckInputs(
         // Skip ECDSA signature verification when connecting blocks
         // before the last block chain checkpoint. This is safe because block merkle hashes are
         // still computed and checked, and any change will be caught at the next checkpoint.
-        //
-        // TEMPORARY (lane scripts-1 adds this): the scripts of PQ inputs are not verified
-        // yet. Common verifies them through `Precomputed::verify_pq_input`, which needs the
-        // v7 digests of lane digests-1. No public network activates NU8 before both lanes
-        // land.
+        // The same holds for the legacy and PQ inputs of v7 transactions.
+        if (fScriptChecks && tx.IsV7()) {
+            return CheckV7Inputs(tx, state, inputs, txdata, pvChecks);
+        }
         if (fScriptChecks) {
             for (unsigned int i = 0; i < tx.vin.size(); i++) {
                 const COutPoint &prevout = tx.vin[i].prevout;
@@ -4122,6 +4333,10 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     std::vector<PrecomputedTransactionData> txdata;
     txdata.reserve(block.vtx.size());
 
+    // Set by a v7 input check that could not run (decision D-16). Declared before `control`
+    // for the same reason as `txdata`: the workers write it until `control` joins them.
+    std::atomic<bool> fScriptCheckLocalFailure{false};
+
     CCheckQueueControl<CScriptCheck> control(fExpensiveChecks && nScriptCheckThreads ? &scriptcheckqueue : NULL);
 
     int64_t nTimeStart = GetTimeMicros();
@@ -4232,6 +4447,8 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
         // transactions; this is handled in ZIP 244 by having the coinbase sighash be the
         // txid.
         std::vector<CTxOut> allPrevOutputs;
+        // The coins that the PQ inputs of a v7 transaction spend, in input order.
+        std::vector<CTxOut> pqPrevOutputs;
 
         // Are the shielded spends' requirements met?
         if (!Consensus::CheckTxShieldedInputs(tx, state, view, 100)) {
@@ -4264,7 +4481,8 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
             const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
             for (const COutPoint& pqPrevout : pqPrevouts) {
                 try {
-                    transparentValueDelta -= view.GetOutputFor(pqPrevout).nValue;
+                    pqPrevOutputs.push_back(view.GetOutputFor(pqPrevout));
+                    transparentValueDelta -= pqPrevOutputs.back().nValue;
                 } catch (const std::runtime_error& e) {
                     return state.DoS(100, error("%s: %s", __func__, e.what()),
                         REJECT_INVALID, "bad-txns-input-value-out-of-range");
@@ -4319,11 +4537,15 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                 }
             }
 
-            // Add in sigops done by pay-to-script-hash inputs;
+            // Add in sigops done by pay-to-script-hash inputs and PQ inputs;
             // this is to prevent a "rogue miner" from creating
             // an incredibly-expensive-to-validate block.
             try {
                 nSigOps += GetP2SHSigOpCount(tx, view);
+                nSigOps += GetPqSigOpCount(tx, view);
+            } catch (const rust::Error& e) {
+                return state.Error(strprintf("%s: PQ sigops of %s: %s",
+                    __func__, tx.GetHash().ToString(), e.what()));
             } catch (const std::runtime_error& e) {
                 return state.DoS(100, error("%s: %s", __func__, e.what()),
                                  REJECT_INVALID, "bad-txns-input-value-out-of-range");
@@ -4333,7 +4555,14 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                                  REJECT_INVALID, "bad-blk-sigops");
         }
 
-        txdata.emplace_back(tx, allPrevOutputs);
+        // Every block computes the v7 digests. Only the batch validators, which are
+        // absent below the last checkpoint, read the shielded ones.
+        try {
+            txdata.emplace_back(tx, allPrevOutputs, pqPrevOutputs);
+        } catch (const rust::Error& e) {
+            return state.Error(strprintf("%s: v7 signature digests of %s: %s",
+                __func__, tx.GetHash().ToString(), e.what()));
+        }
 
         if (tx.IsCoinBase())
         {
@@ -4361,6 +4590,9 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
             if (!ContextualCheckInputs(tx, state, view, fExpensiveChecks, flags, fCacheResults, txdata.back(), consensusParams, consensusBranchId, nScriptCheckThreads ? &vChecks : NULL, &txFee))
                 return error("%s: CheckInputs on %s failed with %s", __func__,
                     tx.GetHash().ToString(), FormatStateMessage(state));
+            for (CScriptCheck& check : vChecks) {
+                check.SetLocalFailureFlag(&fScriptCheckLocalFailure);
+            }
             control.Add(vChecks);
 
             if (!MoneyRange(txFee)) {
@@ -4869,8 +5101,13 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     // (The Sapling and Orchard bundle authorizations are validated earlier,
     // before the chain supply consistency check; see GHSA-g4x5-crjh-29ff.)
 
-    if (!control.Wait())
+    if (!control.Wait()) {
+        if (fScriptCheckLocalFailure) {
+            return state.Error(strprintf("%s: a v7 input of block %s could not be verified",
+                __func__, block.GetHash().ToString()));
+        }
         return state.DoS(100, false);
+    }
     int64_t nTime2 = GetTimeMicros(); nTimeVerify += nTime2 - nTimeStart;
     LogPrint("bench", "    - Verify %u txins: %.2fms (%.3fms/txin) [%.2fs]\n", nInputs - 1, 0.001 * (nTime2 - nTimeStart), nInputs <= 1 ? 0 : 0.001 * (nTime2 - nTimeStart) / (nInputs-1), nTimeVerify * 0.000001);
 
