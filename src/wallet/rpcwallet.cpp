@@ -6190,7 +6190,8 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
         // A merge keeps the coins in the PQ pool: it pays the destination's PQ receiver,
         // although a payment to the same address prefers its Orchard receiver (case-192,
         // case-189; iw6-2).
-        libzcash::UnifiedAddress pqOnly;
+        // A PQ receiver needs a Revision 2 address (ZIP 316), as the destination is.
+        libzcash::UnifiedAddress pqOnly(destUa->GetRevision());
         if (!pqOnly.AddReceiver(destUa->GetPqReceiver().value())) {
             throw JSONRPCError(RPC_INTERNAL_ERROR, "Could not form the destination's PQ receiver.");
         }
