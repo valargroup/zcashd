@@ -34,6 +34,14 @@ class CAutoFile;
 /** Fake height value used in CCoins to signify they are only in the memory pool (since 0.8) */
 static const unsigned int MEMPOOL_HEIGHT = 0x7FFFFFFF;
 
+/**
+ * The most transactions in a package: a connected group of unconfirmed dependencies,
+ * through parents, children and siblings. It bounds both the width and the depth of a
+ * chain of unmined spends (ZIP 273 "Relay policy"). Zakura's
+ * `MAX_MEMPOOL_PACKAGE_TRANSACTIONS` (`zakura-mempool/src/storage/verified_set.rs`).
+ */
+static const unsigned int MAX_MEMPOOL_PACKAGE_TRANSACTIONS = 3;
+
 class CTxMemPool;
 
 /** \class CTxMemPoolEntry
@@ -554,6 +562,13 @@ public:
      *    look up parents from mapLinks. Must be true for entries not in the mempool
      */
     bool CalculateMemPoolAncestors(const CTxMemPoolEntry &entry, setEntries &setAncestors, uint64_t limitAncestorCount, uint64_t limitAncestorSize, uint64_t limitDescendantCount, uint64_t limitDescendantSize, std::string &errString, bool fSearchForParents = true);
+
+    /**
+     * Returns the number of mempool transactions connected to `starts` through parents
+     * or children, counting at most `limit`. With a new transaction's ancestors as
+     * `starts`, this is the package that the transaction would join, without it.
+     */
+    size_t CountPackage(const setEntries& starts, size_t limit) const;
 
     bool nullifierExists(const uint256& nullifier, ShieldedType type) const;
 

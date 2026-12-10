@@ -2674,6 +2674,14 @@ static bool AcceptToMemoryPoolUnguarded(
         if (!pool.CalculateMemPoolAncestors(entry, setAncestors, nLimitAncestors, nLimitAncestorSize, nLimitDescendants, nLimitDescendantSize, errString)) {
             return state.DoS(0, false, REJECT_NONSTANDARD, "too-long-mempool-chain", BodyCorruption::Default, errString);
         }
+        // Zakura admits a transaction only if its package, with it, holds at most
+        // MAX_MEMPOOL_PACKAGE_TRANSACTIONS transactions, whatever the ancestor and
+        // descendant limits allow (VerifiedSet::check_insert). A package also holds the
+        // other children and parents of its members.
+        if (pool.CountPackage(setAncestors, MAX_MEMPOOL_PACKAGE_TRANSACTIONS) >= MAX_MEMPOOL_PACKAGE_TRANSACTIONS) {
+            return state.DoS(0, false, REJECT_NONSTANDARD, "too-long-mempool-chain", BodyCorruption::Default,
+                strprintf("too many package transactions [limit: %u]", MAX_MEMPOOL_PACKAGE_TRANSACTIONS));
+        }
 
         // Check against previous transactions
         // This is done near the end to help prevent CPU exhaustion denial-of-service attacks.

@@ -229,6 +229,27 @@ bool CTxMemPool::CalculateMemPoolAncestors(const CTxMemPoolEntry &entry, setEntr
     return true;
 }
 
+size_t CTxMemPool::CountPackage(const setEntries& starts, size_t limit) const
+{
+    AssertLockHeld(cs);
+    setEntries group;
+    std::vector<txiter> pending(starts.begin(), starts.end());
+    while (!pending.empty() && group.size() < limit) {
+        const txiter it = pending.back();
+        pending.pop_back();
+        if (!group.insert(it).second) {
+            continue;
+        }
+        for (const txiter& parent : GetMemPoolParents(it)) {
+            pending.push_back(parent);
+        }
+        for (const txiter& child : GetMemPoolChildren(it)) {
+            pending.push_back(child);
+        }
+    }
+    return group.size();
+}
+
 void CTxMemPool::UpdateAncestorsOf(bool add, txiter it, setEntries &setAncestors)
 {
     setEntries parentIters = GetMemPoolParents(it);
