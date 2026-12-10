@@ -991,14 +991,21 @@ unsigned int GetP2SHSigOpCount(const CTransaction& tx, const CCoinsViewCache& in
  *    nHeight can become valid at a later height), we make the bans conditional on not
  *    being in Initial Block Download mode.
  * 4. The isInitBlockDownload argument is a function parameter to assist with testing.
+ * 5. `fundingStreamSubsidy` is the block subsidy that the ZIP 207 funding streams take their
+ *    shares of. Once ZIP 234 reissuance is active, the block subsidy includes the reissuance
+ *    bonus, which depends on the parent's NSM value balance (Zakura: `funding_stream_values`
+ *    over `expected_block_subsidy`). Without that subsidy, this skips the coinbase funding
+ *    stream checks at those heights, and ConnectBlock runs them. ContextualCheckTransaction
+ *    gives no subsidy.
  */
-bool ContextualCheckTransaction(
+static bool ContextualCheckTransactionWithSubsidy(
         const CTransaction& tx,
         CValidationState &state,
         const CChainParams& chainparams,
         const int nHeight,
         const bool isMined,
-        bool (*isInitBlockDownload)(const Consensus::Params&))
+        bool (*isInitBlockDownload)(const Consensus::Params&),
+        std::optional<CAmount> fundingStreamSubsidy)
 {
     const int DOS_LEVEL_BLOCK = 100;
     // DoS level set to 10 to be more forgiving.
@@ -1145,7 +1152,13 @@ bool ContextualCheckTransaction(
     // ZIP 207 consensus funding streams active at the current block height. To avoid
     // double-decrypting, we detect any shielded funding streams during the Heartwood
     // consensus check. If Canopy is not yet active, fundingStreamElements will be empty.
-    auto fundingStreamElements = consensus.GetActiveFundingStreamElements(nHeight);
+    if (!fundingStreamSubsidy.has_value() && !consensus.IsNSMReissuanceActive(nHeight)) {
+        fundingStreamSubsidy = consensus.GetBlockSubsidy(nHeight);
+    }
+    const bool checkFundingStreams = fundingStreamSubsidy.has_value();
+    auto fundingStreamElements = checkFundingStreams
+        ? consensus.GetActiveFundingStreamElements(nHeight, fundingStreamSubsidy.value())
+        : std::set<Consensus::FundingStreamElement>();
 
     // Rules that apply to Heartwood and later:
     if (heartwoodActive) {
@@ -1268,7 +1281,7 @@ bool ContextualCheckTransaction(
                 }
             }
 
-            if (!fundingStreamElements.empty()) {
+            if (checkFundingStreams && !fundingStreamElements.empty()) {
                 return state.DoS(100, error("ContextualCheckTransaction(): funding stream missing at height %d", nHeight),
                                  REJECT_INVALID, "cb-funding-stream-missing");
             }
@@ -1641,6 +1654,18 @@ bool ContextualCheckTransaction(
     }
 
     return true;
+}
+
+bool ContextualCheckTransaction(
+        const CTransaction& tx,
+        CValidationState &state,
+        const CChainParams& chainparams,
+        const int nHeight,
+        const bool isMined,
+        bool (*isInitBlockDownload)(const Consensus::Params&))
+{
+    return ContextualCheckTransactionWithSubsidy(
+        tx, state, chainparams, nHeight, isMined, isInitBlockDownload, std::nullopt);
 }
 
 bool ContextualCheckShieldedInputs(
@@ -3867,9 +3892,11 @@ V7CoinbaseIssuance GetV7CoinbaseIssuance(
     const Consensus::Params& params, int nHeight, CAmount blockSubsidy, CAmount fees)
 {
     // ZIP 248 Lockbox Identifier Registry: each lockbox funding stream deposits into the
-    // lockbox it names, DEFERRED_POOL (0) or FDLDF_POOL (1), as in ComputePoolDeltas.
+    // lockbox it names, DEFERRED_POOL (0) or FDLDF_POOL (1), as in ComputeLockboxDeltas.
+    // The streams take their shares of the block subsidy with the reissuance bonus, as in
+    // Zakura's `V7CoinbaseIssuance`.
     std::map<uint32_t, CAmount> deposits;
-    for (const auto& [recipient, value] : params.GetActiveFundingStreamElements(nHeight)) {
+    for (const auto& [recipient, value] : params.GetActiveFundingStreamElements(nHeight, blockSubsidy)) {
         if (const auto* lockbox = std::get_if<Consensus::Lockbox>(&recipient)) {
             deposits[lockbox->Id()] += value;
         }
@@ -4114,6 +4141,15 @@ static std::optional<CAmount> NextNSMValueBalance(
     return *parentBalance + consensusParams.GetBlockSubsidy(nHeight) - chainSupplyDelta;
 }
 
+static bool ComputeLockboxDeltas(
+    const CChainParams& chainparams,
+    int nHeight,
+    CAmount blockSubsidy,
+    const char* corruptionHint,
+    CAmount& lockboxValue,
+    CAmount& fdldfValue);
+static bool AccumulateChainPoolValues(CBlockIndex *pindex);
+
 static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, CBlockIndex* pindex,
                   CCoinsViewCache& view, const CChainParams& chainparams,
                   bool fJustCheck, CheckAs blockChecks)
@@ -4218,6 +4254,54 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                 consensusParams, pindex->nHeight, CAmount(0), genesisSupplyDelta, genesisSupplyDelta, nsmError);
         }
         return true;
+    }
+
+    // ZIP 237: once reissuance starts, the block subsidy also pays out part of the NSM
+    // value balance after the parent block.
+    const std::optional<CAmount> parentNSMValueBalance =
+        pindex->pprev ? pindex->pprev->nChainNSMValueBalance : std::optional<CAmount>(0);
+    CAmount additionalSubsidy = 0;
+    if (consensusParams.IsNSMReissuanceActive(pindex->nHeight)) {
+        if (!parentNSMValueBalance.has_value()) {
+            // Startup recomputes the balance from the persisted chain supply deltas.
+            return AbortNode(state,
+                strprintf("%s: the NSM value balance before height %d is unknown", __func__, pindex->nHeight),
+                _("The NSM value balance is missing. Please restart zcashd, and if this persists, restart with -reindex."));
+        }
+        if (!MoneyRange(parentNSMValueBalance.value())) {
+            return state.DoS(100, error("%s: NSM value balance out of range before height %d", __func__, pindex->nHeight),
+                REJECT_INVALID, "bad-nsm-value-balance-out-of-range");
+        }
+        additionalSubsidy = consensusParams.AdditionalBlockSubsidy(pindex->nHeight, parentNSMValueBalance.value());
+    }
+    const CAmount blockSubsidy = consensusParams.GetBlockSubsidy(pindex->nHeight) + additionalSubsidy;
+
+    // Once reissuance starts, the ZIP 207 funding streams take their shares of the block
+    // subsidy with the reissuance bonus, as in Zakura (`funding_stream_values` over
+    // `expected_block_subsidy`). ContextualCheckBlock and SetChainPoolValues ran without the
+    // parent's NSM value balance, so check the coinbase funding stream outputs and replace
+    // the lockbox deposits here.
+    if (consensusParams.IsNSMReissuanceActive(pindex->nHeight)) {
+        if (!ContextualCheckTransactionWithSubsidy(
+                block.vtx[0], state, chainparams, pindex->nHeight, true, IsInitialBlockDownload, blockSubsidy)) {
+            return false;
+        }
+        CAmount lockboxValue, fdldfValue;
+        if (!ComputeLockboxDeltas(chainparams, pindex->nHeight, blockSubsidy, "", lockboxValue, fdldfValue)) {
+            return state.DoS(100, false, REJECT_INVALID, "bad-lockbox-value-out-of-range");
+        }
+        if (lockboxValue != pindex->nLockboxValue || fdldfValue != pindex->nFdldfValue) {
+            pindex->nLockboxValue = lockboxValue;
+            pindex->nFdldfValue = fdldfValue;
+            if (!fJustCheck) {
+                setDirtyBlockIndex.insert(pindex);
+            }
+        }
+        // The chain values of this block, and of any ancestor whose deposits changed when it
+        // connected, were accumulated from the halving-subsidy deposits.
+        if (!AccumulateChainPoolValues(pindex)) {
+            return state.DoS(100, false, REJECT_INVALID, "bad-lockbox-value-out-of-range");
+        }
     }
 
     // For range and consistency checks that are protocol-level invariants
@@ -5048,27 +5132,8 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     int64_t nTime1 = GetTimeMicros(); nTimeConnect += nTime1 - nTimeStart;
     LogPrint("bench", "      - Connect %u transactions: %.2fms (%.3fms/tx, %.3fms/txin) [%.2fs]\n", (unsigned)block.vtx.size(), 0.001 * (nTime1 - nTimeStart), 0.001 * (nTime1 - nTimeStart) / block.vtx.size(), nInputs <= 1 ? 0 : 0.001 * (nTime1 - nTimeStart) / (nInputs-1), nTimeConnect * 0.000001);
 
-    // ZIP 237: once reissuance starts, the block subsidy also pays out part of the NSM
-    // value balance after the parent block.
-    const std::optional<CAmount> parentNSMValueBalance =
-        pindex->pprev ? pindex->pprev->nChainNSMValueBalance : std::optional<CAmount>(0);
-    CAmount additionalSubsidy = 0;
-    if (consensusParams.IsNSMReissuanceActive(pindex->nHeight)) {
-        if (!parentNSMValueBalance.has_value()) {
-            // Startup recomputes the balance from the persisted chain supply deltas.
-            return AbortNode(state,
-                strprintf("%s: the NSM value balance before height %d is unknown", __func__, pindex->nHeight),
-                _("The NSM value balance is missing. Please restart zcashd, and if this persists, restart with -reindex."));
-        }
-        if (!MoneyRange(parentNSMValueBalance.value())) {
-            return state.DoS(100, error("%s: NSM value balance out of range before height %d", __func__, pindex->nHeight),
-                REJECT_INVALID, "bad-nsm-value-balance-out-of-range");
-        }
-        additionalSubsidy = consensusParams.AdditionalBlockSubsidy(pindex->nHeight, parentNSMValueBalance.value());
-    }
     if (!CheckCoinbaseClaim(
-            block.vtx[0], pindex->nHeight,
-            consensusParams.GetBlockSubsidy(pindex->nHeight) + additionalSubsidy,
+            block.vtx[0], pindex->nHeight, blockSubsidy,
             nFees, pindex->nLockboxValue + pindex->nFdldfValue, consensusParams, state)) {
         return false;
     }
@@ -6166,9 +6231,66 @@ static bool CheckBlockMerkleRoot(const CBlock& block, bool* mutated);
 // malformed block) or a hint telling the user to reindex (for the on-load
 // path where an overflow implies persisted-data corruption).
 //
+// On success, sets lockboxValue and fdldfValue to the changes in the deferred and FDLDF
+// lockboxes at nHeight, where the funding streams take their shares of blockSubsidy, and
+// returns true. Returns false if either running sum goes out of MoneyDeltaRange.
+static bool ComputeLockboxDeltas(
+    const CChainParams& chainparams,
+    int nHeight,
+    CAmount blockSubsidy,
+    const char* corruptionHint,
+    CAmount& lockboxValue,
+    CAmount& fdldfValue)
+{
+    // Each lockbox disbursement produces a negative change to the deferred lockbox value
+    // (ZIP 271). Each lockbox funding stream produces a positive change to the value of its
+    // lockbox: the deferred lockbox (ID 0), or the FDLDF lockbox (ID 1, ZIP 1018), which no
+    // rule ever draws from.
+    lockboxValue = 0;
+    fdldfValue = 0;
+    for (auto disbursement : chainparams.GetConsensus().GetLockboxDisbursementsForHeight(nHeight)) {
+        lockboxValue -= disbursement.GetAmount();
+        if (!MoneyDeltaRange(lockboxValue)) {
+            return error("%s: lockbox value delta out of range: %d at height %d.%s", __func__,
+                lockboxValue, nHeight, corruptionHint);
+        }
+    }
+    for (auto elem : chainparams.GetConsensus().GetActiveFundingStreamElements(nHeight, blockSubsidy)) {
+        if (const auto* lockbox = std::get_if<Consensus::Lockbox>(&elem.first)) {
+            CAmount& value = lockbox->Id() == Consensus::Lockbox::FDLDF_POOL ? fdldfValue : lockboxValue;
+            value += elem.second;
+            if (!MoneyDeltaRange(value)) {
+                return error("%s: lockbox %d value delta out of range: %d at height %d.%s", __func__,
+                    lockbox->Id(), value, nHeight, corruptionHint);
+            }
+        }
+    }
+    return true;
+}
+
+// Whether the lockbox deposits at nHeight depend on the parent's NSM value balance: once
+// ZIP 234 reissuance is active, the funding streams take their shares of the block subsidy
+// with the reissuance bonus. ConnectBlock then corrects the deposits that
+// ComputePoolDeltas computed from the halving subsidy alone.
+static bool LockboxDepositsUseReissuanceBonus(const Consensus::Params& params, int nHeight)
+{
+    if (!params.IsNSMReissuanceActive(nHeight)) {
+        return false;
+    }
+    for (const auto& elem : params.GetActiveFundingStreamElements(nHeight)) {
+        if (std::holds_alternative<Consensus::Lockbox>(elem.first)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // On success, sets sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue,
 // and fdldfValue to the corresponding per-block deltas, and returns true. Returns false if
 // any running sum goes out of MoneyDeltaRange.
+//
+// The lockbox deltas take the funding streams over the halving subsidy. At heights where
+// LockboxDepositsUseReissuanceBonus holds, ConnectBlock replaces them.
 //
 // The Sapling, Orchard, and Ironwood deltas of a v7 transaction come from its bundle
 // wrappers, which carry its value pool deltas as their value balances (ZIP 248 "Chain value
@@ -6191,28 +6313,10 @@ static bool ComputePoolDeltas(
     orchardValue = 0;
     ironwoodValue = 0;
 
-    // Each lockbox disbursement produces a negative change to the deferred lockbox value
-    // (ZIP 271). Each lockbox funding stream produces a positive change to the value of its
-    // lockbox: the deferred lockbox (ID 0), or the FDLDF lockbox (ID 1, ZIP 1018), which no
-    // rule ever draws from.
-    lockboxValue = 0;
-    fdldfValue = 0;
-    for (auto disbursement : chainparams.GetConsensus().GetLockboxDisbursementsForHeight(nHeight)) {
-        lockboxValue -= disbursement.GetAmount();
-        if (!MoneyDeltaRange(lockboxValue)) {
-            return error("%s: lockbox value delta out of range: %d at height %d.%s", __func__,
-                lockboxValue, nHeight, corruptionHint);
-        }
-    }
-    for (auto elem : chainparams.GetConsensus().GetActiveFundingStreamElements(nHeight)) {
-        if (const auto* lockbox = std::get_if<Consensus::Lockbox>(&elem.first)) {
-            CAmount& value = lockbox->Id() == Consensus::Lockbox::FDLDF_POOL ? fdldfValue : lockboxValue;
-            value += elem.second;
-            if (!MoneyDeltaRange(value)) {
-                return error("%s: lockbox %d value delta out of range: %d at height %d.%s", __func__,
-                    lockbox->Id(), value, nHeight, corruptionHint);
-            }
-        }
+    if (!ComputeLockboxDeltas(
+            chainparams, nHeight, chainparams.GetConsensus().GetBlockSubsidy(nHeight), corruptionHint,
+            lockboxValue, fdldfValue)) {
+        return false;
     }
 
     for (const auto& tx : block.vtx) {
@@ -6324,12 +6428,17 @@ static bool CheckRecomputedPoolDeltas(const CBlockIndex* pindex, const CChainPar
             "This may indicate on-disk corruption; please restart with -reindex.", __func__,
             pindex->nHeight, chainparams.ChainSupplyCheckpointHeight());
     }
+    // Where the lockbox deposits take the reissuance bonus, the block alone does not
+    // determine them, and ConnectBlock has checked the persisted values (if it has
+    // connected the block).
+    const bool checkLockboxes =
+        !LockboxDepositsUseReissuanceBonus(chainparams.GetConsensus(), pindex->nHeight);
     return checkDelta("nSproutValue", pindex->nSproutValue.value(), sproutValue)
         && checkDelta("nSaplingValue", pindex->nSaplingValue, saplingValue)
         && checkDelta("nOrchardValue", pindex->nOrchardValue, orchardValue)
         && checkDelta("nIronwoodValue", pindex->nIronwoodValue, ironwoodValue)
-        && checkDelta("nLockboxValue", pindex->nLockboxValue, lockboxValue)
-        && checkDelta("nFdldfValue", pindex->nFdldfValue, fdldfValue);
+        && (!checkLockboxes || checkDelta("nLockboxValue", pindex->nLockboxValue, lockboxValue))
+        && (!checkLockboxes || checkDelta("nFdldfValue", pindex->nFdldfValue, fdldfValue));
 }
 
 bool FallbackChainSupplyCheckpoint(CBlockIndex *pindex, const CChainParams& chainparams)

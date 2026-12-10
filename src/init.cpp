@@ -1536,21 +1536,6 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
         UpdateRegtestInitialNSMValueBalance(balance);
     }
 
-    // ZIP 237 gives active funding streams a share of the reissued subsidy. zcashd checks
-    // funding stream outputs when a block is received, before the NSM value balance is
-    // known, so it requires that no stream is active once reissuance starts. This holds
-    // on Mainnet and Testnet, whose streams end at the third halving.
-    if (const auto reissuanceHeight = chainparams.GetConsensus().NSMReissuanceHeight()) {
-        for (uint32_t idx = Consensus::FIRST_FUNDING_STREAM; idx < Consensus::MAX_FUNDING_STREAMS; idx++) {
-            const auto& fs = chainparams.GetConsensus().vFundingStreams[idx];
-            if (fs && fs->GetEndHeight() > *reissuanceHeight) {
-                return InitError(strprintf(
-                    "Funding stream %d ends at height %d, after NSM reissuance starts at height %d; this is not supported.",
-                    idx, fs->GetEndHeight(), *reissuanceHeight));
-            }
-        }
-    }
-
 #ifdef ENABLE_MINING
     if (mapArgs.count("-mineraddress")) {
         KeyIO keyIO(chainparams);

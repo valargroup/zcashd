@@ -574,17 +574,18 @@ struct Params {
     std::vector<std::pair<FSInfo, FundingStream>> GetActiveFundingStreams(int nHeight) const;
 
     /**
-     * Returns the vector of active funding stream elements as of the given height.
+     * Returns the vector of active funding stream elements as of the given height, with
+     * values taken from `GetBlockSubsidy`. Once ZIP 237 reissuance is active, that
+     * leaves out the reissuance bonus, so consensus code passes the block subsidy instead.
      */
     std::set<FundingStreamElement> GetActiveFundingStreamElements(int nHeight) const;
 
     /**
      * Returns the active funding stream elements at the given height, with
-     * values determined based upon the specified block subsidy amount. This
-     * should always be set to the value returned by `GetBlockSubsidy` for the
-     * given height; it is passed explicitly rather than derived internally
-     * as many call sites will have already called `GetBlockSubsidy` directly
-     * for other purposes.
+     * values determined based upon the specified block subsidy amount: the
+     * value returned by `GetBlockSubsidy` for the given height, plus the
+     * ZIP 237 `AdditionalBlockSubsidy` once reissuance is active. As in Zakura's
+     * `funding_stream_values`, each stream takes its share of that sum.
      */
     std::set<FundingStreamElement> GetActiveFundingStreamElements(
         int nHeight,

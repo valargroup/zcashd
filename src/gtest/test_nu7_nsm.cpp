@@ -182,7 +182,8 @@ TEST(NU7NSM, MinerFeeShare) {
 }
 
 TEST(NU7NSM, FundingStreamsEndBeforeReissuance) {
-    // init.cpp refuses to start if a funding stream is active once reissuance starts.
+    // On Mainnet and Testnet, the funding streams end before reissuance starts, so no
+    // stream takes a share of the reissuance bonus there.
     for (const auto& [chain, nu7] : std::vector<std::pair<std::string, int>>{
              {CBaseChainParams::MAIN, 3543000}, {CBaseChainParams::TESTNET, 4200000}}) {
         const auto chainparams = CreateChainParamsWithNU7ForTesting(chain, nu7);
