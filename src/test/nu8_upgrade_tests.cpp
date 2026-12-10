@@ -1,4 +1,5 @@
 #include "test/nu8_chain_setup.h"
+#include "test/nu8_pq_spend.h"
 
 #include "coins.h"
 #include "fs.h"
@@ -55,38 +56,19 @@ struct Spent {
 };
 
 /**
- * A v7 transaction with the NU8 branch ID that spends `legacyInputs` (P2SH(OP_TRUE) coins)
- * and `pqInputs`, pays `legacyOutputs` to P2SH(OP_TRUE) and `pqOutputs` to PQ output j
- * committing to v7_test::pq_commitment(j), pays `fee`, and removes `zip233` (ZIP 233).
+ * A v7 transaction with the NU8 branch ID that spends the P2SH(OP_TRUE) coin `in` to one
+ * P2SH(OP_TRUE) output, pays `fee`, and removes `zip233` from circulation (ZIP 233).
  */
-CMutableTransaction V7(
-    const std::vector<Spent>& legacyInputs,
-    const std::vector<Spent>& pqInputs,
-    const std::vector<CAmount>& legacyOutputs,
-    const std::vector<CAmount>& pqOutputs,
-    CAmount fee,
-    CAmount zip233)
+CMutableTransaction V7Removal(const Spent& in, CAmount fee, CAmount zip233)
 {
     const auto legacySig = ToBytes(CScript() << ToByteVector(OpTrue()));
-    const auto pqSig = ToBytes(OpTrue());
     const auto p2sh = ToBytes(P2shOpTrue());
 
     auto builder = v7_test::new_builder();
     builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
-    for (const auto& in : legacyInputs) {
-        builder->add_legacy_input(
-            HashBytes(in.prevout.hash), in.prevout.n, {legacySig.data(), legacySig.size()}, SEQUENCE_FINAL, in.value);
-    }
-    for (const auto& in : pqInputs) {
-        builder->add_pq_input(
-            HashBytes(in.prevout.hash), in.prevout.n, {pqSig.data(), pqSig.size()}, SEQUENCE_FINAL, in.value);
-    }
-    for (CAmount value : legacyOutputs) {
-        builder->add_legacy_output(value, {p2sh.data(), p2sh.size()});
-    }
-    for (size_t j = 0; j < pqOutputs.size(); j++) {
-        builder->add_pq_output(pqOutputs[j], v7_test::pq_commitment(j));
-    }
+    builder->add_legacy_input(
+        HashBytes(in.prevout.hash), in.prevout.n, {legacySig.data(), legacySig.size()}, SEQUENCE_FINAL, in.value);
+    builder->add_legacy_output(in.value - fee - zip233, {p2sh.data(), p2sh.size()});
     builder->set_fee(fee);
     builder->set_zip233_amount(zip233);
 
@@ -104,6 +86,11 @@ CMutableTransaction V7(
 uint256 Txid(const CMutableTransaction& mtx)
 {
     return CTransaction(mtx).GetHash();
+}
+
+uint256 Txid(const nu8_pq::Spend& spend)
+{
+    return spend.tx.GetHash();
 }
 
 /** Sets a regtest funding stream for the scope, and restores the default after. */
@@ -374,30 +361,54 @@ BOOST_AUTO_TEST_CASE(reindex_revalidates_every_nu8_block)
     Fund(H - 1);
     const CAmount fee = 10000;
 
+    // Every PQ output locks to the single-key Bonsai body of one test key, and every PQ
+    // input carries a Bonsai signature over its own digest (ZIP 273, ZIP 274).
+    const auto seed = nu8_pq::KeySeed(0);
+    const CScript body = nu8_pq::SingleKeyBody(nu8_pq::KeyOf(seed));
+    const auto commitment = nu8_pq::CommitmentTo(body);
+    auto pqInput = [&](const COutPoint& prevout, CAmount value) {
+        return nu8_pq::Input{prevout, nu8_pq::PqCoin(value, body), nu8_pq::InputScript({}, body)};
+    };
+
     // H: a v7 coinbase that removes 33 zatoshis and deposits into FDLDF, and a v7
-    // transaction that creates two PQ outputs and removes 777 zatoshis.
-    const auto create = V7({FundCoin(0)}, {}, {1000}, {200000, fundValue - fee - 777 - 1000 - 200000}, fee, 777);
+    // transaction that creates two PQ outputs from a legacy coin.
+    const CAmount pq0Value = 200000;
+    const CAmount pq1Value = fundValue - fee - 1000 - pq0Value;
+    nu8_pq::Spend create;
+    create.legacy.push_back({FundCoin(0).prevout, CTxOut(fundValue, P2shOpTrue()), CScript() << ToByteVector(OpTrue())});
+    create.outputs = {nu8_pq::LegacyOutput(1000, P2shOpTrue()), nu8_pq::PqOutput(pq0Value, commitment),
+                      nu8_pq::PqOutput(pq1Value, commitment)};
+    create.fee = fee;
+    create.Build();
     auto spec = NextV7CoinbaseSpec(fee);
     spec.zip233Amount = 33;
     BOOST_REQUIRE_EQUAL(spec.deposits.size(), 1u);
     BOOST_CHECK_EQUAL(spec.deposits[0].first, Consensus::Lockbox::FDLDF_POOL);
-    CreateAndProcessBlock({create}, V7Coinbase(spec, coinbaseScript));
+    CreateAndProcessBlock({CMutableTransaction(create.tx)}, V7Coinbase(spec, coinbaseScript));
     // A v7 transaction's PQ output j is output n + j after its n legacy outputs.
     const COutPoint pq0(Txid(create), 1), pq1(Txid(create), 2);
-    BOOST_REQUIRE(Coin(pq0) == std::make_pair(std::string("pq"), CAmount(200000)));
+    BOOST_REQUIRE(Coin(pq0) == std::make_pair(std::string("pq"), pq0Value));
 
-    // H + 1: a PQ spend into a legacy and a PQ output, beside a removal from a legacy coin.
-    const auto spend = V7({}, {{pq0, 200000}}, {150000}, {50000 - fee}, fee, 0);
-    const auto removal = V7({FundCoin(1)}, {}, {fundValue - fee - 5000}, {}, fee, 5000);
-    CreateAndProcessBlock({spend, removal}, NextV7Coinbase(2 * fee));
+    // H + 1: a signed PQ spend into a legacy and a PQ output, beside a removal of 5,000
+    // zatoshis by a transaction that spends a legacy coin.
+    const CAmount pq2Value = 50000 - fee;
+    nu8_pq::Spend spend;
+    spend.pq.push_back(pqInput(pq0, pq0Value));
+    spend.outputs = {nu8_pq::LegacyOutput(150000, P2shOpTrue()), nu8_pq::PqOutput(pq2Value, commitment)};
+    spend.fee = fee;
+    spend.Build().SignSingleKey(0, seed);
+    BOOST_REQUIRE_EQUAL(spend.VerifyPq(0), 0u);
+    const auto removal = V7Removal(FundCoin(1), fee, 5000);
+    CreateAndProcessBlock({CMutableTransaction(spend.tx), removal}, NextV7Coinbase(2 * fee));
 
-    // H + 2: a PQ spend of a PQ output from the previous block, and a pre-v7 coinbase.
-    // It pays no fee, so the template's pre-v7 coinbase stays exact.
+    // H + 2: a spend of two PQ coins, one from the previous block, with no fee, so the
+    // template's pre-v7 coinbase stays exact.
     const COutPoint pq2(Txid(spend), 1);
-    const CAmount pq1Value = fundValue - fee - 777 - 1000 - 200000;
-    const auto chained = V7({}, {{pq2, 50000 - fee}, {pq1, pq1Value}}, {50000 - fee + pq1Value}, {}, 0, 0);
-    auto coinbase = TemplateCoinbase();
-    CreateAndProcessBlock({chained}, coinbase);
+    nu8_pq::Spend chained;
+    chained.pq = {pqInput(pq2, pq2Value), pqInput(pq1, pq1Value)};
+    chained.outputs = {nu8_pq::LegacyOutput(pq2Value + pq1Value, P2shOpTrue())};
+    chained.Build().SignSingleKey(0, seed).SignSingleKey(1, seed);
+    CreateAndProcessBlock({CMutableTransaction(chained.tx)}, TemplateCoinbase());
     MineTo(H + 5);
 
     const std::vector<COutPoint> outpoints{
