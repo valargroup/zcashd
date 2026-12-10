@@ -873,7 +873,9 @@ NU8DIFF_ARCHIVES = \
 # Under coverage the C++ calls the __sanitizer_cov_* hooks, which the fuzz binary
 # exports to the library (-Wl,--export-dynamic), so they stay undefined here. The
 # executables cannot link without a sanitizer runtime, so only `nu8diff` builds. Under
-# --with-sanitizers the sanitizer runtime likewise comes from the executable.
+# --with-sanitizers the sanitizer runtime likewise comes from the executable, so the
+# shared link omits SANITIZER_LDFLAGS (which contains executable-only flags such as
+# -static-libasan) and drops --no-undefined.
 if ENABLE_NU8DIFF_COVERAGE
 NU8DIFF_NO_UNDEFINED =
 else
@@ -882,22 +884,23 @@ all-local: $(NU8DIFF_SO)
 endif
 
 $(NU8DIFF_SO): $(LIBNU8DIFF) $(NU8DIFF_LINK_DEPS) $(NU8DIFF_MAP)
-	$(AM_V_CXXLD)$(CXX) -shared -o $@ $(PTHREAD_CFLAGS) $(SANITIZER_LDFLAGS) $(LDFLAGS) \
+	$(AM_V_CXXLD)$(CXX) -shared -o $@ $(PTHREAD_CFLAGS) $(LDFLAGS) \
 	  -Wl,--version-script=$(NU8DIFF_MAP) $(if $(SANITIZER_CXXFLAGS),,$(NU8DIFF_NO_UNDEFINED)) \
 	  -Wl,--whole-archive $(LIBNU8DIFF) -Wl,--no-whole-archive \
 	  -Wl,--start-group $(NU8DIFF_ARCHIVES) -Wl,--end-group \
 	  $(BOOST_LIBS) $(BDB_LIBS) $(EVENT_PTHREADS_LIBS) $(EVENT_LIBS) $(ZMQ_LIBS) \
-	  $(LIBZCASH_LIBS) -static-libstdc++ -lc++abi -ldl
+	  $(LIBZCASH_LIBS) $(NU8DIFF_CXX_LIBS) -ldl
 
 nu8diff: $(BUILT_SOURCES)
 	$(MAKE) $(AM_MAKEFLAGS) $(NU8DIFF_SO)
 
 # The library exports only the nu8diff_* functions.
 check-nu8diff-exports: $(NU8DIFF_SO)
-	@exports=`$(NM) -D --defined-only $(NU8DIFF_SO) | awk '{ print $$NF }'`; \
-	extra=`echo "$$exports" | grep -v '^nu8diff_'`; \
+	@exports=`$(NM) -D --defined-only $(NU8DIFF_SO) | awk 'NF { print $$NF }'`; \
+	if test -z "$$exports"; then echo "$(NU8DIFF_SO) exports no symbols"; exit 1; fi; \
+	extra=`printf '%s\n' "$$exports" | grep -v '^nu8diff_' || true`; \
 	if test -n "$$extra"; then echo "$(NU8DIFF_SO) exports more than nu8diff_*:"; echo "$$extra"; exit 1; fi; \
-	echo "$(NU8DIFF_SO) exports `echo "$$exports" | wc -l` symbols, all nu8diff_*"
+	echo "$(NU8DIFF_SO) exports `printf '%s\n' "$$exports" | wc -l` symbols, all nu8diff_*"
 
 .PHONY: nu8diff check-nu8diff-exports
 CLEANFILES += $(NU8DIFF_SO)
