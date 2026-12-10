@@ -677,19 +677,49 @@ fn random_orchard_bundle<R: RngExt>(
 /// Replaces the one occurrence of `from` in the encoded transaction `tx` with `to`, for
 /// encodings that Common never writes. Returns an error unless `from` occurs exactly once.
 pub(crate) fn test_only_v7_mutate(tx: &[u8], from: &[u8], to: &[u8]) -> Result<Vec<u8>, String> {
-    let at = |start: usize| {
-        tx.get(start..)
-            .and_then(|rest| rest.windows(from.len()).position(|w| w == from))
-            .map(|i| start + i)
-    };
-    match (from.is_empty(), at(0)) {
-        (false, Some(i)) if at(i + 1).is_none() => {
-            let mut out = tx[..i].to_vec();
-            out.extend_from_slice(to);
-            out.extend_from_slice(&tx[i + from.len()..]);
-            Ok(out)
+    crate::ffi_guard::guard_result("v7_test::mutate", || {
+        if from.is_empty() {
+            return Err("the pattern does not occur".into());
         }
-        (false, Some(_)) => Err("the pattern occurs more than once".into()),
-        _ => Err("the pattern does not occur".into()),
+        let at = |start: usize| {
+            tx.get(start..)
+                .and_then(|rest| rest.windows(from.len()).position(|w| w == from))
+                .map(|i| start + i)
+        };
+        match at(0) {
+            Some(i) if at(i + 1).is_none() => {
+                let mut out = tx[..i].to_vec();
+                out.extend_from_slice(to);
+                out.extend_from_slice(&tx[i + from.len()..]);
+                Ok::<_, String>(out)
+            }
+            Some(_) => Err("the pattern occurs more than once".into()),
+            None => Err("the pattern does not occur".into()),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_only_v7_mutate;
+
+    #[test]
+    fn v7_mutate_handles_empty_missing_single_and_duplicate_patterns() {
+        assert_eq!(
+            test_only_v7_mutate(b"abcdef", b"", b"x").unwrap_err(),
+            "the pattern does not occur"
+        );
+        assert_eq!(
+            test_only_v7_mutate(b"abcdef", b"zz", b"x").unwrap_err(),
+            "the pattern does not occur"
+        );
+        assert_eq!(
+            test_only_v7_mutate(b"abab", b"ab", b"x").unwrap_err(),
+            "the pattern occurs more than once"
+        );
+        assert_eq!(
+            test_only_v7_mutate(b"abcdef", b"cd", b"XY").unwrap(),
+            b"abXYef"
+        );
     }
 }
