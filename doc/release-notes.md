@@ -342,6 +342,11 @@ inbound to zcashd.
 After publishing this sidecar release, update Zakura's pinned compatibility
 manifest and installer checksums to this build.
 
+Configured Testnet options (testing only)
+-----------------------------------------
+
+With `-testnet`, the new `-testnetmagic=<8 hex digits>` option joins a private fork of Testnet, such as a Zakura configured Testnet, and enables `-nuparams` and `-allowunshieldedcoinbase` on Testnet; without `-testnetmagic`, zcashd refuses both.
+
 Compatibility support policy
 ----------------------------
 
