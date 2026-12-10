@@ -3001,6 +3001,12 @@ UniValue fundrawtransaction(const UniValue& params, bool fHelp)
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, std::string("TX decode failed: ") + e.what());
     }
 
+    // A v7 transaction serializes from its parsed form alone, so inputs and change
+    // outputs added by FundTransaction would not reach the returned hex.
+    if (origTx.IsV7()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "fundrawtransaction does not support v7 transactions");
+    }
+
     bool includeWatching = false;
     if (params.size() > 1)
         includeWatching = true;
