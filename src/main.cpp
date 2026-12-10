@@ -3190,13 +3190,29 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
         if (!inputs.HaveInputs(tx))
             return state.Invalid(false, 0, "", "Inputs unavailable");
 
+        // The PQ inputs of a v7 transaction follow its legacy inputs. Both kinds spend from
+        // the one transparent coin set (ZIP 273 "Outpoints and coin kinds").
+        const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
+
         CAmount nValueIn = 0;
         CAmount nFees = 0;
-        for (unsigned int i = 0; i < tx.vin.size(); i++)
+        for (unsigned int i = 0; i < tx.vin.size() + pqPrevouts.size(); i++)
         {
-            const COutPoint &prevout = tx.vin[i].prevout;
+            const bool fPqInput = i >= tx.vin.size();
+            const COutPoint &prevout = fPqInput ? pqPrevouts[i - tx.vin.size()] : tx.vin[i].prevout;
             const CCoins *coins = inputs.AccessCoins(prevout.hash);
             assert(coins);
+
+            // A legacy input, of any transaction version, may spend only a legacy coin,
+            // and a PQ input only a PQ coin (ZIP 273 consensus rule 3). Zakura:
+            // LegacyInputSpendsPqCoin and PqInputSpendsLegacyCoin in the transaction
+            // verifier (zakura-consensus/src/transaction.rs:1017,1155), and
+            // TransparentSpendKindMismatch in the state (zakura-state/src/service/check/utxo.rs:81-87).
+            // This check runs below checkpoints too.
+            if (coins->IsPqCoin(prevout.n) != fPqInput) {
+                return state.DoS(100, false, REJECT_INVALID,
+                    fPqInput ? "bad-txns-pq-input-spends-legacy-coin" : "bad-txns-legacy-input-spends-pq-coin");
+            }
 
             if (coins->IsCoinBase()) {
                 // Ensure that coinbases are matured
