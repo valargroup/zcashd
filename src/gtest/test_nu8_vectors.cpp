@@ -1613,3 +1613,73 @@ TEST_F(NU8Vectors, InputCapsTable) {
         ExpectParseError(truncated(3, count), "pq_out_count " + std::to_string(count));
     }
 }
+
+// case-28 (tab:pq-counts, catalog TEST-031): the PQ counts are always encoded, and
+// lock_time is encoded exactly when there is a legacy or PQ input ([Zv7pq]:150, :182).
+// (a) A legacy-only bundle that omits the 00 00 PQ counts, (b) an outputs-only bundle
+// followed by a lock_time, and (c) a bundle with inputs and no lock_time are parse
+// errors. (d) Each of the 16 presence rows of (tx_in, tx_out, pq_in, pq_out) decodes
+// unless every count is 0; consensus rejects the rows without inputs or outputs
+// (NoInputs, NoOutputs, rules-1).
+TEST_F(NU8Vectors, PqCountsTable) {
+    const Wire legacy = Wire::Decode(LegacyTx());
+    {
+        Wire w = legacy;
+        Bytes& p = w.Get(EFFECTS, 0).payload;
+        // Drop the two zero counts before the 4-byte lock_time.
+        p.erase(p.end() - 6, p.end() - 4);
+        ExpectParseError(w.Encode(), "(a)");
+    }
+    {
+        Wire w = Wire::Decode(CoinbaseTx());
+        Bytes& p = w.Get(EFFECTS, 0).payload;
+        PutLE(p, 0, 4);
+        ExpectParseError(w.Encode(), "(b)", "trailing bytes");
+    }
+    {
+        Wire w = legacy;
+        Bytes& p = w.Get(EFFECTS, 0).payload;
+        p.resize(p.size() - 4);
+        ExpectParseError(w.Encode(), "(c)");
+    }
+
+    // (d) The 16 presence rows, built by Common's from-parts constructor.
+    for (int mask = 0; mask < 16; mask++) {
+        const bool txIn = mask & 1, txOut = mask & 2, pqIn = mask & 4, pqOut = mask & 8;
+        auto builder = v7_test::new_builder();
+        builder->set_header(NU8_BRANCH_ID, 0);
+        uint64_t spent = 0, created = 0;
+        if (txIn) {
+            builder->add_legacy_input(Filled(1), 0, Slice(PushOf20(0x5a)), SEQUENCE_FINAL, 100000);
+            spent += 100000;
+        }
+        if (pqIn) {
+            builder->add_pq_input(Filled(2), 0, Slice(PushOf20(0x6b)), SEQUENCE_FINAL, 50000);
+            spent += 50000;
+        }
+        if (txOut) {
+            builder->add_legacy_output(10000, Slice(ToBytes(P2shOpTrue())));
+            created += 10000;
+        }
+        if (pqOut) {
+            builder->add_pq_output(20000, v7_test::pq_commitment(0));
+            created += 20000;
+        }
+        builder->set_fee(spent > created ? spent - created : 0);
+        if (spent < created) builder->set_zip233_amount(0);
+        auto bytes = builder->build();
+        const std::string row = "(d) mask " + std::to_string(mask);
+        if (mask == 0) {
+            // Nothing to encode: the bundle is omitted, and the transaction has no inputs
+            // and no outputs at all.
+            ASSERT_TRUE(Wire::Decode(ToBytes(bytes)).Find(EFFECTS, 0) == nullptr) << row;
+            continue;
+        }
+        if (spent < created) continue; // Common refuses a negative fee delta at build time.
+        Wire w = Wire::Decode(ToBytes(bytes));
+        const auto t = TransparentEffects::Decode(w.Get(EFFECTS, 0).payload);
+        EXPECT_EQ(t.lockTime.has_value(), txIn || pqIn) << row;
+        EXPECT_EQ(w.Find(AUTHS, 0) != nullptr, txIn || pqIn) << row;
+        ExpectDecodes(ToBytes(bytes), row);
+    }
+}
