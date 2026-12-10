@@ -499,11 +499,11 @@ TEST(WalletZip219, RefusesSaplingOutputWithNonSaplingInput)
             ScopedFakeTip tip(block);
             ASSERT_EQ(chainActive.Height(), 0);
 
-            auto saplingNote = [&]() {
+            auto saplingNote = [&](CAmount value = COIN) {
                 SaplingNoteEntry entry{
                     SaplingOutPoint{},
                     saplingSource,
-                    SaplingNote(saplingSource, COIN, Zip212Enabled::AfterZip212),
+                    SaplingNote(saplingSource, value, Zip212Enabled::AfterZip212),
                     {},
                     100};
                 return entry;
@@ -564,9 +564,39 @@ TEST(WalletZip219, RefusesSaplingOutputWithNonSaplingInput)
             // case-156: shielding coinbase coins to Sapling.
             auto shield = prepare(coinbaseOnly, NetAmountRecipient(saplingRecipient, std::nullopt));
             EXPECT_EQ(refused(shield), nu8Active);
-            // An account has no transparent change, so from NU8 its transparent send with
-            // change keeps Sapling change and is refused.
-            EXPECT_EQ(refused(prepare(transparentOnly, toTransparent)), nu8Active);
+            // An account's transparent send gets Sapling change before NU8 and transparent
+            // change from NU8.
+            auto t = prepare(transparentOnly, toTransparent);
+            ASSERT_TRUE(t.has_value()) << nu8Active << describe(t);
+            EXPECT_EQ(t->GetPayments().GetResolvedPayments().size(), 2);
+            EXPECT_EQ(t->GetPayments().HasSaplingRecipient(), !nu8Active);
+
+            // The Sapling note covers the payment and the fee without inputs, so the first
+            // fee iteration picks Sapling change. The fee for the Sapling spend then needs
+            // the transparent coin, and from NU8 the change moves out of Sapling.
+            SpendableInputs saplingShortAndTransparent;
+            saplingShortAndTransparent.saplingNoteEntries.push_back(
+                    saplingNote(COIN / 2 + 2 * MARGINAL_FEE + 600));
+            saplingShortAndTransparent.utxos.emplace_back(&wtx, 0, std::nullopt, 100, true);
+            auto iterated = prepare(saplingShortAndTransparent, toTransparent);
+            ASSERT_TRUE(iterated.has_value()) << nu8Active << describe(iterated);
+            EXPECT_FALSE(iterated->GetSpendable().utxos.empty());
+            EXPECT_EQ(iterated->GetPayments().HasSaplingRecipient(), !nu8Active);
+
+            // From NU8, a Unified Address with transparent and Sapling receivers resolves to
+            // its transparent receiver when the inputs are transparent.
+            auto uaRecipient = std::get<std::pair<UnifiedAddress, diversifier_index_t>>(
+                    ZcashdUnifiedFullViewingKey::FromUnifiedFullViewingKey(Params(), otherUfvk)
+                        .FindAddress(diversifier_index_t{0},
+                            {ReceiverType::P2PKH, ReceiverType::Sapling, ReceiverType::Orchard})).first;
+            std::vector<Payment> toUa{Payment(uaRecipient, COIN / 2, std::nullopt)};
+            auto ua = prepare(transparentOnly, toUa);
+            ASSERT_TRUE(ua.has_value()) << nu8Active << describe(ua);
+            EXPECT_EQ(ua->GetPayments().HasSaplingRecipient(), !nu8Active);
+            // From Sapling inputs it still pays the Sapling receiver.
+            auto uaFromSapling = prepare(saplingOnly, toUa);
+            ASSERT_TRUE(uaFromSapling.has_value()) << nu8Active << describe(uaFromSapling);
+            EXPECT_TRUE(uaFromSapling->GetPayments().HasSaplingRecipient());
             // A legacy transparent send keeps transparent change, at NU8 too.
             auto legacy = builder.PrepareTransaction(
                     *pwalletMain,

@@ -117,6 +117,22 @@ CalcZIP317Fee(
     return CalculateConventionalFee(logicalActionCount);
 }
 
+/** Returns true if `consensusBranchId` is the branch of NU8 or of a later upgrade. */
+static bool BranchFromNU8(uint32_t consensusBranchId)
+{
+    for (int idx = Consensus::UPGRADE_NU8; idx < Consensus::MAX_NETWORK_UPGRADES; idx++) {
+        if (NetworkUpgradeInfo[idx].nBranchId == consensusBranchId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * `avoidSapling` is set from NU8 when the inputs can include non-Sapling inputs. ZIP 219
+ * then forbids a Sapling output, so a Unified Address resolves to its transparent receiver
+ * when the strategy reveals recipients.
+ */
 static tl::expected<ResolvedPayment, InputSelectionError>
 ResolvePayment(
         const Payment& payment,
@@ -125,7 +141,8 @@ ResolvePayment(
         const TransactionStrategy& strategy,
         CAmount& maxSaplingAvailable,
         CAmount& maxOrchardAvailable,
-        uint32_t& orchardOutputs)
+        uint32_t& orchardOutputs,
+        bool avoidSapling = false)
 {
     return examine(payment.GetAddress(), match {
         [&](const CKeyID& p2pkh) -> tl::expected<ResolvedPayment, InputSelectionError> {
@@ -177,6 +194,8 @@ ResolvePayment(
                 }};
             } else if (ua.GetSaplingReceiver().has_value()
                 && (strategy.AllowRevealedAmounts() || payment.GetAmount() <= maxSaplingAvailable)
+                && !(avoidSapling && strategy.AllowRevealedRecipients()
+                     && (ua.GetP2SHReceiver().has_value() || ua.GetP2PKHReceiver().has_value()))
                 ) {
                 if (!strategy.AllowRevealedAmounts()) {
                     maxSaplingAvailable -= payment.GetAmount();
@@ -295,17 +314,6 @@ ResolveNetPayment(
                         });
                 });
         });
-}
-
-/** Returns true if `consensusBranchId` is the branch of NU8 or of a later upgrade. */
-static bool BranchFromNU8(uint32_t consensusBranchId)
-{
-    for (int idx = Consensus::UPGRADE_NU8; idx < Consensus::MAX_NETWORK_UPGRADES; idx++) {
-        if (NetworkUpgradeInfo[idx].nBranchId == consensusBranchId) {
-            return true;
-        }
-    }
-    return false;
 }
 
 tl::expected<ChangeAddress, AddressResolutionError>
@@ -440,6 +448,15 @@ WalletTxBuilder::GetChangeAddress(
                     fvk.GetKnownReceiverTypes());
         },
         [&](const AccountZTXOPattern& acct) -> tl::expected<ChangeAddress, AddressResolutionError> {
+            // An account gives no transparent change, preferring to shield it. When ZIP 219
+            // forbids Sapling change, the account's transparent change address is the
+            // fallback if the strategy reveals recipients.
+            if (dropSaplingChange) {
+                auto zufvk = wallet.GetUnifiedFullViewingKeyByAccount(acct.GetAccountId());
+                if (zufvk.has_value()) {
+                    return changeAddressForZUFVK(zufvk.value(), acct.GetReceiverTypes());
+                }
+            }
             return wallet.GenerateChangeAddressForAccount(
                     acct.GetAccountId(),
                     getAllowedChangePools(acct.GetReceiverTypes()))
@@ -877,6 +894,33 @@ WalletTxBuilder::IterateLimit(
         }
     } while (updatedFee != previousFee);
 
+    // ZIP 219: the loop keeps the change address of its first iteration with change. If
+    // that was Sapling change and the inputs later gained a non-Sapling input, choose the
+    // change address again for the final inputs. Doing this inside the loop can make the
+    // selection alternate between pools without end.
+    auto isSaplingChange = [](const ChangeAddress& addr) {
+        auto recipient = std::get_if<RecipientAddress>(&addr);
+        return recipient != nullptr && std::holds_alternative<SaplingPaymentAddress>(*recipient);
+    };
+    if (changeAmount > 0 && BranchFromNU8(consensusBranchId)
+        && spendableMut.HasNonSaplingInputs() && isSaplingChange(changeAddr.value())) {
+        auto otherChange = GetChangeAddress(
+                wallet, selector, spendableMut, resolved, strategy, afterNU5, allowOrchard,
+                consensusBranchId);
+        if (otherChange.has_value() && !isSaplingChange(otherChange.value())) {
+            auto otherFee = GetConstrainedFee(
+                    wallet, spendableMut, resolved.GetResolvedPayments(), otherChange.value(),
+                    consensusBranchId);
+            auto otherChangeAmount = spendableMut.Total() - sendAmount - otherFee;
+            if (otherChangeAmount > dustThreshold) {
+                changeAddr = otherChange.value();
+                updatedFee = otherFee;
+                targetAmount = sendAmount + otherFee;
+                changeAmount = otherChangeAmount;
+            }
+        }
+    }
+
     if (changeAmount > 0) {
         assert(changeAddr.has_value());
 
@@ -918,8 +962,11 @@ WalletTxBuilder::ResolveInputsAndPayments(
     bool orchardCompatible = afterNU5 && !selector.SelectsSprout();
     std::vector<ResolvedPayment> resolvedPayments;
     std::optional<AddressResolutionError> resolutionError;
+    const bool avoidSapling = BranchFromNU8(consensusBranchId) && spendable.HasNonSaplingInputs();
     for (const auto& payment : payments) {
-        auto res = ResolvePayment(payment, orchardCompatible, allowOrchard, strategy, maxSaplingAvailable, maxOrchardAvailable, orchardOutputs);
+        auto res = ResolvePayment(
+                payment, orchardCompatible, allowOrchard, strategy,
+                maxSaplingAvailable, maxOrchardAvailable, orchardOutputs, avoidSapling);
         (void)res.map([&](const ResolvedPayment& rpayment) { resolvedPayments.emplace_back(rpayment); });
         if (!res.has_value()) {
             return tl::make_unexpected(res.error());
