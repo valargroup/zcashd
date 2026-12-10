@@ -373,6 +373,8 @@ struct CNodeState {
     int64_t nLastHeadersActivity;
     //! Whether the first IBD headers poll has been logged for this connection.
     bool fLoggedIbdPoll;
+    //! The SidecarTimeout kinds already logged for this connection, as a bit set.
+    int nSidecarTimeoutsLogged;
     //! Since when we're stalling block download progress (in microseconds), or 0.
     int64_t nStallingSince;
     list<QueuedBlock> vBlocksInFlight;
@@ -392,6 +394,7 @@ struct CNodeState {
         fDeferredGetHeaders = false;
         nLastHeadersActivity = GetTimeMicros();
         fLoggedIbdPoll = false;
+        nSidecarTimeoutsLogged = 0;
         nStallingSince = 0;
         nBlocksInFlight = 0;
         nBlocksInFlightValidHeaders = 0;
@@ -581,6 +584,43 @@ void MarkBlockAsInFlight(NodeId nodeid, const uint256& hash, const Consensus::Pa
     state->nBlocksInFlight++;
     state->nBlocksInFlightValidHeaders += newentry.fValidatedHeaders;
     mapBlocksInFlight[hash] = std::make_pair(nodeid, it);
+}
+
+/**
+ * The block-sync timeouts in SendMessages that disconnect a peer. The sidecar peer is
+ * never disconnected for one (D-11): with a single peer a reconnect gains nothing, so
+ * zcashd-compat asks again. The socket inactivity and ping timeouts in net.cpp still apply.
+ */
+enum class SidecarTimeout { Headers = 1, Stall = 2, BlockDownload = 4 };
+
+/** Logs, once per connection and timeout kind, that the sidecar peer stays connected after `what`. */
+static void LogSidecarTimeoutOnce(const CNode* pto, CNodeState& state, SidecarTimeout kind, const std::string& what)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    if (state.nSidecarTimeoutsLogged & static_cast<int>(kind)) {
+        return;
+    }
+    state.nSidecarTimeoutsLogged |= static_cast<int>(kind);
+    LogPrintf("Peer=%d is the sidecar peer and %s; staying connected and asking again\n", pto->id, what);
+}
+
+/**
+ * Evicts the oldest block in flight from `state` and clears the stall timer.
+ *
+ * Immediately below in SendMessages, FindNextBlocksToDownload runs in the same pass: if the
+ * block is still needed on `state.pindexBestKnownBlock`, it requests it again and appends it
+ * to the back of `vBlocksInFlight` with a fresh timeout (rotating newer blocks forward so
+ * they cannot starve); if it was reorged away, invalidated, or already stored, its slot is
+ * reclaimed.
+ */
+static void EvictOldestBlockInFlight(CNodeState& state)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    if (!state.vBlocksInFlight.empty()) {
+        const uint256 hash = state.vBlocksInFlight.front().hash;
+        MarkBlockAsReceived(hash);
+    }
+    state.nStallingSince = 0;
 }
 
 /** Check whether the last unknown block a peer advertized is not yet known. */
@@ -2791,6 +2831,14 @@ bool ReadBlockFromDisk(CBlock& block, const CBlockIndex* pindex, const Consensus
 
 static std::atomic<bool> IBDLatchToFalse{false};
 // testing-only, allow initial block down state to be set or reset
+void TestSetStallingSince(NodeId nodeid, int64_t nTime)
+{
+    LOCK(cs_main);
+    CNodeState* state = State(nodeid);
+    assert(state != NULL);
+    state->nStallingSince = nTime;
+}
+
 bool TestSetIBD(bool ibd) {
     bool ret = !IBDLatchToFalse;
     IBDLatchToFalse.store(!ibd, std::memory_order_relaxed);
@@ -8784,6 +8832,41 @@ void static ProcessOrphanTx(const CChainParams& chainparams, std::set<uint256>& 
     }
 }
 
+/**
+ * Whether the current epoch's protocol version floor disconnects `pfrom`, which uses
+ * protocol version `nVersion`. If it does, this sends `reject` and marks `pfrom` for
+ * disconnection.
+ *
+ * The floor never disconnects the sidecar peer (D-11). zcashd-compat logs the version once
+ * per floor and stays connected: Zakura, not zcashd-compat, decides which protocol
+ * versions the sidecar link carries.
+ */
+static bool EpochFloorDisconnects(const CChainParams& chainparams, CNode* pfrom, const std::string& strCommand, int nVersion)
+{
+    const Consensus::Params& consensusParams = chainparams.GetConsensus();
+    const int floor = consensusParams.vUpgrades[CurrentEpoch(GetHeight(), consensusParams)].nProtocolVersion;
+    if (nVersion >= floor ||
+        (chainparams.NetworkIDString() == "regtest" &&
+         !GetBoolArg("-nurejectoldversions", DEFAULT_NU_REJECT_OLD_VERSIONS))) {
+        return false;
+    }
+
+    if (pfrom->fSidecarPeer) {
+        if (pfrom->nSidecarFloorLogged != floor) {
+            LogPrintf("peer=%d is the sidecar peer and uses version %i, below the current epoch's %i; staying connected\n",
+                      pfrom->id, nVersion, floor);
+            pfrom->nSidecarFloorLogged = floor;
+        }
+        return false;
+    }
+
+    LogPrintf("peer=%d using obsolete version %i; disconnecting\n", pfrom->id, nVersion);
+    pfrom->PushMessage("reject", strCommand, REJECT_OBSOLETE,
+                       strprintf("Version must be %d or greater", floor));
+    pfrom->fDisconnect = true;
+    return true;
+}
+
 bool static ProcessMessage(const CChainParams& chainparams, CNode* pfrom, string strCommand, CDataStream& vRecv, int64_t nTimeReceived)
 {
     LogPrint("net", "received: %s (%u bytes) peer=%d\n", SanitizeString(strCommand), vRecv.size(), pfrom->id);
@@ -8840,19 +8923,7 @@ bool static ProcessMessage(const CChainParams& chainparams, CNode* pfrom, string
             }
 
             // Reject incoming connections from nodes that don't know about the current epoch
-            const Consensus::Params& consensusParams = chainparams.GetConsensus();
-            auto currentEpoch = CurrentEpoch(GetHeight(), consensusParams);
-            if (nVersion < consensusParams.vUpgrades[currentEpoch].nProtocolVersion &&
-                !(
-                    chainparams.NetworkIDString() == "regtest" &&
-                    !GetBoolArg("-nurejectoldversions", DEFAULT_NU_REJECT_OLD_VERSIONS)
-                )
-            ) {
-                LogPrintf("peer=%d using obsolete version %i; disconnecting\n", pfrom->id, nVersion);
-                pfrom->PushMessage("reject", strCommand, REJECT_OBSOLETE,
-                                   strprintf("Version must be %d or greater",
-                                   consensusParams.vUpgrades[currentEpoch].nProtocolVersion));
-                pfrom->fDisconnect = true;
+            if (EpochFloorDisconnects(chainparams, pfrom, strCommand, nVersion)) {
                 return false;
             }
 
@@ -9005,19 +9076,7 @@ bool static ProcessMessage(const CChainParams& chainparams, CNode* pfrom, string
     // Disconnect existing peer connection when:
     // 1. The version message has been received
     // 2. Peer version is below the minimum version for the current epoch
-    else if (pfrom->nVersion < chainparams.GetConsensus().vUpgrades[
-        CurrentEpoch(GetHeight(), chainparams.GetConsensus())].nProtocolVersion &&
-        !(
-            chainparams.NetworkIDString() == "regtest" &&
-            !GetBoolArg("-nurejectoldversions", DEFAULT_NU_REJECT_OLD_VERSIONS)
-        )
-    ) {
-        LogPrintf("peer=%d using obsolete version %i; disconnecting\n", pfrom->id, pfrom->nVersion);
-        pfrom->PushMessage("reject", strCommand, REJECT_OBSOLETE,
-                            strprintf("Version must be %d or greater",
-                            chainparams.GetConsensus().vUpgrades[
-                                CurrentEpoch(GetHeight(), chainparams.GetConsensus())].nProtocolVersion));
-        pfrom->fDisconnect = true;
+    else if (EpochFloorDisconnects(chainparams, pfrom, strCommand, pfrom->nVersion)) {
         return false;
     }
 
@@ -10091,8 +10150,12 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
                     pto->setInventoryTxToSend.erase(hash);
                     // ZIP 239: We won't have v5 transactions in our mempool until after
                     // NU5 activates, at which point we will only be connected to peers
-                    // that understand MSG_WTX.
-                    if (inv.type == MSG_WTX) assert(pto->nVersion >= CINV_WTX_VERSION);
+                    // that understand MSG_WTX — except the sidecar peer, which is never
+                    // disconnected by the epoch floor (D-11).
+                    if (inv.type == MSG_WTX && pto->nVersion < CINV_WTX_VERSION) {
+                        if (pto->fSidecarPeer) continue;
+                        assert(pto->nVersion >= CINV_WTX_VERSION);
+                    }
                     if (IsExpiringSoonTx(*txinfo.tx, currentHeight + 1)) continue;
                     if (pto->pfilter) {
                         if (!pto->pfilter->IsRelevantAndUpdate(*txinfo.tx)) continue;
@@ -10143,8 +10206,12 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
                     CInv inv = InvForTransaction(txinfo.tx);
                     // ZIP 239: We won't have v5 transactions in our mempool until after
                     // NU5 activates, at which point we will only be connected to peers
-                    // that understand MSG_WTX.
-                    if (inv.type == MSG_WTX) assert(pto->nVersion >= CINV_WTX_VERSION);
+                    // that understand MSG_WTX — except the sidecar peer, which is never
+                    // disconnected by the epoch floor (D-11).
+                    if (inv.type == MSG_WTX && pto->nVersion < CINV_WTX_VERSION) {
+                        if (pto->fSidecarPeer) continue;
+                        assert(pto->nVersion >= CINV_WTX_VERSION);
+                    }
                     if (IsExpiringSoonTx(*txinfo.tx, currentHeight + 1)) continue;
                     if (pto->pfilter && !pto->pfilter->IsRelevantAndUpdate(*txinfo.tx)) continue;
                     // Send
@@ -10182,10 +10249,23 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
         if (!pto->fDisconnect && state.pendingGetHeaders && state.pendingGetHeaders->nTimeout < nNow) {
             if (state.pendingGetHeaders->nRetries < MAX_HEADERS_SYNC_RETRIES) {
                 state.pendingGetHeaders->nRetries++;
-                LogPrintf("Peer=%d did not answer getheaders in %ds, re-sending (retry %d of %d)\n",
-                          pto->id, HEADERS_RESPONSE_TIMEOUT, state.pendingGetHeaders->nRetries, MAX_HEADERS_SYNC_RETRIES);
+                if (pto->fSidecarPeer && (state.nSidecarTimeoutsLogged & static_cast<int>(SidecarTimeout::Headers))) {
+                    LogPrint("net", "Peer=%d did not answer getheaders in %ds, re-sending (retry %d of %d)\n",
+                             pto->id, HEADERS_RESPONSE_TIMEOUT, state.pendingGetHeaders->nRetries, MAX_HEADERS_SYNC_RETRIES);
+                } else {
+                    LogPrintf("Peer=%d did not answer getheaders in %ds, re-sending (retry %d of %d)\n",
+                              pto->id, HEADERS_RESPONSE_TIMEOUT, state.pendingGetHeaders->nRetries, MAX_HEADERS_SYNC_RETRIES);
+                }
                 pto->PushMessage("getheaders", state.pendingGetHeaders->locator, state.pendingGetHeaders->hashStop);
                 state.pendingGetHeaders->nTimeout = nNow + 1000000 * (int64_t)HEADERS_RESPONSE_TIMEOUT;
+            } else if (pto->fSidecarPeer) {
+                LogSidecarTimeoutOnce(pto, state, SidecarTimeout::Headers,
+                                      strprintf("did not answer getheaders after %d retries", MAX_HEADERS_SYNC_RETRIES));
+                state.pendingGetHeaders.reset();
+                state.fDeferredGetHeaders = false;
+                const CBlockIndex* pindexStart = pindexBestHeader->pprev ? pindexBestHeader->pprev : pindexBestHeader;
+                LogPrint("net", "restarting getheaders (%d) to sidecar peer=%d\n", pindexStart->nHeight, pto->id);
+                PushTrackedGetHeaders(pto, state, chainActive.GetLocator(pindexStart), uint256());
             } else {
                 LogPrintf("Peer=%d did not answer getheaders after %d retries, disconnecting to restart headers sync\n",
                           pto->id, MAX_HEADERS_SYNC_RETRIES);
@@ -10214,8 +10294,15 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
             // Stalling only triggers when the block download window cannot move. During normal steady state,
             // the download window should be much larger than the to-be-downloaded set of blocks, so disconnection
             // should only happen during initial block download.
-            LogPrintf("Peer=%d is stalling block download, disconnecting\n", pto->id);
-            pto->fDisconnect = true;
+            if (pto->fSidecarPeer) {
+                if (!state.vBlocksInFlight.empty()) {
+                    LogSidecarTimeoutOnce(pto, state, SidecarTimeout::Stall, "is stalling block download");
+                }
+                EvictOldestBlockInFlight(state);
+            } else {
+                LogPrintf("Peer=%d is stalling block download, disconnecting\n", pto->id);
+                pto->fDisconnect = true;
+            }
         }
         // In case there is a block that has been in flight from this peer for (2 + 0.5 * N) times the block interval
         // (with N the number of validated blocks that were in flight at the time it was requested), disconnect due to
@@ -10235,8 +10322,14 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
                 queuedBlock.nTimeDisconnect = nTimeoutIfRequestedNow;
             }
             if (queuedBlock.nTimeDisconnect < nNow) {
-                LogPrintf("Timeout downloading block %s from peer=%d, disconnecting\n", queuedBlock.hash.ToString(), pto->id);
-                pto->fDisconnect = true;
+                if (pto->fSidecarPeer) {
+                    LogSidecarTimeoutOnce(pto, state, SidecarTimeout::BlockDownload,
+                                          strprintf("timed out downloading block %s", queuedBlock.hash.ToString()));
+                    EvictOldestBlockInFlight(state);
+                } else {
+                    LogPrintf("Timeout downloading block %s from peer=%d, disconnecting\n", queuedBlock.hash.ToString(), pto->id);
+                    pto->fDisconnect = true;
+                }
             }
         }
 
