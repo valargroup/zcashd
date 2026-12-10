@@ -586,11 +586,64 @@ TEST(WalletPq, LockedWalletDerivesAtUnlock)
     wallet.UpdatePqWatchWindow();
     PqKeyOrigin next(seedFp, account, 1);
     EXPECT_EQ(wallet.mapPqKeys.count(next), 0);
-    EXPECT_EQ(wallet.mapPqPendingWatch.at(std::make_pair(seedFp, account)), 2);
+    // The queue holds the window end and the height of the payment that moved the window.
+    auto pending = wallet.mapPqPendingWatch.at(std::make_pair(seedFp, account));
+    EXPECT_EQ(pending.first, 2);
+    EXPECT_EQ(pending.second, 1);
+    EXPECT_FALSE(wallet.nPqRescanHeight.has_value());
 
     ASSERT_TRUE(wallet.Unlock(passphrase));
     EXPECT_EQ(wallet.mapPqKeys.count(next), 1);
     EXPECT_TRUE(wallet.mapPqPendingWatch.empty());
+    // walletpassphrase rescans from there for the payments the locked wallet missed.
+    EXPECT_EQ(wallet.nPqRescanHeight, 1);
+}
+
+// A wallet transaction spends a PQ coin of a key that the wallet watches only later: when
+// the window reaches the key, the funding transaction's credit and the spender's cached
+// debit both count the PQ coin.
+TEST(WalletPq, NewKeyRefreshesCachedDebit)
+{
+    RegtestNU8 regtest;
+    ScopedFileWallet fileWallet;
+    CWallet& wallet = *fileWallet.wallet;
+    LOCK2(cs_main, wallet.cs_wallet);
+    FakeChain chain;
+
+    auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto first = IssuePq(wallet, account);
+    auto seedFp = wallet.GetMnemonicHDChain().value().GetSeedFingerprint();
+    CKey key = AddTestCKeyToKeyStore(wallet);
+    CScript mine = GetScriptForDestination(key.GetPubKey().GetID());
+
+    // The funding transaction pays a legacy coin and a PQ coin to index 1, which the
+    // wallet does not watch yet. The spend of the PQ coin pays change to a legacy key, so
+    // the wallet holds it, but its debit does not count the PQ coin yet.
+    auto derived = PqDeriveKey(Params().NetworkIDString(), wallet.GetMnemonicSeed().value(),
+        PqKeyOrigin(seedFp, account, 1), PqKeyMode::Regular);
+    uint256 nextCommitment = std::get<PqKeyRecord>(PqCommitKey(std::get<PqDerivedKey>(derived))).commitment;
+    auto funding = BuildV7({}, {{25000, nextCommitment}}, {{40000, mine}});
+    const auto& funded = chain.Mine({funding});
+    ASSERT_TRUE(Sync(wallet, funding, &funded));
+    auto spend = BuildV7({{COutPoint(funding.GetHash(), 1), 25000}}, {}, {{10000, mine}});
+    const auto& spent = chain.Mine({spend});
+    ASSERT_TRUE(Sync(wallet, spend, &spent));
+    EXPECT_EQ(wallet.mapWallet.at(spend.GetHash()).GetDebit(ISMINE_SPENDABLE), 0);
+    const auto& wtxFunding = wallet.mapWallet.at(funding.GetHash());
+    EXPECT_EQ(wtxFunding.GetCredit(std::nullopt, ISMINE_SPENDABLE), 40000);
+
+    // A settled payment to index 0 moves the window to index 1.
+    auto payment = BuildV7({}, {{70000, first.first.GetPqReceiver().value().commitment}});
+    const auto& paid = chain.Mine({payment});
+    ASSERT_TRUE(Sync(wallet, payment, &paid));
+    chain.Extend(99);
+    wallet.UpdatePqWatchWindow();
+    ASSERT_EQ(wallet.mapPqKeys.count(PqKeyOrigin(seedFp, account, 1)), 1);
+
+    EXPECT_EQ(wallet.mapPqCoins.count(COutPoint(funding.GetHash(), 1)), 1);
+    EXPECT_EQ(wtxFunding.GetCredit(std::nullopt, ISMINE_SPENDABLE), 65000);
+    EXPECT_EQ(wallet.mapWallet.at(spend.GetHash()).GetDebit(ISMINE_SPENDABLE), 25000);
+    EXPECT_TRUE(wallet.IsSpent(funding.GetHash(), 1, std::nullopt));
 }
 
 // case-208 (nu8-252, nu8-364, nu8-366): the wallet's own PQ spend expires unmined, and

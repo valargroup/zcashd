@@ -4,6 +4,7 @@
 
 #include "test/nu8_chain_setup.h"
 
+#include "fs.h"
 #include "script/standard.h"
 #include "streams.h"
 #include "txmempool.h"
@@ -353,6 +354,52 @@ BOOST_AUTO_TEST_CASE(reorg_restores_coin)
     BOOST_REQUIRE_EQUAL(coins.size(), 1);
     BOOST_CHECK(coins[0].outpoint == kept);
     BOOST_CHECK_EQUAL(restored.mapPqCoins.size(), 1);
+}
+
+// ZIP 333 "Window" (wd-5): a locked wallet cannot derive the key that the window reaches,
+// so it drops a payment to that key. At unlock it derives the key and rescans from the
+// payment that moved the window, as walletpassphrase does, and finds the dropped payment.
+BOOST_AUTO_TEST_CASE(unlock_rescans_for_new_keys)
+{
+    Fund();
+    CWallet& wallet = NewWallet();
+    // EncryptWallet rewrites the wallet file outside the mock database, in the working
+    // directory; remove it afterwards.
+    struct RemoveFile {
+        std::string name;
+        ~RemoveFile() { fs::remove(name); fs::remove(name + ".rewrite"); }
+    } removeFile{wallet.strWalletFile};
+    const uint256 c0 = IssuePq(wallet, 0);
+    const uint256 c1 = DeriveCommitment(wallet, 1);
+
+    SecureString passphrase;
+    passphrase.reserve(100);
+    passphrase = "pq-watch";
+    BOOST_REQUIRE(wallet.EncryptWallet(passphrase));
+    BOOST_REQUIRE(wallet.IsLocked());
+
+    const auto pay0 = V7(FundCoin(0), {}, {{70000, c0}});
+    Mine({pay0});
+    const int paidHeight = chainActive.Height();
+    Scan(wallet, paidHeight);
+    MineTo(paidHeight + 99);
+    const auto pay1 = V7(FundCoin(1), {}, {{30000, c1}});
+    Mine({pay1});
+    const COutPoint coin1(CTransaction(pay1).GetHash(), 1);
+    {
+        LOCK2(cs_main, wallet.cs_wallet);
+        wallet.UpdatePqWatchWindow();
+        BOOST_CHECK(!wallet.IsMine(CTransaction(pay1)));
+    }
+    BOOST_CHECK_EQUAL(PqCoins(wallet).size(), 1);
+
+    LOCK2(cs_main, wallet.cs_wallet);
+    BOOST_REQUIRE(wallet.Unlock(passphrase));
+    BOOST_CHECK(wallet.nPqRescanHeight == paidHeight);
+    wallet.RescanForPqWatchKeys();
+    BOOST_CHECK(!wallet.nPqRescanHeight.has_value());
+    BOOST_CHECK(wallet.mapPqCoins.count(coin1) == 1);
+    BOOST_CHECK_EQUAL(PqCoins(wallet).size(), 2);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

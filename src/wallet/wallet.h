@@ -1521,9 +1521,16 @@ public:
     //! Every PQ output that pays a derived PQ key, by its outpoint (txid, n + j). The
     //! wallet watches every derived key (ZIP 333 "Window"; nu8-229).
     std::map<COutPoint, PqKeyOrigin> mapPqCoins;
-    //! For each account, the watch window end that waits for the mnemonic seed: a locked
-    //! wallet derives these keys at its next unlock.
-    std::map<std::pair<libzcash::SeedFingerprint, libzcash::AccountId>, uint32_t> mapPqPendingWatch;
+    //! Wallet transactions that hold PQ outputs, which the wallet checks again for its
+    //! coins when it derives a key.
+    std::set<uint256> setPqTxs;
+    //! For each account, the watch window end that waits for the mnemonic seed, and the
+    //! height from which payments to those keys may appear: a locked wallet derives these
+    //! keys at its next unlock.
+    std::map<std::pair<libzcash::SeedFingerprint, libzcash::AccountId>, std::pair<uint32_t, int>> mapPqPendingWatch;
+    //! Set when an unlock derived queued keys: the height from which `RescanForPqWatchKeys`
+    //! scans for the payments that the locked wallet could not see.
+    std::optional<int> nPqRescanHeight;
 
     typedef std::map<unsigned int, CMasterKey> MasterKeyMap;
     MasterKeyMap mapMasterKeys;
@@ -1993,6 +2000,11 @@ public:
     //! unlock. `ChainTip` and `ScanForWalletTransactions` call this.
     void UpdatePqWatchWindow();
 
+    //! Rescans from `nPqRescanHeight` after an unlock derived queued PQ keys, so that the
+    //! wallet finds the payments to them that arrived while it was locked. Callers hold
+    //! cs_main and cs_wallet, as `walletpassphrase` does.
+    void RescanForPqWatchKeys();
+
     //! The PQ addresses that the account has issued, by index.
     std::map<uint32_t, libzcash::UnifiedAddress> GetIssuedPqAddresses(libzcash::AccountId account) const;
 
@@ -2001,11 +2013,19 @@ public:
 
 private:
     //! Derives and stores the account's missing keys below `windowEnd`, or queues them in
-    //! `mapPqPendingWatch` while the mnemonic seed is locked.
-    void DerivePqWatchKeys(const libzcash::SeedFingerprint& seedFp, libzcash::AccountId account, uint32_t windowEnd);
+    //! `mapPqPendingWatch` while the mnemonic seed is locked; payments to them may appear
+    //! from `rescanHeight`. Returns whether it derived a key.
+    bool DerivePqWatchKeys(
+        const libzcash::SeedFingerprint& seedFp,
+        libzcash::AccountId account,
+        uint32_t windowEnd,
+        int rescanHeight);
     //! Records the PQ outputs of `wtx` that pay derived keys in `mapPqCoins`, and returns
-    //! whether it recorded a new one.
-    bool IndexPqCoins(const CWalletTx& wtx);
+    //! the outpoints it recorded for the first time.
+    std::vector<COutPoint> IndexPqCoins(const CWalletTx& wtx);
+    //! Checks every wallet transaction with PQ outputs again after a new key, and marks
+    //! the transactions that hold or spend a newly found coin dirty.
+    void ReindexPqCoins();
 
     WalletUAGenerationResult GeneratePqAddress(
         const libzcash::AccountId& accountId,

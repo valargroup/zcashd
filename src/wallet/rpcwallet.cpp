@@ -2185,6 +2185,8 @@ UniValue walletpassphrase(const UniValue& params, bool fHelp)
     // No need to check return values, because the wallet was unlocked above
     pwalletMain->UpdateNullifierNoteMap();
     pwalletMain->TopUpKeyPool();
+    // Find the payments to PQ keys that the unlock derived (ZIP 333 "Window").
+    pwalletMain->RescanForPqWatchKeys();
 
     int64_t nSleepTime = params[1].get_int64();
     LOCK(cs_nWalletUnlockTime);
