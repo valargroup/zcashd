@@ -1146,6 +1146,24 @@ PrecomputedTransactionData::PrecomputedTransactionData(
 
 PrecomputedTransactionData::PrecomputedTransactionData(
     const CTransaction& txTo,
+    const std::vector<CTxOut>& allPrevOutputs,
+    const std::vector<CTxOut>& pqPrevOutputs) :
+    PrecomputedTransactionData(txTo, allPrevOutputs)
+{
+    if (txTo.IsV7()) {
+        CDataStream sAllPrevOutputs(SER_NETWORK, PROTOCOL_VERSION);
+        sAllPrevOutputs << allPrevOutputs;
+        CDataStream sPqPrevOutputs(SER_NETWORK, PROTOCOL_VERSION);
+        sPqPrevOutputs << pqPrevOutputs;
+        v7Precomputed = v7::precompute(
+            txTo.GetV7().GetTx(),
+            {reinterpret_cast<const uint8_t*>(sAllPrevOutputs.data()), sAllPrevOutputs.size()},
+            {reinterpret_cast<const uint8_t*>(sPqPrevOutputs.data()), sPqPrevOutputs.size()});
+    }
+}
+
+PrecomputedTransactionData::PrecomputedTransactionData(
+    const CTransaction& txTo,
     const unsigned char* allPrevOutputs,
     size_t allPrevOutputsLen) :
     preTx(nullptr, zcash_transaction_precomputed_free)
@@ -1158,6 +1176,12 @@ void PrecomputedTransactionData::SetPrecomputed(
     const unsigned char* allPrevOutputs,
     size_t allPrevOutputsLen)
 {
+    // Each signature of a v7 transaction signs its own ZIP 248 digest, which
+    // `v7Precomputed` holds. It has no ZIP 244 digest.
+    if (txTo.IsV7()) {
+        return;
+    }
+
     bool isOverwinterV3 =
         txTo.fOverwintered &&
         txTo.nVersionGroupId == OVERWINTER_VERSION_GROUP_ID &&
