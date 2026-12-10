@@ -1729,3 +1729,39 @@ TEST_F(NU8Vectors, PairsTableConsensus) {
         EXPECT_EQ(ConsensusReject(*parsed.tx, height), std::nullopt) << height;
     }
 }
+
+// case-107 (tab:lockbox-list): the deposit list is a compactSize count and n entries of a
+// compactSize lockboxId and an 8-byte value (1 + 9n bytes for small IDs). n = 0, 1 (ID 0)
+// and 2 (IDs 0 and 1) decode. Out-of-order IDs, a repeated ID, a zero deposit and a sum
+// above blockSubsidy fail Common's bundle-local checks at decode (v7/coinbase.rs:386-397).
+TEST_F(NU8Vectors, LockboxListTable) {
+    const Bytes valid = CoinbaseTx();
+    auto withDeposits = [&](std::vector<std::pair<uint64_t, uint64_t>> deposits) {
+        Wire w = Wire::Decode(valid);
+        auto c = CoinbaseEffects::Decode(w.Get(EFFECTS, 1).payload);
+        c.deposits = deposits;
+        w.Get(EFFECTS, 1).payload = c.Encode();
+        return std::make_pair(w.Encode(), c.Encode());
+    };
+    for (size_t n : {0, 1, 2}) {
+        std::vector<std::pair<uint64_t, uint64_t>> deposits;
+        for (size_t i = 0; i < n; i++) deposits.emplace_back(i, 1000);
+        auto [tx, payload] = withDeposits(deposits);
+        // blockHeight (4) ‖ blockSubsidy (8) ‖ the list ‖ coinbaseData ‖ nMinerSignals.
+        EXPECT_EQ(payload.size(), 4 + 8 + (1 + 9 * n) + (1 + 94) + 1) << n;
+        ExpectDecodes(tx, "n = " + std::to_string(n));
+    }
+    const uint64_t subsidy = 312500000;
+    ExpectParseError(withDeposits({{1, 1000}, {0, 1000}}).first, "IDs 1 then 0");
+    ExpectParseError(withDeposits({{0, 1000}, {0, 1000}}).first, "ID 0 twice");
+    ExpectParseError(withDeposits({{0, 0}}).first, "zero deposit");
+    ExpectParseError(withDeposits({{0, subsidy}, {1, 1}}).first, "above the subsidy");
+}
+
+// case-107: ID 2 fails UnassignedLockbox, and an ID 1 entry where FDLDF pays nothing
+// fails V7CoinbaseLockboxMismatch ([Zbchk]); both need the lockbox rules.
+TEST_F(NU8Vectors, LockboxListConsensus) {
+    NU8_VECTORS_NEED("coinbase-1");
+    NU8_VECTORS_NEED("pools-1");
+    FAIL() << "coinbase-1, pools-1: mine coinbases with IDs 2 and with ID 1 where FDLDF pays nothing";
+}
