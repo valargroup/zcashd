@@ -3308,10 +3308,19 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
                 strprintf("value in (%s) < value out (%s)", FormatMoney(nValueIn), FormatMoney(nValueOut)));
 
         // Tally transaction fees. The fee of a v7 transaction is its negated fee delta
-        // (ZIP 248 "Value pool deltas"), which Common balances against the other deltas,
+        // (ZIP 248 "ValuePoolDelta"), which Common balances against the other deltas,
         // including a ZIP 233 removal. Zakura's `miner_fee` returns the same
         // (zakura-consensus/src/transaction.rs:843-851).
         CAmount nTxFee = tx.IsV7() ? -tx.GetV7().GetShape().fee_delta : nValueIn - nValueOut;
+        // The fee of a v7 transaction must equal the value it leaves, less a ZIP 233
+        // removal. Common's balance rule (lane rules-1) implies this. The check stays so
+        // that ConnectBlock never pays out a fee that the transaction does not leave.
+        // nValueIn and nValueOut take the shielded values from the bundles and the
+        // transparent values from the spent coins.
+        if (tx.IsV7() && nTxFee != nValueIn - nValueOut + tx.GetV7().GetShape().nsm_delta) {
+            return state.DoS(100, false, REJECT_INVALID, "bad-txns-v7-fee-delta-mismatch", BodyCorruption::Default,
+                strprintf("fee %d, value in %d, value out %d", nTxFee, nValueIn, nValueOut));
+        }
         if (nTxFee < 0)
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-fee-negative");
         nFees += nTxFee;

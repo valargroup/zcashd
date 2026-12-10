@@ -520,6 +520,28 @@ TEST(NU8Coins, InputsBelowOutputs) {
     EXPECT_EQ(fee, 500);
 }
 
+// CheckTxInputs returns the negated fee delta as the fee, so a fee delta that claims more
+// or less than the transaction leaves fails, and ConnectBlock never pays it out.
+TEST(NU8Coins, FeeDeltaMatchesTheValueLeft) {
+    const CTransaction parent = Funding({1000}, {1000});
+    CCoinsViewDummy dummy;
+    CCoinsViewCache view(&dummy);
+    AddCoins(view, parent, HEIGHT);
+    const std::vector<Spent> legacy{{COutPoint(parent.GetHash(), 0), 1000}};
+    const std::vector<Spent> pq{{COutPoint(parent.GetHash(), 1), 1000}};
+
+    for (CAmount claimed : {CAmount(0), CAmount(499), CAmount(501), CAmount(1500)}) {
+        auto builder = V7Builder(legacy, pq, {700}, {800}, 500);
+        builder->set_delta(5, -claimed);
+        EXPECT_EQ(InputsReject(Build(builder), view, SPEND_HEIGHT), "bad-txns-v7-fee-delta-mismatch") << claimed;
+    }
+    auto shielded = V7Builder(legacy, pq, {700}, {}, 500);
+    shielded->set_ironwood(1, -800);
+    CAmount fee = -1;
+    EXPECT_EQ(InputsReject(Build(shielded), view, SPEND_HEIGHT, Regtest(), &fee), std::nullopt);
+    EXPECT_EQ(fee, 500);
+}
+
 // The legacy and PQ inputs of one transaction name each coin at most once.
 TEST(NU8Coins, RepeatedOutpointAcrossInputKindsRejects) {
     const COutPoint a(uint256S("aa"), 0);
