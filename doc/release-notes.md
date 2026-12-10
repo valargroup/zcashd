@@ -99,6 +99,14 @@ Wallet changes from NU8:
   allows revealing recipients, and otherwise refuses the transaction.
 - `z_getaddressforaccount` leaves the Sapling receiver out of new unified
   addresses by default.
+- `z_shieldcoinbase` and other sends to a Sapling-only address fail, because
+  ZIP 219 forbids new Sapling deposits. Pools that shield coinbase to Sapling
+  must switch to Orchard or Ironwood.
+
+RPC changes from NU8:
+
+- A v7 coinbase has an empty `vin`, as in Zakura. Find the coinbase through
+  the new top-level `coinbase` object, not through `vin[0].coinbase`.
 
 Known limits of this release, which a later release addresses:
 
@@ -106,8 +114,10 @@ Known limits of this release, which a later release addresses:
   transactions. `signrawtransaction` refuses v7 transactions.
 - The mempool refuses v7 transactions as non-standard. The node still
   validates them in blocks.
-- `gettxout` and the insight address and spent indexes do not cover PQ
-  outputs.
+- `gettxout` returns null for every PQ output. `getaddressdeltas`,
+  `getaddressmempool` and `getspentinfo` cover transparent outputs only. A
+  node that indexed NU8 blocks under `-insightexplorer` with an older binary
+  needs `-reindex` to index PQ coins.
 - Before NU6.3, `z_shieldcoinbase` to an Orchard-only unified address fails
   with a misleading `AllowRevealedRecipients` error instead of saying that
   Orchard needs NU6.3.
