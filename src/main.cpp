@@ -4515,6 +4515,22 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                 return state.DoS(100, error("%s: %s", __func__, e.what()),
                                  REJECT_INVALID, "bad-txns-input-value-out-of-range");
             }
+            // Each PQ input adds the PQ checks of the script that its coin commits to, or
+            // the checks that its size pays for, whichever is fewer (ZIP 273 "Signature
+            // operation count"). Zakura adds them to the same total
+            // (`zakura-script/src/lib.rs`, `CachedFfiTransaction::p2sh_sigops`).
+            if (tx.IsV7()) {
+                CDataStream sPqPrevOutputs(SER_NETWORK, PROTOCOL_VERSION);
+                sPqPrevOutputs << pqPrevOutputs;
+                try {
+                    nSigOps += v7::pq_sigops(
+                        tx.GetV7().GetTx(),
+                        {reinterpret_cast<const uint8_t*>(sPqPrevOutputs.data()), sPqPrevOutputs.size()});
+                } catch (const rust::Error& e) {
+                    return state.Error(strprintf("%s: PQ sigops of %s: %s",
+                        __func__, tx.GetHash().ToString(), e.what()));
+                }
+            }
             if (nSigOps > MAX_BLOCK_SIGOPS)
                 return state.DoS(100, error("%s: too many sigops", __func__),
                                  REJECT_INVALID, "bad-blk-sigops");
