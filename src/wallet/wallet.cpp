@@ -56,8 +56,11 @@ unsigned int nOrchardActionLimit = DEFAULT_ORCHARD_ACTION_LIMIT;
 const char * DEFAULT_WALLET_DAT = "wallet.dat";
 
 std::set<ReceiverType> CWallet::DefaultReceiverTypes(int nHeight) {
-    // For now, just ignore the height information because the default
-    // is always the same.
+    // ZIP 219: from NU8 a wallet SHOULD NOT create new Unified Addresses with a Sapling
+    // receiver, because NU8 closes the Sapling pool to deposits.
+    if (Params().GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU8)) {
+        return {ReceiverType::P2PKH, ReceiverType::Orchard};
+    }
     return {ReceiverType::P2PKH, ReceiverType::Sapling, ReceiverType::Orchard};
 }
 
@@ -931,9 +934,13 @@ std::pair<PaymentAddress, RecipientType> CWallet::GetPaymentAddressForRecipient(
                 if (j.has_value()) {
                     // external addresses correspond to UAs.
                     if (j.value().second) {
+                        // The address held this Sapling receiver, even where the default
+                        // receiver types no longer include Sapling (NU8, ZIP 219).
+                        auto receiverTypes = CWallet::DefaultReceiverTypes(nHeight);
+                        receiverTypes.insert(ReceiverType::Sapling);
                         // std::get is safe here because we know we have a valid Sapling diversifier index
                         auto defaultUA = std::get<std::pair<UnifiedAddress, diversifier_index_t>>(
-                                ufvk->Address(j.value().first, CWallet::DefaultReceiverTypes(nHeight)));
+                                ufvk->Address(j.value().first, receiverTypes));
                         return std::make_pair(PaymentAddress{defaultUA.first}, RecipientType::WalletExternalAddress);
                     } else {
                         return std::make_pair(PaymentAddress{addr}, RecipientType::WalletInternalAddress);
