@@ -866,3 +866,19 @@ TEST_F(NU8Vectors, HeaderTable) {
     ExpectParseError(withHeader(V7_HEADER, 0x8787A321), "(d)", "Unknown transaction format");
     ExpectParseError(withHeader(0x80000008, V7_VERSION_GROUP_ID), "(e)", "Unknown transaction format");
 }
+
+// case-10 (tab:expiry): expiry heights 0, 1 and 499,999,999 decode, and 500,000,000 is
+// invalid. Zakura's native decoder accepts 500,000,000 and consensus then rejects it with
+// ExpiryHeightOutOfRange through Common (F1 known difference, cases.md case-10). The class
+// differs: zcashd-compat decodes through Common, which rejects it at decode.
+TEST_F(NU8Vectors, ExpiryTable) {
+    const Bytes valid = LegacyTx();
+    for (uint32_t expiry : {0u, 1u, 499999999u}) {
+        Wire w = Wire::Decode(valid);
+        w.expiryHeight = expiry;
+        ExpectDecodes(w.Encode(), "expiry " + std::to_string(expiry));
+    }
+    Wire w = Wire::Decode(valid);
+    w.expiryHeight = 500000000;
+    ExpectParseError(w.Encode(), "expiry 500000000", "expiry height is out of range");
+}
