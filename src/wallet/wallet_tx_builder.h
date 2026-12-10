@@ -102,6 +102,12 @@ public:
             [&](const libzcash::OrchardRawAddress& addr) {
                 orchard_outputs_total += payment.amount;
                 recipientPools.insert(OutputPool::Orchard);
+            },
+            // ZIP 316 counts a PQ receiver as transparent: a payment to it reveals the
+            // recipient and the amount.
+            [&](const libzcash::PqTransparentReceiver& addr) {
+                t_outputs_total += payment.amount;
+                recipientPools.insert(OutputPool::Transparent);
             }
         });
         payments.push_back(payment);
@@ -247,6 +253,8 @@ enum class AddressResolutionError {
     //! Requested `PrivacyPolicy` doesn’t include `AllowRevealedAmounts`, but we are trying to pay a
     //! UA where we don’t have enough funds in any single pool that it has a receiver for
     RevealingReceiverAmountsNotAllowed,
+    //! The recipient Unified Address carries an Address Expiry Height or Time
+    ExpiringAddressNotSupported,
 };
 
 /// Phantom change is change that appears to exist until we add the output for it, at which point it

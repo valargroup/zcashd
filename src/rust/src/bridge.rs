@@ -39,11 +39,13 @@ use crate::{
         test_only_replace_sapling_output_parts, test_only_v7_builder, test_only_v7_mutate,
         test_only_v7_pq_commitment, test_only_v7_pq_commitment_to, test_only_v7_pq_public_key,
         test_only_v7_pq_seed, test_only_v7_pq_sign, test_only_v7_pq_signing_context,
-        test_only_v7_pq_verify, test_only_v7_set_script_sig, V7TestBuilder,
+        test_only_v7_pq_verify, test_only_v7_set_script_sig, test_only_wallet_pq_sign,
+        V7TestBuilder,
     },
     v7_ffi::{
         test_only_v7_signature_digests, v7_parse, v7_pq_sigops, v7_precompute, Precomputed, Tx,
     },
+    wallet_pq_keys::{derive_pq_key, pq_single_key_commitment},
     wallet_scanner::{init_batch_scanner, BatchResult, BatchScanner},
 };
 
@@ -661,6 +663,15 @@ pub(crate) mod ffi {
         fn test_only_v7_pq_signing_context() -> Vec<u8>;
         #[cxx_name = "pq_commitment_to"]
         fn test_only_v7_pq_commitment_to(body: &[u8]) -> [u8; 32];
+        #[cxx_name = "wallet_pq_sign"]
+        fn test_only_wallet_pq_sign(
+            network: &str,
+            seed: &[u8],
+            account: u32,
+            index: u32,
+            mode: u8,
+            message: &[u8],
+        ) -> Result<Vec<u8>>;
 
         fn set_header(self: &mut V7TestBuilder, consensus_branch_id: u32, expiry_height: u32);
         fn set_lock_time(self: &mut V7TestBuilder, lock_time: u32);
@@ -818,5 +829,33 @@ pub(crate) mod ffi {
         ) -> Box<BatchResult>;
 
         fn get_sapling(self: &BatchResult) -> Vec<SaplingDecryptionResult>;
+    }
+
+    /// A ZIP 333 post-quantum key: its Bonsai public key and its single-key body. The
+    /// secrets stay in Rust.
+    #[namespace = "wallet_pq"]
+    struct PqDerivedKey {
+        public_key: [u8; 40],
+        body: Vec<u8>,
+    }
+
+    #[namespace = "wallet_pq"]
+    extern "Rust" {
+        /// Derives the ZIP 333 key at `333' / coin_type' / account' / scope' /
+        /// index'[1, mode]`. `network` is "main", "test" or "regtest". Refuses Mainnet,
+        /// scope 1, an index or account at or above 2^31, a mode other than 0 or 1, and a
+        /// seed outside 32 to 252 bytes.
+        fn derive_pq_key(
+            network: &str,
+            seed: &[u8],
+            account: u32,
+            scope: u32,
+            index: u32,
+            mode: u8,
+        ) -> Result<PqDerivedKey>;
+
+        /// Returns the commitment of `body` if it is the single-key body of `public_key`
+        /// and `zcash_script::pq::check_body` accepts it.
+        fn pq_single_key_commitment(public_key: &[u8], body: &[u8]) -> Result<[u8; 32]>;
     }
 }
