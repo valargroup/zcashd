@@ -3098,12 +3098,14 @@ void static InvalidBlockFound(CBlockIndex *pindex, const CValidationState &state
 
 void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo &txundo, int nHeight)
 {
-    // mark inputs spent
+    // mark inputs spent: the legacy inputs, then the PQ inputs of a v7 transaction, which
+    // spend from the same coin set (ZIP 273 "Outpoints and coin kinds")
     if (!tx.IsCoinBase()) {
-        txundo.vprevout.reserve(tx.vin.size());
-        for (const CTxIn &txin : tx.vin) {
-            CCoinsModifier coins = inputs.ModifyCoins(txin.prevout.hash);
-            unsigned nPos = txin.prevout.n;
+        const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
+        txundo.vprevout.reserve(tx.vin.size() + pqPrevouts.size());
+        auto spend = [&](const COutPoint& prevout) {
+            CCoinsModifier coins = inputs.ModifyCoins(prevout.hash);
+            unsigned nPos = prevout.n;
 
             if (nPos >= coins->vout.size() || coins->vout[nPos].IsNull())
                 assert(false);
@@ -3115,7 +3117,14 @@ void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo &txund
                 undo.nHeight = coins->nHeight;
                 undo.fCoinBase = coins->fCoinBase;
                 undo.nVersion = coins->nVersion;
+                undo.nLegacyOutputs = coins->nLegacyOutputs;
             }
+        };
+        for (const CTxIn &txin : tx.vin) {
+            spend(txin.prevout);
+        }
+        for (const COutPoint &prevout : pqPrevouts) {
+            spend(prevout);
         }
     }
 
@@ -3405,6 +3414,7 @@ static bool ApplyTxInUndo(const CTxInUndo& undo, CCoinsViewCache& view, const CO
         coins->fCoinBase = undo.fCoinBase;
         coins->nHeight = undo.nHeight;
         coins->nVersion = undo.nVersion;
+        coins->nLegacyOutputs = undo.nLegacyOutputs;
     } else {
         if (coins->IsPruned())
             fClean = fClean && error("%s: undo data adding output to missing transaction", __func__);
@@ -3508,9 +3518,16 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
         // restore inputs
         if (i > 0) { // not coinbases
             const CTxUndo &txundo = blockUndo.vtxundo[i-1];
-            if (txundo.vprevout.size() != tx.vin.size()) {
+            const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
+            if (txundo.vprevout.size() != tx.vin.size() + pqPrevouts.size()) {
                 error("DisconnectBlock(): transaction and undo data inconsistent");
                 return DISCONNECT_FAILED;
+            }
+            // The undo data lists the legacy inputs, then the PQ inputs, so restore the PQ
+            // inputs first. The insight indexes hold no PQ coins (lane rpc-1 adds them).
+            for (unsigned int j = pqPrevouts.size(); j-- > 0;) {
+                if (!ApplyTxInUndo(txundo.vprevout[tx.vin.size() + j], view, pqPrevouts[j]))
+                    fClean = false;
             }
             for (unsigned int j = tx.vin.size(); j-- > 0;) {
                 const COutPoint &out = tx.vin[j].prevout;
