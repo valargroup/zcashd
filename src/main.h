@@ -427,12 +427,13 @@ unsigned int GetP2SHSigOpCount(const CTransaction& tx, const CCoinsViewCache& ma
 /**
  * Check whether all inputs of this transaction are valid (no double spends, scripts & sigs, amounts)
  * This does not modify the UTXO set. If pvChecks is not NULL, script checks are pushed onto it
- * instead of being performed inline.
+ * instead of being performed inline. If pTxFee is not NULL and tx is not a coinbase, sets it
+ * to the fee that Consensus::CheckTxInputs returns.
  */
 bool ContextualCheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsViewCache &view, bool fScriptChecks,
                            unsigned int flags, bool cacheStore, PrecomputedTransactionData& txdata,
                            const Consensus::Params& consensusParams, uint32_t consensusBranchId,
-                           std::vector<CScriptCheck> *pvChecks = NULL);
+                           std::vector<CScriptCheck> *pvChecks = NULL, CAmount* pTxFee = NULL);
 
 /**
  * Check whether all shielded inputs of this transaction are valid.
@@ -514,11 +515,14 @@ bool CheckTxShieldedInputs(
     int dosLevel);
 
 /**
- * Check whether all inputs of this transaction are valid (no double spends and amounts)
+ * Check whether all inputs of this transaction are valid (no double spends, coin kinds,
+ * coinbase maturity and shielding, amounts, and the transparent delta of a v7 transaction).
  * This does not modify the UTXO set. This does not check scripts and sigs.
+ * If pTxFee is not NULL, sets it to the transaction's fee: the negated fee delta of a v7
+ * transaction, and the value in less the value out otherwise.
  * Preconditions: tx.IsCoinBase() is false.
  */
-bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, const Consensus::Params& consensusParams);
+bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, const Consensus::Params& consensusParams, CAmount* pTxFee = nullptr);
 
 } // namespace Consensus
 

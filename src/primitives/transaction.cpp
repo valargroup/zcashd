@@ -326,6 +326,47 @@ CTransaction& CTransaction::operator=(const CTransaction &tx) {
     return *this;
 }
 
+std::vector<COutPoint> CTransaction::GetPqPrevouts() const
+{
+    std::vector<COutPoint> prevouts;
+    if (v7Data) {
+        const auto& inputs = v7Data->GetShape().pq_inputs;
+        prevouts.reserve(inputs.size());
+        for (const auto& input : inputs) {
+            prevouts.emplace_back(uint256::FromRawBytes(input.prevout_hash), input.prevout_n);
+        }
+    }
+    return prevouts;
+}
+
+std::vector<COutPoint> CTransaction::GetAllPrevouts() const
+{
+    std::vector<COutPoint> prevouts;
+    prevouts.reserve(vin.size() + (v7Data ? v7Data->GetShape().pq_inputs.size() : 0));
+    for (const CTxIn& txin : vin) {
+        prevouts.push_back(txin.prevout);
+    }
+    if (v7Data) {
+        for (const auto& input : v7Data->GetShape().pq_inputs) {
+            prevouts.emplace_back(uint256::FromRawBytes(input.prevout_hash), input.prevout_n);
+        }
+    }
+    return prevouts;
+}
+
+std::vector<CTxOut> CTransaction::GetPqOutputs() const
+{
+    std::vector<CTxOut> outputs;
+    if (v7Data) {
+        const auto& pqOutputs = v7Data->GetShape().pq_outputs;
+        outputs.reserve(pqOutputs.size());
+        for (const auto& output : pqOutputs) {
+            outputs.emplace_back(output.value, CScript(output.script.begin(), output.script.end()));
+        }
+    }
+    return outputs;
+}
+
 CAmount CTransaction::GetValueOut() const
 {
     CAmount nValueOut = 0;
@@ -336,6 +377,18 @@ CAmount CTransaction::GetValueOut() const
         nValueOut += out.nValue;
         if (!MoneyRange(nValueOut)) {
             throw std::runtime_error("CTransaction::GetValueOut(): nValueOut out of range");
+        }
+    }
+    // PQ outputs are transparent outputs too (ZIP 273 "Value pool delta").
+    if (v7Data) {
+        for (const auto& out : v7Data->GetShape().pq_outputs) {
+            if (!MoneyRange(out.value)) {
+                throw std::runtime_error("CTransaction::GetValueOut(): PQ output value out of range");
+            }
+            nValueOut += out.value;
+            if (!MoneyRange(nValueOut)) {
+                throw std::runtime_error("CTransaction::GetValueOut(): nValueOut out of range");
+            }
         }
     }
 
