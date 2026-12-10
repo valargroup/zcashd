@@ -2805,16 +2805,19 @@ UniValue z_listunspent(const UniValue& params, bool fHelp)
             "[                             (array of json object)\n"
             "  {\n"
             "    \"txid\" : \"txid\",                   (string) the transaction id \n"
-            "    \"pool\" : \"sprout|sapling|orchard|ironwood\",   (string) The shielded value pool\n"
+            "    \"pool\" : \"sprout|sapling|orchard|ironwood|pq\",   (string) The shielded value pool, or \"pq\" for a\n"
+            "                                       post-quantum (PQ) transparent coin (ZIP 273)\n"
             "    \"jsindex\" (sprout) : n,            (numeric) the joinsplit index\n"
             "    \"jsoutindex\" (sprout) : n,         (numeric) the output index of the joinsplit\n"
-            "    \"outindex\" (sapling, orchard, ironwood) : n, (numeric) the Sapling output or Orchard action index\n"
+            "    \"outindex\" (sapling, orchard, ironwood, pq) : n, (numeric) the Sapling output or Orchard action index;\n"
+            "                                       for a PQ coin, the outpoint index n + j, where n is the number of\n"
+            "                                       legacy outputs and j the index of the PQ output\n"
             "    \"confirmations\" : n,               (numeric) the number of confirmations\n"
             "    \"spendable\" : true|false,          (boolean) true if note can be spent by wallet, false if address is watchonly\n"
             "    \"account\" : n,                     (numeric, optional) the unified account ID, if applicable\n"
             "    \"address\" : \"address\",             (string, optional) the shielded address, omitted if this note was sent to an internal receiver\n"
             "    \"amount\": xxxxx,                   (numeric) the amount of value in the note\n"
-            "    \"memo\": \"hexmemo\",                 (string) hexadecimal string representation of memo field\n"
+            "    \"memo\": \"hexmemo\",                 (string) hexadecimal string representation of memo field; absent for a PQ coin\n"
             "    \"memoStr\": \"memo\",                 (string, optional) UTF-8 string representation of memo field (if it contains valid UTF-8).\n"
             "    \"change\": true|false,              (boolean) true if the address that received the note is also one of the sending addresses\n"
             "  }\n"
@@ -2849,6 +2852,8 @@ UniValue z_listunspent(const UniValue& params, bool fHelp)
     LOCK2(cs_main, pwalletMain->cs_wallet);
 
     std::optional<NoteFilter> noteFilter = std::nullopt;
+    // An address filter selects a PQ coin by the PQ receiver of a Unified Address.
+    std::optional<std::set<libzcash::PqTransparentReceiver>> pqFilter = std::nullopt;
     std::set<std::pair<libzcash::SproutPaymentAddress, uint256>> sproutNullifiers;
     std::set<std::pair<libzcash::SaplingPaymentAddress, libzcash::nullifier_t>> saplingNullifiers;
 
@@ -2876,6 +2881,13 @@ UniValue z_listunspent(const UniValue& params, bool fHelp)
         }
 
         noteFilter = NoteFilter::ForPaymentAddresses(sourceAddrs);
+        pqFilter.emplace();
+        for (const auto& addr : sourceAddrs) {
+            auto ua = std::get_if<libzcash::UnifiedAddress>(&addr);
+            if (ua != nullptr && ua->GetPqReceiver().has_value()) {
+                pqFilter->insert(ua->GetPqReceiver().value());
+            }
+        }
         sproutNullifiers = pwalletMain->GetSproutNullifiers(noteFilter.value().GetSproutAddresses());
         saplingNullifiers = pwalletMain->GetSaplingNullifiers(noteFilter.value().GetSaplingAddresses());
 
@@ -2978,6 +2990,35 @@ UniValue z_listunspent(const UniValue& params, bool fHelp)
         if (haveSpendingKey) {
             obj.pushKV("change", isInternal);
         }
+        results.push_back(obj);
+    }
+
+    // PQ coins (ZIP 273). The wallet holds the key of each, so they are always spendable.
+    for (const auto& coin : pwalletMain->GetUnspentPqCoins(asOfHeight, nMinDepth, nMaxDepth)) {
+        libzcash::PqTransparentReceiver receiver(coin.scheme, coin.commitment);
+        if (pqFilter.has_value() && pqFilter->count(receiver) == 0) continue;
+
+        UniValue obj(UniValue::VOBJ);
+        obj.pushKV("txid", coin.outpoint.hash.ToString());
+        obj.pushKV("pool", "pq");
+        obj.pushKV("outindex", (int)coin.outpoint.n);
+        obj.pushKV("confirmations", coin.depth);
+        obj.pushKV("spendable", true);
+        obj.pushKV("account", (uint64_t) coin.origin.account);
+        auto addr = pwalletMain->GetPaymentAddressForRecipient(coin.outpoint.hash, receiver);
+        obj.pushKV("address", keyIO.EncodePaymentAddress(addr.first));
+        obj.pushKV("amount", ValueFromAmount(coin.value));
+        // As for a Sapling note, a coin is change if its transaction spends a PQ coin of
+        // the same key.
+        bool change = false;
+        for (const COutPoint& prevout : coin.wtx->GetPqPrevouts()) {
+            auto spent = pwalletMain->GetPqCoin(prevout);
+            if (spent.has_value() && spent.value().second == coin.origin) {
+                change = true;
+                break;
+            }
+        }
+        obj.pushKV("change", change);
         results.push_back(obj);
     }
 
