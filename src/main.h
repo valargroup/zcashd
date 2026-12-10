@@ -549,8 +549,8 @@ bool IsFinalTx(const CTransaction &tx, int nBlockHeight, int64_t nBlockTime);
 bool IsExpiredTx(const CTransaction &tx, int nBlockHeight);
 
 /**
- * Check if transaction is expiring soon.  If yes, not propagating the transaction
- * can help DoS mitigation.  This is not consensus critical.
+ * Check if transaction is expiring soon. The wallet reports such a transaction as
+ * "expiringsoon". The mempool still accepts and relays it, as Zakura does.
  */
 bool IsExpiringSoonTx(const CTransaction &tx, int nNextBlockHeight);
 

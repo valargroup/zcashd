@@ -2452,12 +2452,9 @@ static bool AcceptToMemoryPoolUnguarded(
         return false;
     }
 
-    // DoS mitigation: reject transactions expiring soon
-    // Note that if a valid transaction belonging to the wallet is in the mempool and the node is shutdown,
-    // upon restart, CWalletTx::AcceptToMemoryPool() will be invoked which might result in rejection.
-    if (IsExpiringSoonTx(tx, nextBlockHeight)) {
-        return state.DoS(0, error("AcceptToMemoryPool(): transaction is expiring soon"), REJECT_INVALID, "tx-expiring-soon");
-    }
+    // The mempool accepts a transaction that expires within TX_EXPIRING_SOON_THRESHOLD
+    // blocks, and relays it, as Zakura does (decision D-14). removeExpired drops it once
+    // the tip passes its expiry height.
 
     // Coinbase is only valid in a block, not as a loose transaction
     if (tx.IsCoinBase())
@@ -9362,8 +9359,7 @@ void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParam
                 bool push = false;
                 auto mi = mapRelay.find(inv.hash);
                 if (mi != mapRelay.end() &&
-                    mi->second.branchId == nextBranchId && mi->second.branchId == relayBranchId &&
-                    !IsExpiringSoonTx(*mi->second.tx, currentHeight + 1)) {
+                    mi->second.branchId == nextBranchId && mi->second.branchId == relayBranchId) {
                     const CTransaction& relayedTx = *mi->second.tx;
                     // ZIP 239: MSG_TX should be used if and only if the tx is v4 or earlier.
                     if ((relayedTx.nVersion <= 4) != (inv.type == MSG_TX)) {
@@ -9385,7 +9381,7 @@ void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParam
                     auto txinfo = mempool.info(inv.hash);
                     // To protect privacy, do not answer getdata using the mempool when
                     // that TX couldn't have been INVed in reply to a MEMPOOL request.
-                    if (txinfo.tx && txinfo.nTime <= pfrom->timeLastMempoolReq && !IsExpiringSoonTx(*txinfo.tx, currentHeight + 1)) {
+                    if (txinfo.tx && txinfo.nTime <= pfrom->timeLastMempoolReq) {
                         // ZIP 239: MSG_TX should be used if and only if the tx is v4 or earlier.
                         if ((txinfo.tx->nVersion <= 4) != (inv.type == MSG_TX)) {
                             Misbehaving(pfrom->GetId(), 100);
@@ -10796,7 +10792,6 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
                     // NU5 activates, at which point we will only be connected to peers
                     // that understand MSG_WTX.
                     if (inv.type == MSG_WTX) assert(pto->nVersion >= CINV_WTX_VERSION);
-                    if (IsExpiringSoonTx(*txinfo.tx, currentHeight + 1)) continue;
                     if (pto->pfilter) {
                         if (!pto->pfilter->IsRelevantAndUpdate(*txinfo.tx)) continue;
                     }
@@ -10848,7 +10843,6 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
                     // NU5 activates, at which point we will only be connected to peers
                     // that understand MSG_WTX.
                     if (inv.type == MSG_WTX) assert(pto->nVersion >= CINV_WTX_VERSION);
-                    if (IsExpiringSoonTx(*txinfo.tx, currentHeight + 1)) continue;
                     if (pto->pfilter && !pto->pfilter->IsRelevantAndUpdate(*txinfo.tx)) continue;
                     // Send
                     vInv.push_back(inv);
@@ -11052,9 +11046,8 @@ CMutableTransaction CreateNewContextualCMutableTransaction(
             throw std::runtime_error("CreateNewContextualCMutableTransaction: invalid expiry height");
         }
 
-        // NOTE: If the expiry height crosses into an incompatible consensus epoch, and it is changed to the last block
-        // of the current epoch, the transaction will be rejected if it falls within the expiring soon threshold of
-        // TX_EXPIRING_SOON_THRESHOLD (3) blocks (for DoS mitigation) based on the current height.
+        // NOTE: If the expiry height crosses into an incompatible consensus epoch, it is changed to the last block
+        // of the current epoch.
         auto nextActivationHeight = NextActivationHeight(nHeight, consensusParams);
         if (nextActivationHeight) {
             mtx.nExpiryHeight = std::min(mtx.nExpiryHeight, static_cast<uint32_t>(nextActivationHeight.value()) - 1);
