@@ -5114,13 +5114,18 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
             [](const CKeyID &) { return true; },
             [](const CScriptID &) { return true; },
             [&](const UnifiedAddress &ua) {
-                // A PQ receiver is transparent (ZIP 316), so a send to one never selects
-                // coinbase coins.
-                if (ua.GetPqReceiver().has_value()) {
-                    return true;
-                }
                 auto preferredRecipient =
                     ua.GetPreferredRecipientAddress(chainparams.GetConsensus(), nextBlockHeight);
+                // From NU8 the wallet pays a Bonsai PQ receiver unless an Orchard receiver
+                // comes first. A PQ receiver is transparent (ZIP 316), so a send to one never
+                // selects coinbase coins.
+                auto pq = ua.GetPqReceiver();
+                if (pq.has_value() && pq->scheme == PQ_SCHEME_BONSAI
+                    && chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU8)
+                    && !(preferredRecipient.has_value()
+                         && std::holds_alternative<libzcash::OrchardRawAddress>(preferredRecipient.value()))) {
+                    return true;
+                }
                 return preferredRecipient.has_value()
                         && examine(preferredRecipient.value(), match {
                             [](const CKeyID &) { return true; },

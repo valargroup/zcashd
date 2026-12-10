@@ -166,6 +166,27 @@ static bool BranchFromNU8(uint32_t consensusBranchId)
 }
 
 /**
+ * Returns true if the v7 builder can spend every input of `spendable`: no Sprout, Orchard
+ * or Ironwood notes, and only P2PKH coins of compressed keys (iw4-3).
+ */
+static bool V7CanSpend(const CWallet& wallet, const SpendableInputs& spendable)
+{
+    if (!spendable.sproutNoteEntries.empty() || !spendable.orchardNoteMetadata.empty()) {
+        return false;
+    }
+    for (const auto& out : spendable.utxos) {
+        CTxDestination dest;
+        if (!ExtractDestination(out.tx->vout[out.i].scriptPubKey, dest)) return false;
+        const CKeyID* keyId = std::get_if<CKeyID>(&dest);
+        CPubKey pubKey;
+        if (keyId == nullptr || !wallet.GetPubKey(*keyId, pubKey) || !pubKey.IsCompressed()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
  * `avoidSapling` is set from NU8 when the inputs can include non-Sapling inputs. ZIP 219
  * then forbids a Sapling output, so a Unified Address resolves to its PQ or transparent
  * receiver when the strategy reveals recipients.
@@ -175,6 +196,10 @@ static bool BranchFromNU8(uint32_t consensusBranchId)
  * (wallet-libraries `from_payment_address`). The wallet refuses a PQ receiver of an unknown
  * scheme when the address has no legacy transparent receiver, and a PQ payment below the
  * PQ dust limit (wd-12).
+ *
+ * `v7Spendable` is false when the inputs include coins that the v7 builder cannot spend.
+ * The address then resolves to its legacy transparent receiver, if it has one, so that a
+ * send that worked before NU8 still builds.
  */
 static tl::expected<ResolvedPayment, InputSelectionError>
 ResolvePayment(
@@ -186,7 +211,8 @@ ResolvePayment(
         CAmount& maxOrchardAvailable,
         uint32_t& orchardOutputs,
         bool avoidSapling = false,
-        bool pqActive = false)
+        bool pqActive = false,
+        bool v7Spendable = true)
 {
     return examine(payment.GetAddress(), match {
         [&](const CKeyID& p2pkh) -> tl::expected<ResolvedPayment, InputSelectionError> {
@@ -265,7 +291,7 @@ ResolvePayment(
                             return tl::make_unexpected(PqSendError::UnknownScheme);
                         }
                     }
-                    if (pqPayable) {
+                    if (pqPayable && (v7Spendable || !legacyTransparent)) {
                         if (payment.GetAmount() < PQ_WALLET_DUST_LIMIT) {
                             return tl::make_unexpected(PqSendError::PaymentBelowDust);
                         }
@@ -349,6 +375,7 @@ ResolveNetPayment(
     // A net payment keeps its Sapling receiver; ZIP 219 refusals come from PrepareTransaction.
     const bool avoidSapling = false;
     const bool pqActive = BranchFromNU8(consensusBranchId);
+    const bool v7Spendable = V7CanSpend(wallet, spendable);
 
     // We initially resolve the payment with `MINIMUM_FEE` so that we can use the payment to
     // calculate the actual fee.
@@ -368,7 +395,8 @@ ResolveNetPayment(
                     tempMaxOrchard,
                     orchardOutputs,
                     avoidSapling,
-                    pqActive)
+                    pqActive,
+                    v7Spendable)
                 .and_then([&](const auto& rpayment) {
                     auto finalFee = fee.value_or(CalcZIP317Fee(wallet, spendable, {rpayment}, std::nullopt, consensusBranchId));
                     return ValidateAmount(spendable, finalFee)
@@ -382,7 +410,8 @@ ResolveNetPayment(
                                     maxOrchardAvailable,
                                     orchardOutputs,
                                     avoidSapling,
-                                    pqActive)
+                                    pqActive,
+                                    v7Spendable)
                                 .map([&](const auto& actualPayment) {
                                     return std::make_pair(actualPayment, finalFee);
                                 });
@@ -1173,11 +1202,12 @@ WalletTxBuilder::ResolveInputsAndPayments(
     std::vector<ResolvedPayment> resolvedPayments;
     std::optional<AddressResolutionError> resolutionError;
     const bool avoidSapling = BranchFromNU8(consensusBranchId) && spendable.HasNonSaplingInputs();
+    const bool v7Spendable = V7CanSpend(wallet, spendable);
     for (const auto& payment : payments) {
         auto res = ResolvePayment(
                 payment, orchardCompatible, allowOrchard, strategy,
                 maxSaplingAvailable, maxOrchardAvailable, orchardOutputs, avoidSapling,
-                BranchFromNU8(consensusBranchId));
+                BranchFromNU8(consensusBranchId), v7Spendable);
         (void)res.map([&](const ResolvedPayment& rpayment) { resolvedPayments.emplace_back(rpayment); });
         if (!res.has_value()) {
             return tl::make_unexpected(res.error());
