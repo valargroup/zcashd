@@ -332,7 +332,7 @@ mod tests {
     };
 
     use super::{parse_after_header, stub, Precomputed, Tx, V7_HEADER};
-    use crate::ffi_guard::{test_only_arm_panic, test_only_disarm_panic, PANIC_PREFIX};
+    use crate::ffi_guard::{ArmedPanicGuard, PANIC_PREFIX};
 
     /// A v7 transaction with one legacy input and one legacy output, and its encoding.
     fn legacy_v7() -> (Tx, Vec<u8>) {
@@ -423,9 +423,8 @@ mod tests {
 
     #[test]
     fn stubs_run_under_the_guard() {
-        test_only_arm_panic("v7::test_stub");
+        let _armed = ArmedPanicGuard::arm("v7::test_stub");
         let err = stub::<()>("v7::test_stub").unwrap_err();
-        test_only_disarm_panic();
         assert!(err.starts_with(PANIC_PREFIX));
     }
 }

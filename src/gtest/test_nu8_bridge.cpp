@@ -1,9 +1,17 @@
 #include <gtest/gtest.h>
 
+#include "chainparams.h"
 #include "consensus/upgrades.h"
 #include "consensus/validation.h"
+#include "key.h"
+#include "keystore.h"
 #include "primitives/transaction.h"
+#include "rust/ed25519.h"
+#include "rust/equihash.h"
 #include "rust/history.h"
+#include "rust/sprout.h"
+#include "script/interpreter.h"
+#include "script/sign.h"
 #include "streams.h"
 #include "streams_rust.h"
 #include "util/test.h"
@@ -37,14 +45,19 @@ public:
 void ExpectPanicError(const char* entry, const std::function<void()>& call)
 {
     ArmedPanic armed(entry);
+    const std::string expected = std::string(RUST_PANIC_PREFIX) + entry;
     try {
         call();
         ADD_FAILURE() << entry << " returned without an error";
-    } catch (const std::exception& e) {
-        // Deserialization rethrows a bundle parse error as std::ios_base::failure, with
-        // the Rust message inside.
+    } catch (const RustPanicError& e) {
         const std::string what = e.what();
-        EXPECT_NE(what.find(std::string(RUST_PANIC_PREFIX) + entry), std::string::npos) << what;
+        EXPECT_NE(what.find(expected), std::string::npos) << what;
+    } catch (const rust::Error& e) {
+        EXPECT_TRUE(IsRustPanic(e)) << e.what();
+        const std::string what = e.what();
+        EXPECT_NE(what.find(expected), std::string::npos) << what;
+    } catch (const std::exception& e) {
+        ADD_FAILURE() << entry << " threw non-panic exception type: " << e.what();
     }
 }
 
@@ -98,10 +111,44 @@ TEST(NU8Bridge, PanicBecomesAStateError) {
     });
     ExpectPanicError("mmr::remove", [&] { mmr::remove(NU8_BRANCH_ID, 1, {}, {}, 0); });
 
-    // Transaction digests, from every CTransaction construction.
+    // Transaction digests, precomputation, and ZIP 244 sighashes.
     ExpectPanicError("zcash_transaction_digests", [&] { CTransaction tx(EmptyV5()); });
+    {
+        CBasicKeyStore keystore;
+        const CKey key = CKey::TestOnlyRandomKey(true);
+        keystore.AddKey(key);
+        const CScript scriptPubKey = CScript() << ToByteVector(key.GetPubKey()) << OP_CHECKSIG;
+        const CTxOut prevOut(50000, scriptPubKey);
 
-    // Sapling and Orchard bundle parsing, reached from transaction deserialization.
+        CMutableTransaction mtx = EmptyV5();
+        mtx.vin.emplace_back(COutPoint(uint256S("01"), 0));
+        mtx.vout.emplace_back(40000, scriptPubKey);
+        {
+            const PrecomputedTransactionData unsignedData(mtx, {prevOut});
+            ASSERT_TRUE(SignSignature(
+                keystore, scriptPubKey, mtx, unsignedData, 0, prevOut.nValue,
+                SIGHASH_ALL, NU8_BRANCH_ID));
+        }
+        const CTransaction signedTx(mtx);
+
+        ExpectPanicError("zcash_transaction_precomputed_init", [&] {
+            PrecomputedTransactionData txdata(signedTx, {prevOut});
+        });
+
+        const PrecomputedTransactionData txdata(signedTx, {prevOut});
+        ExpectPanicError("zcash_transaction_zip244_signature_digest", [&] {
+            SignatureHash(scriptPubKey, signedTx, 0, SIGHASH_ALL, prevOut.nValue, NU8_BRANCH_ID, txdata);
+        });
+        ExpectPanicError("zcash_transaction_zip244_signature_digest", [&] {
+            ScriptError err = SCRIPT_ERR_UNKNOWN_ERROR;
+            VerifyScript(
+                signedTx.vin[0].scriptSig, scriptPubKey, MANDATORY_SCRIPT_VERIFY_FLAGS,
+                TransactionSignatureChecker(&signedTx, txdata, 0, prevOut.nValue),
+                NU8_BRANCH_ID, &err);
+        });
+    }
+
+    // Sapling and Orchard bundle parsing and serialization, preserving RustPanicError.
     const CMutableTransaction v5 = EmptyV5();
     const CMutableTransaction v4 = EmptyV4();
     ExpectPanicError("sapling::parse_v5_bundle", [&] { Reparse(v5); });
@@ -109,6 +156,49 @@ TEST(NU8Bridge, PanicBecomesAStateError) {
     ExpectPanicError("sapling::parse_v4_components", [&] { Reparse(v4); });
     ExpectPanicError("sapling::parse_v4_spend", [&] { sapling::parse_v4_spend({}); });
     ExpectPanicError("sapling::parse_v4_output", [&] { sapling::parse_v4_output({}); });
+    ExpectPanicError("sapling::finish_bundle_assembly", [&] {
+        sapling::finish_bundle_assembly(sapling::new_bundle_assembler(), {});
+    });
+    ExpectPanicError("sapling::serialize_v5", [&] {
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << v5;
+    });
+    ExpectPanicError("orchard_bundle::serialize", [&] {
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << v5;
+    });
+    ExpectPanicError("sapling::serialize_v4_components", [&] {
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << v4;
+    });
+
+    // Consensus validation entry points.
+    ExpectPanicError("orchard_bundle::validate_action_encodings", [&] {
+        orchard_bundle::none()->validate_action_encodings();
+    });
+    ExpectPanicError("orchard_bundle::coinbase_outputs_are_valid", [&] {
+        orchard_bundle::none()->coinbase_outputs_are_valid();
+    });
+    ExpectPanicError("merkle_frontier::Orchard::append_bundle", [&] {
+        merkle_frontier::new_orchard()->append_bundle(*orchard_bundle::none());
+    });
+    ExpectPanicError("wallet::try_sapling_output_recovery", [&] {
+        wallet::try_sapling_output_recovery(
+            *Params(CBaseChainParams::MAIN).RustNetwork(), 0, {}, {});
+    });
+    ExpectPanicError("equihash::is_valid", [&] {
+        equihash::is_valid(200, 9, {}, {}, {});
+    });
+    ExpectPanicError("sprout::verify", [&] {
+        const std::array<uint8_t, 192> proof{};
+        const std::array<uint8_t, 32> zero{};
+        sprout::verify(proof, zero, zero, zero, zero, zero, zero, zero, zero, 0, 0);
+    });
+    ExpectPanicError("ed25519::verify", [&] {
+        const ed25519::VerificationKey vk{};
+        const ed25519::Signature sig{};
+        ed25519::verify(vk, sig, {});
+    });
 
     // The batch validators.
     ExpectPanicError("sapling::BatchValidator::check_bundle", [&] {
@@ -116,6 +206,9 @@ TEST(NU8Bridge, PanicBecomesAStateError) {
     });
     ExpectPanicError("sapling::BatchValidator::validate", [&] {
         sapling::init_batch_validator(false)->validate();
+    });
+    ExpectPanicError("orchard::init_batch_validator", [&] {
+        orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
     });
     ExpectPanicError("orchard::BatchValidator::add_bundle", [&] {
         orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3)
@@ -161,6 +254,27 @@ TEST(NU8Bridge, PanicBecomesAStateError) {
         return true;
     }));
     EXPECT_TRUE(digestState.IsError());
+
+    for (const char* entry : {"sapling::parse_v5_bundle", "orchard_bundle::parse"}) {
+        CValidationState parseState;
+        EXPECT_FALSE(MapRustPanicToError("NU8Bridge", parseState, [&] {
+            ArmedPanic armed(entry);
+            Reparse(v5);
+            return true;
+        }));
+        EXPECT_TRUE(parseState.IsError()) << entry;
+        EXPECT_FALSE(parseState.IsInvalid()) << entry;
+    }
+    {
+        CValidationState parseV4State;
+        EXPECT_FALSE(MapRustPanicToError("NU8Bridge", parseV4State, [&] {
+            ArmedPanic armed("sapling::parse_v4_components");
+            Reparse(v4);
+            return true;
+        }));
+        EXPECT_TRUE(parseV4State.IsError());
+        EXPECT_FALSE(parseV4State.IsInvalid());
+    }
 
     CValidationState otherState;
     EXPECT_THROW(MapRustPanicToError("NU8Bridge", otherState, [&] {
