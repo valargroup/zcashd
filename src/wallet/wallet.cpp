@@ -996,6 +996,45 @@ std::map<uint32_t, int> CWallet::GetPqPaymentDepths(libzcash::AccountId account)
     return {};
 }
 
+std::optional<PqKeyOrigin> CWallet::GetPqOutputOrigin(const CTxOut& pqOutput) const
+{
+    auto parsed = ParsePqOutputScript(pqOutput.scriptPubKey);
+    if (!parsed.has_value() || parsed.value().scheme != PQ_SCHEME_BONSAI) {
+        return std::nullopt;
+    }
+    auto origin = mapPqCommitments.find(parsed.value().commitment);
+    if (origin == mapPqCommitments.end()) {
+        return std::nullopt;
+    }
+    return origin->second;
+}
+
+CAmount CWallet::GetPqCredit(const CTransaction& tx) const
+{
+    CAmount credit = 0;
+    for (const CTxOut& out : tx.GetPqOutputs()) {
+        if (GetPqOutputOrigin(out).has_value()) {
+            credit += out.nValue;
+            if (!MoneyRange(out.nValue) || !MoneyRange(credit))
+                throw std::runtime_error("CWallet::GetPqCredit(): value out of range");
+        }
+    }
+    return credit;
+}
+
+bool CWallet::IndexPqCoins(const CWalletTx& wtx)
+{
+    bool added = false;
+    auto pqOutputs = wtx.GetPqOutputs();
+    for (size_t j = 0; j < pqOutputs.size(); j++) {
+        auto origin = GetPqOutputOrigin(pqOutputs[j]);
+        if (origin.has_value()) {
+            added |= mapPqCoins.insert({COutPoint(wtx.GetHash(), wtx.vout.size() + j), origin.value()}).second;
+        }
+    }
+    return added;
+}
+
 std::optional<UnifiedAddress> CWallet::GetIssuedPqAddress(const PqKeyOrigin& origin) const
 {
     auto record = mapPqKeys.find(origin);
@@ -1445,6 +1484,11 @@ bool CWallet::LoadCaches()
                 __func__);
             return false;
         }
+    }
+
+    // Transactions may load before the PQ keys whose coins they hold.
+    for (const auto& [txid, wtx] : mapWallet) {
+        IndexPqCoins(wtx);
     }
 
     // Restore the ZIP 333 PQ addresses that the wallet issued. `-salvagewallet` keeps the
@@ -3777,6 +3821,7 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdb)
         CWalletTx& wtx = (*ret.first).second;
         wtx.BindWallet(this);
         UpdateNullifierNoteMapWithTx(wtx);
+        IndexPqCoins(wtx);
         bool fInsertedNew = ret.second;
         if (fInsertedNew)
         {
@@ -4536,6 +4581,10 @@ bool CWallet::IsMine(const CTransaction& tx) const
     for (const CTxOut& txout : tx.vout)
         if (IsMine(txout))
             return true;
+    // PQ outputs are not in `vout` (ZIP 248).
+    for (const CTxOut& pqOutput : tx.GetPqOutputs())
+        if (GetPqOutputOrigin(pqOutput).has_value())
+            return true;
     return false;
 }
 
@@ -4584,6 +4633,11 @@ CAmount CWallet::GetCredit(const CTransaction& tx, const isminefilter& filter) c
     for (const CTxOut& txout : tx.vout)
     {
         nCredit += GetCredit(txout, filter);
+        if (!MoneyRange(nCredit))
+            throw std::runtime_error("CWallet::GetCredit(): value out of range");
+    }
+    if (filter & ISMINE_SPENDABLE) {
+        nCredit += GetPqCredit(tx);
         if (!MoneyRange(nCredit))
             throw std::runtime_error("CWallet::GetCredit(): value out of range");
     }

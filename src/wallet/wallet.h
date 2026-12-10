@@ -1480,6 +1480,9 @@ public:
     std::map<PqKeyOrigin, PqKeyRecord> mapPqKeys;
     //! The commitment of each derived PQ key, for finding PQ outputs that pay the wallet.
     std::map<uint256, PqKeyOrigin> mapPqCommitments;
+    //! Every PQ output that pays a derived PQ key, by its outpoint (txid, n + j). The
+    //! wallet watches every derived key (ZIP 333 "Window"; nu8-229).
+    std::map<COutPoint, PqKeyOrigin> mapPqCoins;
 
     typedef std::map<unsigned int, CMasterKey> MasterKeyMap;
     MasterKeyMap mapMasterKeys;
@@ -1930,6 +1933,13 @@ public:
     //! empty until im-wallet-3 fills it from the tracked PQ coins.
     std::map<uint32_t, int> GetPqPaymentDepths(libzcash::AccountId account) const;
 
+    //! The wallet key that the PQ output `pqOutput` pays, if it pays one: scheme Bonsai
+    //! and a commitment of a derived key (ZIP 273).
+    std::optional<PqKeyOrigin> GetPqOutputOrigin(const CTxOut& pqOutput) const;
+
+    //! The value of the PQ outputs of `tx` that pay derived keys.
+    CAmount GetPqCredit(const CTransaction& tx) const;
+
     //! The PQ addresses that the account has issued, by index.
     std::map<uint32_t, libzcash::UnifiedAddress> GetIssuedPqAddresses(libzcash::AccountId account) const;
 
@@ -1937,6 +1947,10 @@ public:
     std::optional<libzcash::UnifiedAddress> GetIssuedPqAddress(const PqKeyOrigin& origin) const;
 
 private:
+    //! Records the PQ outputs of `wtx` that pay derived keys in `mapPqCoins`, and returns
+    //! whether it recorded a new one.
+    bool IndexPqCoins(const CWalletTx& wtx);
+
     WalletUAGenerationResult GeneratePqAddress(
         const libzcash::AccountId& accountId,
         const std::set<libzcash::ReceiverType>& receiverTypes,
