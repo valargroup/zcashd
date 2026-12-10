@@ -334,6 +334,19 @@ std::vector<COutPoint> CTransaction::GetPqPrevouts() const
     return prevouts;
 }
 
+std::vector<COutPoint> CTransaction::GetAllPrevouts() const
+{
+    std::vector<COutPoint> prevouts;
+    prevouts.reserve(vin.size());
+    for (const CTxIn& txin : vin) {
+        prevouts.push_back(txin.prevout);
+    }
+    for (const COutPoint& prevout : GetPqPrevouts()) {
+        prevouts.push_back(prevout);
+    }
+    return prevouts;
+}
+
 std::vector<CTxOut> CTransaction::GetPqOutputs() const
 {
     std::vector<CTxOut> outputs;

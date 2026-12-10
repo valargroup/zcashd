@@ -2412,11 +2412,11 @@ static bool AcceptToMemoryPoolUnguarded(
         CAmount nModifiedFees = nFees;
         pool.ApplyDelta(hash, nModifiedFees);
 
-        // Keep track of transactions that spend a coinbase, which we re-scan
-        // during reorgs to ensure COINBASE_MATURITY is still met.
+        // Keep track of transactions that spend a coinbase, with a legacy or a PQ
+        // input, which we re-scan during reorgs to ensure COINBASE_MATURITY is still met.
         bool fSpendsCoinbase = false;
-        for (const CTxIn &txin : tx.vin) {
-            const CCoins *coins = view.AccessCoins(txin.prevout.hash);
+        for (const COutPoint &prevout : tx.GetAllPrevouts()) {
+            const CCoins *coins = view.AccessCoins(prevout.hash);
             if (coins->IsCoinBase()) {
                 fSpendsCoinbase = true;
                 break;
@@ -3222,11 +3222,15 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
                         strprintf("tried to spend coinbase at depth %d", nSpendHeight - coins->nHeight));
                 }
 
-                // Ensure that coinbases cannot be spent to transparent outputs
-                // Disabled on regtest
+                // Ensure that coinbases cannot be spent to transparent outputs, legacy or
+                // PQ (ZIP 248 "PQ transparent coinbase outputs"). Zakura counts PQ outputs
+                // as transparent outputs in `coinbase_spend_restriction`
+                // (zakura-chain/src/transaction.rs:648-662).
+                // Disabled on regtest, as Zakura's Regtest disables it too
+                // (zakura-chain/src/parameters/network/testnet.rs:1589).
                 if (fCoinbaseEnforcedShieldingEnabled &&
                     consensusParams.fCoinbaseMustBeShielded &&
-                    !tx.vout.empty()) {
+                    (!tx.vout.empty() || (tx.IsV7() && !tx.GetV7().GetShape().pq_outputs.empty()))) {
                     return state.Invalid(
                         error("CheckInputs(): tried to spend coinbase with transparent outputs"),
                         REJECT_INVALID, "bad-txns-coinbase-spend-has-transparent-outputs");

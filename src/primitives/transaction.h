@@ -857,6 +857,9 @@ public:
      */
     std::vector<COutPoint> GetPqPrevouts() const;
 
+    /** Returns the outpoints that every input spends: the legacy inputs, then the PQ inputs. */
+    std::vector<COutPoint> GetAllPrevouts() const;
+
     /**
      * Returns the PQ outputs of a v7 transaction, in order, and nothing for earlier
      * versions. Each script holds the 34 raw bytes `format || scheme || commitment` that a
