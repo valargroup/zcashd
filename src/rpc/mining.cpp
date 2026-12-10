@@ -961,6 +961,20 @@ UniValue getblocksubsidy(const UniValue& params, bool fHelp)
 
     const Consensus::Params& consensus = Params().GetConsensus();
     CAmount nBlockSubsidy = consensus.GetBlockSubsidy(nHeight);
+
+    // ZIP 237: once reissuance is active, the block subsidy also includes part of the NSM
+    // value balance after the parent block, so (as in Zakura) the parent must be in the
+    // active chain. Funding streams take their shares of the whole subsidy, as in ConnectBlock.
+    if (consensus.IsNSMReissuanceActive(nHeight)) {
+        const CBlockIndex* parent = chainActive[nHeight - 1];
+        if (parent == nullptr || !parent->nChainNSMValueBalance.has_value()) {
+            throw JSONRPCError(RPC_MISC_ERROR,
+                "The NSM reissuance subsidy needs the parent block, which is not in the active chain; "
+                "heights can be at most one block above the chain tip");
+        }
+        nBlockSubsidy += consensus.AdditionalBlockSubsidy(nHeight, parent->nChainNSMValueBalance.value());
+    }
+
     CAmount nFoundersReward = 0;
     CAmount nFundingStreamsTotal = 0;
     CAmount nLockboxTotal = 0;
@@ -1020,21 +1034,6 @@ UniValue getblocksubsidy(const UniValue& params, bool fHelp)
         nFoundersReward = nBlockSubsidy/5;
     }
     CAmount nMinerReward = nBlockSubsidy - nFoundersReward - nFundingStreamsTotal - nLockboxTotal;
-
-    // ZIP 237: once reissuance is active, the miner is also paid part of the NSM value
-    // balance after the parent block, so (as in Zakura) the parent must be in the active chain.
-    if (consensus.IsNSMReissuanceActive(nHeight)) {
-        const CBlockIndex* parent = chainActive[nHeight - 1];
-        if (parent == nullptr || !parent->nChainNSMValueBalance.has_value()) {
-            throw JSONRPCError(RPC_MISC_ERROR,
-                "The NSM reissuance subsidy needs the parent block, which is not in the active chain; "
-                "heights can be at most one block above the chain tip");
-        }
-        const CAmount nAdditionalSubsidy =
-            consensus.AdditionalBlockSubsidy(nHeight, parent->nChainNSMValueBalance.value());
-        nMinerReward += nAdditionalSubsidy;
-        nBlockSubsidy += nAdditionalSubsidy;
-    }
 
     result.pushKV("miner", ValueFromAmount(nMinerReward));
     result.pushKV("founders", ValueFromAmount(nFoundersReward));

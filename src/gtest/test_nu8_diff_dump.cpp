@@ -54,7 +54,7 @@ std::optional<Consensus::UpgradeIndex> Nu8Upgrade()
 /** Testnet with NU7 at 4,465,026 and NU8 at `nu8`. */
 std::unique_ptr<CChainParams> TestnetWithNU8(int nu8)
 {
-    return CreateTestnetParamsForTesting(4465026, nu8);
+    return CreateTestnetParamsWithNU8ForTesting(nu8);
 }
 
 /** The ZIP 248 `lockboxId` of a lockbox recipient. zcashd-compat has one lockbox, the deferred pool (lane pools-1 adds FDLDF). */

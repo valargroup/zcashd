@@ -337,9 +337,10 @@ public:
                     fpf_addresses_h3[i] = "t1MkHnkxVjNpNbCrSs3AJ8J7ZSp6NTYiUcG";
                 }
             }
-            consensus.AddZIP207FundingStream(
+            // ZIP 1018 moves the grants share to the FDLDF lockbox from NU8. Mainnet has no
+            // NU8 height, so this adds FS_FPF_ZCG_H3 unchanged.
+            consensus.AddZIP1018GrantsStreams(
                 keyConstants,
-                Consensus::FS_FPF_ZCG_H3,
                 nu6_1Activation,
                 rev2EndHeight,
                 fpf_addresses_h3);
@@ -759,9 +760,11 @@ public:
             // at HeightForHalving(3) under ZIP 218. They keep the same number of periods.
             const int rev2EndHeight = Consensus::NU7AdjustedFundingStreamHeight(
                 4476000, consensus.GetActivationHeight(Consensus::UPGRADE_NU7));
-            consensus.AddZIP207FundingStream(
+            // ZIP 1018 moves the grants share to the FDLDF lockbox from NU8 until
+            // E = 4,497,948. Testnet's NU8 height is after E, so FDLDF never pays here
+            // unless a test sets an earlier NU8 height.
+            consensus.AddZIP1018GrantsStreams(
                 keyConstants,
-                Consensus::FS_FPF_ZCG_H3,
                 nu6_1Activation,
                 rev2EndHeight,
                 fpf_addresses_h3);
@@ -1141,7 +1144,7 @@ std::unique_ptr<CChainParams> CreateChainParamsWithNU7ForTesting(const std::stri
     throw std::runtime_error(strprintf("%s: unsupported chain %s", __func__, chain));
 }
 
-std::unique_ptr<CChainParams> CreateTestnetParamsForTesting(int nu7ActivationHeight, int nu8ActivationHeight)
+std::unique_ptr<CChainParams> CreateTestnetParamsWithNU8ForTesting(int nu8ActivationHeight, std::optional<int> nu7ActivationHeight)
 {
     return std::make_unique<CTestNetParams>(nu7ActivationHeight, nu8ActivationHeight);
 }

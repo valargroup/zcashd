@@ -306,21 +306,25 @@ BOOST_AUTO_TEST_CASE(reissuance_pays_the_additional_subsidy)
     BOOST_CHECK_EQUAL(NSMValueBalance(chainActive[NU7_HEIGHT - 1]), initialBalance);
     BOOST_CHECK_EQUAL(NSMValueBalance(chainActive.Tip()), initialBalance);
 
-    // The first reissuance block must also claim ceil(1375 * 10^12 / 10^10) = 137,500.
-    BOOST_CHECK_EQUAL(RejectReasonWithCoinbaseDelta(-137500), "bad-cb-not-exact");
+    // The first reissuance block must also claim ceil(8,022,777 * 10^12 / 10^10) = 802,277,700,
+    // with Regtest's BLOCK_SUBSIDY_FRACTION numerator (case-102).
+    const CAmount firstBonus = 802277700;
+    BOOST_CHECK_EQUAL(consensus.NSMBlockSubsidyFractionNumerator(), 8022777);
+    BOOST_CHECK_EQUAL(RejectReasonWithCoinbaseDelta(-firstBonus), "bad-cb-not-exact");
     BOOST_CHECK_EQUAL(RejectReasonWithCoinbaseDelta(1), "bad-cb-amount");
     CBlock block = MineBlock();
-    BOOST_CHECK_EQUAL(block.vtx[0].GetValueOut(), consensus.GetBlockSubsidy(NU7_HEIGHT + 2) + 137500);
-    BOOST_CHECK_EQUAL(NSMValueBalance(chainActive.Tip()), initialBalance - 137500);
-    BOOST_CHECK_EQUAL(TipSupplyDelta(), consensus.GetBlockSubsidy(NU7_HEIGHT + 2) + 137500);
+    BOOST_CHECK_EQUAL(block.vtx[0].GetValueOut(), consensus.GetBlockSubsidy(NU7_HEIGHT + 2) + firstBonus);
+    BOOST_CHECK_EQUAL(NSMValueBalance(chainActive.Tip()), initialBalance - firstBonus);
+    BOOST_CHECK_EQUAL(TipSupplyDelta(), consensus.GetBlockSubsidy(NU7_HEIGHT + 2) + firstBonus);
 
-    // The burn and the payout combine: ceil(1375 * (10^12 - 137,500) / 10^10) is still 137,500.
+    // The burn and the payout combine: ceil(8,022,777 * (10^12 - 802,277,700) / 10^10) = 801,634,051.
+    const CAmount secondBonus = 801634051;
     AddFeeTransaction(1, FEE);
     AddFeeTransaction(2, FEE);
     block = MineBlock();
     BOOST_CHECK_EQUAL(block.vtx.size(), size_t(3));
-    BOOST_CHECK_EQUAL(block.vtx[0].GetValueOut(), consensus.GetBlockSubsidy(NU7_HEIGHT + 3) + 137500 + 8001);
-    BOOST_CHECK_EQUAL(NSMValueBalance(chainActive.Tip()), initialBalance - 2 * 137500 + 12001);
+    BOOST_CHECK_EQUAL(block.vtx[0].GetValueOut(), consensus.GetBlockSubsidy(NU7_HEIGHT + 3) + secondBonus + 8001);
+    BOOST_CHECK_EQUAL(NSMValueBalance(chainActive.Tip()), initialBalance - firstBonus - secondBonus + 12001);
 }
 
 BOOST_AUTO_TEST_CASE(balance_is_recomputed_on_reload)
@@ -338,9 +342,9 @@ BOOST_AUTO_TEST_CASE(balance_is_recomputed_on_reload)
     for (int height = 0; height <= chainActive.Height(); height++) {
         balances[chainActive[height]->GetBlockHash()] = NSMValueBalance(chainActive[height]);
     }
-    // 10^12 + 6,000 burned at NU7, then 137,501 and 137,500 reissued and 6,000 burned.
+    // 10^12 + 6,000 burned at NU7, then 802,277,705 and 801,634,056 reissued and 6,000 burned.
     const uint256 tipHash = chainActive.Tip()->GetBlockHash();
-    BOOST_CHECK_EQUAL(balances[tipHash], 999999736999);
+    BOOST_CHECK_EQUAL(balances[tipHash], 998396100239);
 
     FlushStateToDisk();
     UnloadBlockIndex();

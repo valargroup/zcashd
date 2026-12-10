@@ -431,9 +431,9 @@ TEST(NU7Diff, DISABLED_Dump) {
     // Zakura's committed dump predates Testnet NU8, so the Testnet scenarios leave NU8
     // unscheduled. The NU8 dump (qa/zcash/nu8-diff) compares the real Testnet with NU8.
     constexpr int noNU8 = Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;
-    const auto testnetA1 = CreateTestnetParamsForTesting(4200000, noNU8);
-    const auto testnetA2 = CreateTestnetParamsForTesting(4187001, noNU8);
-    const auto testnetReal = CreateTestnetParamsForTesting(4465026, noNU8);
+    const auto testnetA1 = CreateTestnetParamsWithNU8ForTesting(noNU8, 4200000);
+    const auto testnetA2 = CreateTestnetParamsWithNU8ForTesting(noNU8, 4187001);
+    const auto testnetReal = CreateTestnetParamsWithNU8ForTesting(noNU8, 4465026);
     const std::vector<Scenario> scenarios{
         {"testnet-A1", *testnetA1, 4200000, 4198000, 16200000, true, true},
         {"testnet-A2", *testnetA2, 4187001, 4185001, 16187001, true, false},

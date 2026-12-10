@@ -534,8 +534,7 @@ BOOST_AUTO_TEST_CASE(coinbase_pq_outputs_count_in_the_total_output)
     BOOST_CHECK_EQUAL(TipSupplyDelta(), all.blockSubsidy);
 
     // ZIP 233 §7.1.2 (nu8-318): the coinbase's ZIP 233 amount also counts in its total
-    // output. A block cannot hold it until lane pools-1 counts NSM removals, so this
-    // calls the block's coinbase check directly.
+    // output. This calls the block's coinbase check directly; nu8_pools_tests mines it.
     const auto& consensus = Params().GetConsensus();
     const int height = chainActive.Height() + 1;
     auto burning = NextV7CoinbaseSpec(0);
