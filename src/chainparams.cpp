@@ -1139,6 +1139,11 @@ public:
         return checkpointData.mapCheckpoints;
     }
 
+    void UpdateRequireStandard(bool requireStandard)
+    {
+        fRequireStandard = requireStandard;
+    }
+
     void SetRegTestZIP209Enabled() {
         fZIP209Enabled = true;
     }
@@ -1438,5 +1443,12 @@ MapCheckpoints UpdateRegtestCheckpointsForTesting(const MapCheckpoints& checkpoi
 {
     MapCheckpoints previous = regTestParams.GetCheckpoints();
     regTestParams.UpdateCheckpoints(checkpoints);
+    return previous;
+}
+
+bool UpdateRegtestRequireStandardForTesting(bool requireStandard)
+{
+    const bool previous = regTestParams.RequireStandard();
+    regTestParams.UpdateRequireStandard(requireStandard);
     return previous;
 }

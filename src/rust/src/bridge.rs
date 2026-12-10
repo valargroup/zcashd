@@ -440,12 +440,14 @@ pub(crate) mod ffi {
 
     /// A post-quantum input of a v7 transaction's transparent bundle (ZIP 248 bundle
     /// type 0): the PQ output it spends and its sequence number. Its `scriptSig` stays in
-    /// the Rust transaction, which verifies it.
+    /// the Rust transaction, which verifies it; `script_size` is the script's length in
+    /// bytes, which mempool policy and ZIP 317 read.
     #[namespace = "v7"]
     struct PqInput {
         prevout_hash: [u8; 32],
         prevout_n: u32,
         sequence: u32,
+        script_size: u32,
     }
 
     /// A post-quantum output of a v7 transaction's transparent bundle. `script` holds the

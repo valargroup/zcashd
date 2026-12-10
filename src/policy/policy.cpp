@@ -61,10 +61,14 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const CChainParam
     bool saplingActive = chainparams.GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_SAPLING);
     bool nu5Active = chainparams.GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU5);
     bool nu6point3Active = chainparams.GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6_3);
+    bool nu8Active = chainparams.GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU8);
 
     if (nu6point3Active) {
-        // NU6.3 standard rules apply: v6 (ZIP 248) transactions are valid from NU6.3.
-        if (tx.nVersion > CTransaction::NU6_3_MAX_CURRENT_VERSION || tx.nVersion < CTransaction::NU6_3_MIN_CURRENT_VERSION) {
+        // NU6.3 standard rules apply: v6 (ZIP 248) transactions are valid from NU6.3, and
+        // v7 (ZIP 248) transactions from NU8.
+        const int32_t maxVersion = nu8Active ?
+            CTransaction::NU8_MAX_CURRENT_VERSION : CTransaction::NU6_3_MAX_CURRENT_VERSION;
+        if (tx.nVersion > maxVersion || tx.nVersion < CTransaction::NU6_3_MIN_CURRENT_VERSION) {
             reason = "nu6.3-version";
             return false;
         }
@@ -94,6 +98,9 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const CChainParam
         }
     }
 
+    // `vin` holds only the legacy inputs, so the scriptSig rules below apply to them
+    // alone. A PQ input carries a signature larger than their size limit, and consensus
+    // already requires it to be push-only (ZIP 273 "Relay policy").
     for (const CTxIn& txin : tx.vin)
     {
         // Biggest 'standard' txin is a 15-of-15 P2SH multisig with compressed
@@ -112,6 +119,14 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const CChainParam
             return false;
         }
     }
+    if (tx.IsV7()) {
+        for (const auto& input : tx.GetV7().GetShape().pq_inputs) {
+            if (input.script_size > MAX_STANDARD_PQ_SCRIPTSIG_SIZE) {
+                reason = "pq-scriptsig-size";
+                return false;
+            }
+        }
+    }
 
     unsigned int nDataOut = 0;
     txnouttype whichType;
@@ -127,6 +142,12 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const CChainParam
             reason = "bare-multisig";
             return false;
         } else if (txout.IsDust()) {
+            reason = "dust";
+            return false;
+        }
+    }
+    for (const CTxOut& pqOut : tx.GetPqOutputs()) {
+        if (pqOut.IsPqDust()) {
             reason = "dust";
             return false;
         }
