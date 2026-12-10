@@ -6,7 +6,8 @@
 """Wallet RPC views of post-quantum (PQ) funds and viewing keys on Regtest.
 
 Covers case-210 for a wallet without PQ funds: every RPC keeps today's output, and a
-wallet with PQ keys gains only the new "pq" field (wd-8, D-7). Covers case-215: the
+wallet with PQ keys gains only the new "pq" field (wd-8, D-7). Checks that z_validateaddress
+answers as Zakura does for Revision 2 PQ addresses. Covers case-215: the
 wallet exports the Revision 0 UFVK, which holds no PQ item, and z_importviewingkey refuses
 every unified viewing key with an error that names the revision Common decodes (wd-15).
 
@@ -33,6 +34,9 @@ from wallet_ironwood_payouts import (
 )
 from wallet_pq_addresses import (
     BECH32_CHARSET,
+    PQ,
+    R2_HRP,
+    R2_TI_HRP,
     BECH32M_CONST,
     _g,
     _h,
@@ -149,6 +153,22 @@ def exercise(args, root):
     assert_equal(total["pq"], "0.00")
     assert_equal(node("z_getbalanceforaccount", account), {"pools": {}, "minimum_confirmations": 1})
     assert_equal(node("z_listunspent", 0, 9999999, False, [pq]), [])
+
+    # z_validateaddress answers as Zakura's does (zakura-rpc `z_validate_address`): a
+    # Revision 2 address with a PQ receiver is a valid "unified" address, with or without
+    # Orchard or expiry metadata; an unknown receiver or a PQ receiver under `zu` is not.
+    pq2 = node("z_getaddressforaccount", node("z_getnewaccount")["account"], ["pq", "orchard"])["address"]
+    for address, mine in (
+        (pq, True),
+        (pq2, True),
+        (node("z_listunifiedreceivers", pq2)["pq"], True),
+        (encode_ua(R2_TI_HRP, [PQ]), False),
+        (encode_ua(R2_TI_HRP, [PQ, EXPIRY_HEIGHT]), False),
+    ):
+        assert_equal(node("z_validateaddress", address),
+                     {"isvalid": True, "address": address, "address_type": "unified", "ismine": mine})
+    for address in (encode_ua(R2_TI_HRP, [PQ, item(0x50, bytes(10))]), encode_ua(R2_HRP, [PQ])):
+        assert_equal(node("z_validateaddress", address), {"isvalid": False})
 
     # case-215: the export for a PQ address is the account's Revision 0 UFVK, without a
     # PQ item (typecode 0x04).
