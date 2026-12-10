@@ -208,6 +208,13 @@ std::unique_ptr<CChainParams> CreateChainParamsWithNU7ForTesting(const std::stri
  */
 void UpdateNetworkUpgradeParameters(Consensus::UpgradeIndex idx, int nActivationHeight);
 
+/**
+ * For tests only: sets an activation height of the Testnet parameters, so that a harness
+ * can replay a Testnet fork at a configured height (libzcashd_nu8diff.so). Values that
+ * the Testnet constructor derives from a height are not derived again.
+ */
+void UpdateTestnetNetworkUpgradeParametersForTesting(Consensus::UpgradeIndex idx, int nActivationHeight);
+
 void UpdateRegtestPow(
     int64_t nPowMaxAdjustDown,
     int64_t nPowMaxAdjustUp,

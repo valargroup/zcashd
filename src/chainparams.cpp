@@ -894,6 +894,12 @@ public:
             };
         assert(vFoundersRewardAddress.size() <= consensus.GetLastFoundersRewardBlockHeight(0));
     }
+
+    void UpdateNetworkUpgradeParametersForTesting(Consensus::UpgradeIndex idx, int nActivationHeight)
+    {
+        assert(idx > Consensus::BASE_SPROUT && idx < Consensus::MAX_NETWORK_UPGRADES);
+        consensus.vUpgrades[idx].nActivationHeight = nActivationHeight;
+    }
 };
 static CTestNetParams testNetParams;
 
@@ -1231,6 +1237,11 @@ std::string CChainParams::GetFoundersRewardAddressAtIndex(int i) const {
 void UpdateNetworkUpgradeParameters(Consensus::UpgradeIndex idx, int nActivationHeight)
 {
     regTestParams.UpdateNetworkUpgradeParameters(idx, nActivationHeight);
+}
+
+void UpdateTestnetNetworkUpgradeParametersForTesting(Consensus::UpgradeIndex idx, int nActivationHeight)
+{
+    testNetParams.UpdateNetworkUpgradeParametersForTesting(idx, nActivationHeight);
 }
 
 void UpdateFundingStreamParameters(Consensus::FundingStreamIndex idx, Consensus::FundingStream fs)
