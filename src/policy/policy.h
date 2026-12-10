@@ -23,6 +23,13 @@ static const unsigned int MAX_P2SH_SIGOPS = 15;
 /** The maximum number of sigops we're willing to relay/mine in a single tx */
 static const unsigned int MAX_STANDARD_TX_SIGOPS = MAX_BLOCK_SIGOPS/5;
 /**
+ * The maximum size in bytes of a standard PQ input script (ZIP 273 "Relay policy"): twenty
+ * signature pushes and the largest pushed body, rounded up to the next KiB. Zakura's
+ * `MAX_STANDARD_PQ_SCRIPTSIG_SIZE` (`zakura-script/src/standard.rs`). The interpreter
+ * already limits each PQ input to 20 signature checks, so relay needs no check limit.
+ */
+static const unsigned int MAX_STANDARD_PQ_SCRIPTSIG_SIZE = 163 * 1024;
+/**
  * Standard script verification flags that standard transactions will comply
  * with. However scripts violating these flags may still be present in valid
  * blocks and we must accept those blocks.
