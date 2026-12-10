@@ -34,9 +34,7 @@ static Consensus::Params WithNU7(const std::string& chain, int nu7Height)
 /** ceil(BLOCK_SUBSIDY_FRACTION * (MAX_MONEY - ScheduledIssuance(height - 1))), the reference payout. */
 static CAmount ReferencePayout(const Consensus::Params& params, int height)
 {
-    const CAmount reserve = MAX_MONEY - params.ScheduledIssuance(height - 1);
-    return (reserve * Consensus::NSM_BLOCK_SUBSIDY_FRACTION_NUMERATOR + Consensus::NSM_BLOCK_SUBSIDY_FRACTION_DENOMINATOR - 1)
-        / Consensus::NSM_BLOCK_SUBSIDY_FRACTION_DENOMINATOR;
+    return params.NSMReissuanceBonus(MAX_MONEY - params.ScheduledIssuance(height - 1));
 }
 
 TEST(NU7NSM, InitialBalancesMatchTheMeasuredIssuedSupply) {

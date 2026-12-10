@@ -342,15 +342,19 @@ static const unsigned int PRE_BLOSSOM_REGTEST_HALVING_INTERVAL = 144;
 int NU7AdjustedFundingStreamHeight(int height, std::optional<int> nu7Activation);
 
 /**
- * ZIP 237 BLOCK_SUBSIDY_FRACTION from NU7: floor(LN2_SCALED / PostNU7HalvingInterval) / 10^10.
- * As in Zakura, the fraction is the same on every network.
+ * ZIP 237 BLOCK_SUBSIDY_FRACTION from NU7: floor(LN2_SCALED / PostNU7HalvingInterval) / 10^10,
+ * where PostNU7HalvingInterval is the network's own (Params::NSMBlockSubsidyFractionNumerator).
+ * As in Zakura's `block_subsidy_fraction_numerator` (zakura #1591), the numerator is 1,375 on
+ * Mainnet and Testnet and 8,022,777 on Regtest.
  */
 static const int64_t NSM_LN2_SCALED = 6931680000;
-static const int64_t NSM_BLOCK_SUBSIDY_FRACTION_NUMERATOR = 1375;
 static const int64_t NSM_BLOCK_SUBSIDY_FRACTION_DENOMINATOR = 10000000000;
 static_assert(
-    NSM_LN2_SCALED / POST_NU7_HALVING_INTERVAL(PRE_BLOSSOM_HALVING_INTERVAL) == NSM_BLOCK_SUBSIDY_FRACTION_NUMERATOR,
-    "ZIP 237 BLOCK_SUBSIDY_FRACTION numerator is floor(LN2_SCALED / PostNU7HalvingInterval)");
+    NSM_LN2_SCALED / POST_NU7_HALVING_INTERVAL(PRE_BLOSSOM_HALVING_INTERVAL) == 1375,
+    "the Mainnet and Testnet ZIP 237 BLOCK_SUBSIDY_FRACTION numerator is 1,375");
+static_assert(
+    NSM_LN2_SCALED / POST_NU7_HALVING_INTERVAL(PRE_BLOSSOM_REGTEST_HALVING_INTERVAL) == 8022777,
+    "the Regtest ZIP 237 BLOCK_SUBSIDY_FRACTION numerator is 8,022,777");
 
 /**
  * Parameters that influence chain consensus.
@@ -474,8 +478,22 @@ struct Params {
     bool IsNSMReissuanceActive(int nHeight) const;
 
     /**
+     * The numerator of ZIP 237 BLOCK_SUBSIDY_FRACTION on this network:
+     * floor(LN2_SCALED / PostNU7HalvingInterval). Zakura derives it the same way
+     * (`block_subsidy_fraction_numerator`, zakura-chain/src/parameters/network/subsidy.rs).
+     */
+    int64_t NSMBlockSubsidyFractionNumerator() const;
+
+    /**
+     * ceil(BLOCK_SUBSIDY_FRACTION * balance), the ZIP 237 reissuance bonus for an NSM value
+     * balance, whether or not reissuance is active. Zakura's `reissuance_bonus` is the same
+     * ungated function; AdditionalBlockSubsidy gates it on the reissuance height.
+     */
+    CAmount NSMReissuanceBonus(CAmount nsmValueBalance) const;
+
+    /**
      * ZIP 237 AdditionalBlockSubsidy(nHeight) given NSMValueBalance(nHeight - 1):
-     * ceil(BLOCK_SUBSIDY_FRACTION * balance) once reissuance is active, otherwise zero.
+     * NSMReissuanceBonus(balance) once reissuance is active, otherwise zero.
      */
     CAmount AdditionalBlockSubsidy(int nHeight, CAmount parentNSMValueBalance) const;
 
