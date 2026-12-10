@@ -887,6 +887,8 @@ unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans) EXCLUSIVE_LOCKS_REQUIRE
 
 bool IsFinalTx(const CTransaction &tx, int nBlockHeight, int64_t nBlockTime)
 {
+    // The lock time of a v7 transaction is its transparent bundle's, and 0 without legacy
+    // or PQ inputs (ZIP 248 "Transaction lock time"). V7Data sets nLockTime to it.
     if (tx.nLockTime == 0)
         return true;
     if ((int64_t)tx.nLockTime < ((int64_t)tx.nLockTime < LOCKTIME_THRESHOLD ? (int64_t)nBlockHeight : nBlockTime))
@@ -894,6 +896,14 @@ bool IsFinalTx(const CTransaction &tx, int nBlockHeight, int64_t nBlockTime)
     for (const CTxIn& txin : tx.vin)
         if (!txin.IsFinal())
             return false;
+    // A PQ input's sequence number turns the lock time on as a legacy input's does
+    // (ZIP 273 "Transaction lock time"; Zakura chains the PQ sequences into the check,
+    // zakura-chain/src/transaction.rs:733-741).
+    if (tx.IsV7()) {
+        for (const auto& input : tx.GetV7().GetShape().pq_inputs)
+            if (input.sequence != std::numeric_limits<uint32_t>::max())
+                return false;
+    }
     return true;
 }
 
