@@ -19,13 +19,16 @@
 //! in keeps the guard.
 
 use std::convert::TryFrom;
-use std::io::{self, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::sync::Arc;
 
+use transparent::{bundle::TxOut, sighash::SighashType};
 use zcash_encoding::Vector;
 use zcash_primitives::transaction::{
-    v7::{BundleId, PQ_FORMAT_0},
-    Transaction, TxVersion,
+    pq::{PqInputError, PreparedPqInputs},
+    sighash::{SignableInput, V7ShieldedSighashes, V7SignatureHashes},
+    v7::{BundleId, PqTxOut, ShieldedBundleType, PQ_FORMAT_0},
+    Transaction, TransactionData, TxVersion,
 };
 use zcash_protocol::{
     consensus::BranchId,
@@ -33,12 +36,15 @@ use zcash_protocol::{
 };
 
 use crate::{
-    bridge::ffi::{LockboxDeposit, PqInput, PqOutput, V7Shape, ValuePool as OrchardValuePool},
+    bridge::ffi::{
+        LockboxDeposit, PqInput, PqOutput, V7Shape, V7TestDigest, ValuePool as OrchardValuePool,
+    },
     ffi_guard::guard_result,
     orchard_bundle::Bundle as OrchardBundle,
     orchard_ffi::BatchValidator as OrchardBatchValidator,
     sapling::{BatchValidator as SaplingBatchValidator, Bundle as SaplingBundle},
     streams::CppStream,
+    transaction_ffi::{MapTransparent, PrecomputedAuth},
 };
 
 /// The header of every v7 transaction: `fOverwintered` set and version 7.
@@ -49,8 +55,46 @@ pub(crate) const V7_HEADER: u32 = (1 << 31) | V7_TX_VERSION;
 /// A parsed transaction never changes, so copies share it.
 pub(crate) struct Tx(Arc<Transaction>);
 
-/// The signature digests and prepared PQ inputs of one v7 transaction.
-pub(crate) struct Precomputed(());
+/// The signature digests and prepared PQ inputs of one v7 transaction ([ZIP 248] sighash
+/// variant 0), computed once from the coins that the transaction spends.
+///
+/// Every digest commits to the amount and script of each legacy input's coin and to each
+/// PQ coin (S.3, S.4 and S.4b), so one value serves every signature of the transaction:
+/// legacy, PQ, Sapling, Orchard and Ironwood. It owns only digests and the prepared PQ
+/// inputs, so `CCheckQueue` workers can share it (spike-send-sync).
+///
+/// The digests are unavailable when the coins do not describe the inputs: a coin count
+/// that differs from the input count, or a PQ input whose coin is not a PQ coin. The coin
+/// checks of `Consensus::CheckTxInputs` reject such a transaction, and they run before
+/// anything reads the digests. Zakura leaves the digests undefined in the same case
+/// (`zakura-chain/src/transaction/v7/sighash.rs`, `V7SighashCache::new`).
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+pub(crate) struct Precomputed(Result<V7Digests, String>);
+
+/// The digests of a [`Precomputed`] transaction whose coins describe its inputs.
+pub(crate) struct V7Digests {
+    /// The digest that the signatures of each legacy input sign, in input order. Variant 0
+    /// signs `SIGHASH_ALL` only, so each input has one digest. `None` if the input's
+    /// position does not fit in two bytes.
+    legacy: Vec<Option<[u8; 32]>>,
+    /// The digest that the signatures of each PQ input sign, in PQ input order. `None` if
+    /// the input's position does not fit in two bytes.
+    pq: Vec<Option<[u8; 32]>>,
+    /// The digests of each shielded bundle's signatures, or `None` if the bundle is absent
+    /// or has more spends or actions than a two-byte position counts.
+    sapling: Option<V7ShieldedSighashes>,
+    orchard: Option<V7ShieldedSighashes>,
+    ironwood: Option<V7ShieldedSighashes>,
+    /// The transaction's PQ inputs, prepared for verification, or `None` if it has none.
+    pq_inputs: Option<Result<PreparedPqInputs, PqInputError>>,
+}
+
+// `CCheckQueue` workers read one `Precomputed` from several threads.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Precomputed>();
+};
 
 /// Returns the error of an entry point that no lane has filled in yet.
 fn stub<T>(entry: &'static str) -> Result<T, String> {
@@ -256,14 +300,207 @@ fn write_legacy_transparent<W: Write>(tx: &Transaction, mut writer: W) -> io::Re
     Vector::write(&mut writer, vout, |w, output| output.write(w))
 }
 
-/// Computes the signature digests of `tx` from its spent legacy outputs and spent PQ
-/// outputs, each serialized as a vector of outputs.
+/// Computes the signature digests of `tx` and prepares its PQ inputs.
+///
+/// `legacy_spent` holds the coin of each legacy input, and `pq_spent` the coin of each PQ
+/// input, each in input order and encoded as zcashd encodes a `std::vector<CTxOut>`. A PQ
+/// coin is a `CTxOut` whose script is the 34 bytes format ‖ scheme ‖ commitment
+/// (decision D-10). Common's `V7SignatureHashes::new` computes the digests and
+/// `prepare_pq_inputs` prepares the inputs; the network is not an input (Common #871).
+///
+/// Returns an error only if an encoding does not parse. Coins that do not describe the
+/// inputs leave the digests unavailable instead (see [`Precomputed`]).
 pub(crate) fn v7_precompute(
-    _tx: &Tx,
-    _legacy_spent: &[u8],
-    _pq_spent: &[u8],
+    tx: &Tx,
+    legacy_spent: &[u8],
+    pq_spent: &[u8],
 ) -> Result<Box<Precomputed>, String> {
-    stub("v7::precompute")
+    guard_result("v7::precompute", || {
+        Precomputed::new(tx.inner(), legacy_spent, pq_spent).map(Box::new)
+    })
+}
+
+/// Reads a `std::vector<CTxOut>` that zcashd serialized.
+pub(crate) fn read_outputs(bytes: &[u8], what: &str) -> Result<Vec<TxOut>, String> {
+    let mut cursor = Cursor::new(bytes);
+    let outputs =
+        Vector::read(&mut cursor, TxOut::read).map_err(|e| format!("Invalid {}: {}", what, e))?;
+    if cursor.position() as usize != bytes.len() {
+        return Err(format!("{} has trailing data", what));
+    }
+    Ok(outputs)
+}
+
+/// The PQ coin that zcashd stores as `out`, or `None` if `out` is not a PQ coin.
+pub(crate) fn pq_coin(out: &TxOut) -> Option<PqTxOut> {
+    let script = &out.script_pubkey().0 .0;
+    if script.len() + 8 != PqTxOut::SERIALIZED_SIZE {
+        return None;
+    }
+    let mut encoded = out.value().to_i64_le_bytes().to_vec();
+    encoded.extend_from_slice(script);
+    PqTxOut::read(&encoded[..]).ok()
+}
+
+impl Precomputed {
+    fn new(tx: &Transaction, legacy_spent: &[u8], pq_spent: &[u8]) -> Result<Self, String> {
+        if tx.version() != TxVersion::V7 {
+            return Err("v7::precompute: not a v7 transaction".into());
+        }
+        let legacy_spent = read_outputs(legacy_spent, "legacy_spent")?;
+        let pq_spent = read_outputs(pq_spent, "pq_spent")?;
+        Ok(Self(V7Digests::new(tx, legacy_spent, &pq_spent)))
+    }
+
+    /// The digests, or the reason that they are unavailable.
+    pub(crate) fn digests(&self) -> Result<&V7Digests, String> {
+        self.0.as_ref().map_err(Clone::clone)
+    }
+
+    /// The digests of the signatures of the shielded bundle `bundle_type`.
+    fn shielded(&self, bundle_type: ShieldedBundleType) -> Result<V7ShieldedSighashes, String> {
+        let digests = self.digests()?;
+        match bundle_type {
+            ShieldedBundleType::Sapling => &digests.sapling,
+            ShieldedBundleType::Orchard => &digests.orchard,
+            ShieldedBundleType::Ironwood => &digests.ironwood,
+        }
+        .clone()
+        .ok_or_else(|| format!("the v7 {:?} signature digests are unavailable", bundle_type))
+    }
+}
+
+impl V7Digests {
+    fn new(tx: &Transaction, legacy_spent: Vec<TxOut>, pq_spent: &[TxOut]) -> Result<Self, String> {
+        let pq_spent = pq_spent
+            .iter()
+            .enumerate()
+            .map(|(index, out)| {
+                pq_coin(out)
+                    .ok_or_else(|| format!("the coin of PQ input {} is not a PQ coin", index))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Common reads the legacy coins from the transparent authorization, as it does
+        // for a signer.
+        let data: TransactionData<PrecomputedAuth> = tx.clone().into_data().map_authorization(
+            MapTransparent::new(legacy_spent.clone()),
+            (),
+            (),
+        );
+        let hashes = V7SignatureHashes::new(&data, &pq_spent)
+            .map_err(|e| format!("No v7 signature digests: {}", e))?;
+
+        let legacy = data.transparent_bundle().map_or_else(Vec::new, |bundle| {
+            legacy_spent
+                .iter()
+                .enumerate()
+                .map(|(index, coin)| {
+                    let input = transparent::sighash::SignableInput::from_parts(
+                        bundle,
+                        SighashType::ALL,
+                        index,
+                        // Variant 0 commits to the coin's script, never to a script code.
+                        coin.script_pubkey(),
+                        coin.script_pubkey(),
+                        coin.value(),
+                    )
+                    .ok()?;
+                    hashes
+                        .signature_hash(&SignableInput::Transparent(input))
+                        .ok()
+                        .map(|digest| *digest.as_ref())
+                })
+                .collect()
+        });
+        let pq = (0..pq_spent.len())
+            .map(|index| {
+                hashes
+                    .pq_signature_hash(index)
+                    .ok()
+                    .map(|digest| *digest.as_ref())
+            })
+            .collect();
+        let shielded = |bundle_type| hashes.shielded_sighashes(bundle_type).ok();
+
+        // Only a transaction with PQ inputs prepares them, as in Zakura's script verifier
+        // (`zakura-script/src/lib.rs`, `CachedFfiTransaction::new_for_network`).
+        let pq_inputs = tx
+            .pq_parts()
+            .filter(|parts| !parts.inputs().is_empty())
+            .map(|_| tx.prepare_pq_inputs(&legacy_spent, &pq_spent));
+
+        Ok(Self {
+            legacy,
+            pq,
+            sapling: shielded(ShieldedBundleType::Sapling),
+            orchard: shielded(ShieldedBundleType::Orchard),
+            ironwood: shielded(ShieldedBundleType::Ironwood),
+            pq_inputs,
+        })
+    }
+
+    /// The digest that the signatures of the legacy input at `index` sign.
+    pub(crate) fn legacy_sighash(&self, index: usize) -> Option<[u8; 32]> {
+        self.legacy.get(index).copied().flatten()
+    }
+
+    /// The digest that the signatures of the PQ input at `index` sign.
+    pub(crate) fn pq_sighash(&self, index: usize) -> Option<[u8; 32]> {
+        self.pq.get(index).copied().flatten()
+    }
+
+    /// The transaction's PQ inputs, prepared for `PreparedPqInputs::verify`, or `None`
+    /// if it has none.
+    #[allow(dead_code)] // `Precomputed::verify_pq_input` (lane scripts-1) reads it.
+    pub(crate) fn pq_inputs(&self) -> Option<&Result<PreparedPqInputs, PqInputError>> {
+        self.pq_inputs.as_ref()
+    }
+}
+
+/// The digests that the cache entry of a v7 shielded bundle hashes: each spend
+/// authorization digest, then the binding digest.
+fn cache_entry_digests(sighashes: &V7ShieldedSighashes) -> Vec<[u8; 32]> {
+    let mut digests = sighashes.spend_auth().to_vec();
+    digests.push(sighashes.binding());
+    digests
+}
+
+/// Returns every defined signature digest of `precomputed`, labelled `t <input>` for a
+/// legacy input, `pq <input>` for a PQ input, and `s <bundle type> <index>` or
+/// `s <bundle type> b` for a spend authorization or binding signature of a shielded
+/// bundle. Tests compare them with the test vectors and across coin descriptions.
+pub(crate) fn test_only_v7_signature_digests(
+    precomputed: &Precomputed,
+) -> Result<Vec<V7TestDigest>, String> {
+    guard_result("v7_test::signature_digests", || {
+        let digests = precomputed.digests()?;
+        let mut out = vec![];
+        let mut push = |label: String, digest: Option<[u8; 32]>| {
+            if let Some(digest) = digest {
+                out.push(V7TestDigest { label, digest });
+            }
+        };
+        for index in 0..digests.legacy.len() {
+            push(format!("t {}", index), digests.legacy_sighash(index));
+        }
+        for index in 0..digests.pq.len() {
+            push(format!("pq {}", index), digests.pq_sighash(index));
+        }
+        for (bundle_type, sighashes) in [
+            (2, &digests.sapling),
+            (3, &digests.orchard),
+            (4, &digests.ironwood),
+        ] {
+            if let Some(sighashes) = sighashes {
+                for (index, digest) in sighashes.spend_auth().iter().enumerate() {
+                    push(format!("s {} {}", bundle_type, index), Some(*digest));
+                }
+                push(format!("s {} b", bundle_type), Some(sighashes.binding()));
+            }
+        }
+        Ok::<_, String>(out)
+    })
 }
 
 /// Counts the signature operations of the PQ inputs of `tx`.
@@ -331,16 +568,43 @@ mod tests {
         value::{ZatBalance, Zatoshis},
     };
 
-    use super::{parse_after_header, stub, Precomputed, Tx, V7_HEADER};
-    use crate::ffi_guard::{test_only_arm_panic, test_only_disarm_panic, PANIC_PREFIX};
+    use std::sync::Arc;
+
+    use zcash_encoding::Vector;
+
+    use super::{parse_after_header, stub, v7_precompute, Tx, PQ_FORMAT_0, V7_HEADER};
+    use crate::{
+        ffi_guard::{test_only_arm_panic, test_only_disarm_panic, PANIC_PREFIX},
+        test_harness_ffi::test_only_v7_builder,
+    };
+
+    fn script(bytes: &[u8]) -> Script {
+        let mut encoded = vec![bytes.len() as u8];
+        encoded.extend_from_slice(bytes);
+        Script::read(&encoded[..]).unwrap()
+    }
+
+    /// A legacy coin of `value` locked to `OP_TRUE`.
+    fn coin(value: u64) -> TxOut {
+        TxOut::new(Zatoshis::from_u64(value).unwrap(), script(&[0x51]))
+    }
+
+    /// The `CTxOut` form of a Bonsai PQ coin of `value` (decision D-10).
+    fn pq_coin(value: u64, commitment: u8) -> TxOut {
+        let mut locking = vec![PQ_FORMAT_0, 1];
+        locking.extend_from_slice(&[commitment; 32]);
+        TxOut::new(Zatoshis::from_u64(value).unwrap(), script(&locking))
+    }
+
+    /// Encodes `outputs` as zcashd encodes a `std::vector<CTxOut>`.
+    fn encode(outputs: &[TxOut]) -> Vec<u8> {
+        let mut bytes = vec![];
+        Vector::write(&mut bytes, outputs, |w, out| out.write(w)).unwrap();
+        bytes
+    }
 
     /// A v7 transaction with one legacy input and one legacy output, and its encoding.
     fn legacy_v7() -> (Tx, Vec<u8>) {
-        let script = |bytes: &[u8]| {
-            let mut encoded = vec![bytes.len() as u8];
-            encoded.extend_from_slice(bytes);
-            Script::read(&encoded[..]).unwrap()
-        };
         let mut fields = V7Fields::default();
         fields.value_deltas.transparent = ZatBalance::from_i64(1000).unwrap();
         fields.value_deltas.fee = ZatBalance::from_i64(-1000).unwrap();
@@ -417,8 +681,79 @@ mod tests {
             .check_rules()
             .unwrap_err()
             .contains("v7::Tx::check_rules"));
-        assert!(super::v7_precompute(&tx, &[], &[]).is_err());
-        assert!(Precomputed(()).verify_pq_input(0).is_err());
+        let precomputed = v7_precompute(&tx, &encode(&[coin(5000)]), &encode(&[])).unwrap();
+        assert!(precomputed.verify_pq_input(0).is_err());
+    }
+
+    /// Precompute fails only on an encoding that does not parse. Coins that do not
+    /// describe the inputs leave the digests unavailable, for `CheckTxInputs` to reject.
+    #[test]
+    fn digests_need_coins_that_describe_the_inputs() {
+        let (tx, _) = legacy_v7();
+        let digest = |legacy: &[TxOut], pq: &[TxOut]| {
+            v7_precompute(&tx, &encode(legacy), &encode(pq))
+                .unwrap()
+                .digests()
+                .map(|digests| digests.legacy_sighash(0).unwrap())
+        };
+        let signed = digest(&[coin(5000)], &[]).unwrap();
+        assert_ne!(digest(&[coin(5001)], &[]).unwrap(), signed);
+        let relocked = TxOut::new(Zatoshis::from_u64(5000).unwrap(), script(&[0x52]));
+        assert_ne!(digest(&[relocked], &[]).unwrap(), signed);
+
+        assert!(digest(&[], &[]).is_err());
+        assert!(digest(&[coin(5000), coin(5000)], &[]).is_err());
+        assert!(digest(&[coin(5000)], &[pq_coin(1, 0x33)]).is_err());
+
+        let mut trailing = encode(&[coin(5000)]);
+        trailing.push(0);
+        assert!(v7_precompute(&tx, &trailing, &encode(&[])).is_err());
+        assert!(v7_precompute(&tx, &encode(&[coin(5000)]), &[1]).is_err());
+    }
+
+    /// A PQ input must spend a PQ coin: a legacy coin, or a coin of an undefined format
+    /// and scheme, leaves the digests unavailable.
+    #[test]
+    fn pq_inputs_need_pq_coins() {
+        let mut builder = test_only_v7_builder();
+        builder.add_pq_input([7; 32], 0, &[0x51], u32::MAX, 1000);
+        builder.add_legacy_output(1000, &[0x51]);
+        let bytes = builder.build().unwrap();
+        let tx = parse_after_header(V7_HEADER, &bytes[8..]).unwrap();
+        let available = |pq: TxOut| {
+            v7_precompute(&tx, &encode(&[]), &encode(&[pq]))
+                .unwrap()
+                .digests()
+                .is_ok()
+        };
+        assert!(available(pq_coin(1000, 0x33)));
+        assert!(!available(coin(1000)));
+        let mut undefined = vec![PQ_FORMAT_0, 2];
+        undefined.extend_from_slice(&[0x33; 32]);
+        assert!(!available(TxOut::new(
+            Zatoshis::from_u64(1000).unwrap(),
+            script(&undefined)
+        )));
+    }
+
+    /// case-79: the position of a PQ input in its digest takes two bytes, so input 65,535
+    /// has a digest and input 65,536 has none (`SighashError::IndexOutOfRange`). The input
+    /// caps keep a valid transaction far below either.
+    #[test]
+    fn pq_input_position_takes_two_bytes() {
+        const INPUTS: u32 = 65_537;
+        let mut builder = test_only_v7_builder();
+        for n in 0..INPUTS {
+            builder.add_pq_input([7; 32], n, &[0x51], u32::MAX, 1);
+        }
+        builder.add_legacy_output(u64::from(INPUTS), &[0x51]);
+        // Parsing refuses more than 65,536 inputs.
+        let tx = Tx(Arc::new(builder.build_transaction().unwrap()));
+        let coins = vec![pq_coin(1, 0x33); INPUTS as usize];
+        let precomputed = v7_precompute(&tx, &encode(&[]), &encode(&coins)).unwrap();
+        let digests = precomputed.digests().unwrap();
+        assert!(digests.pq_sighash(65_535).is_some());
+        assert!(digests.pq_sighash(65_536).is_none());
     }
 
     #[test]

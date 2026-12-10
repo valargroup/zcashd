@@ -345,6 +345,16 @@ impl V7TestBuilder {
     }
 
     fn build_inner(&self) -> Result<Vec<u8>, String> {
+        let tx = self.build_transaction()?;
+        let mut bytes = vec![];
+        tx.write(&mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
+
+    /// Returns the transaction, which may break limits that parsing enforces.
+    pub(crate) fn build_transaction(
+        &self,
+    ) -> Result<zcash_primitives::transaction::Transaction, String> {
         use transparent::{
             address::Script,
             bundle::{Authorized, Bundle, TxIn, TxOut},
@@ -533,10 +543,7 @@ impl V7TestBuilder {
             Some(pq),
         )
         .map_err(|e| e.to_string())?;
-        let tx = data.freeze().map_err(|e| e.to_string())?;
-        let mut bytes = vec![];
-        tx.write(&mut bytes).map_err(|e| e.to_string())?;
-        Ok(bytes)
+        data.freeze().map_err(|e| e.to_string())
     }
 }
 
