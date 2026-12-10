@@ -1200,3 +1200,131 @@ TEST_F(NU8Vectors, BundleLenTable) {
         ExpectParseError(bytes, "(c) " + std::to_string(len));
     }
 }
+
+// case-21 (tab:compactsize): every compactSize field of a v7 transaction re-encoded one
+// step wider is a parse error. Zakura's CompactSizeMessage and Common's CompactSize are
+// canonical (zcash_protocol/src/encoding.rs:35-83).
+TEST_F(NU8Vectors, CompactSizeTable) {
+    std::vector<std::pair<std::string, Bytes>> rows;
+    // The three map counts, and each entry's bundleType, bundleVariant and nBundleDataLen.
+    for (const Bytes& valid : {ShieldedTx(), PqTx(), CoinbaseTx()}) {
+        const Wire base = Wire::Decode(valid);
+        for (int map = DELTAS; map <= AUTHS; map++) {
+            Wire w = base;
+            w.countWidth[map] = WiderThanCanonical(w.maps[map].size());
+            rows.emplace_back("map count " + std::to_string(map), w.Encode());
+            for (size_t i = 0; i < base.maps[map].size(); i++) {
+                const std::string at = " map " + std::to_string(map) + " entry " + std::to_string(i);
+                Wire t = base;
+                t.maps[map][i].typeWidth = 3;
+                rows.emplace_back("bundleType" + at, t.Encode());
+                Wire v = base;
+                v.maps[map][i].variantWidth = 3;
+                rows.emplace_back("bundleVariant" + at, v.Encode());
+                if (map != DELTAS) {
+                    Wire l = base;
+                    l.maps[map][i].lenWidth = WiderThanCanonical(l.maps[map][i].payload.size());
+                    rows.emplace_back("nBundleDataLen" + at, l.Encode());
+                }
+            }
+        }
+    }
+
+    // tx_in_count, tx_out_count, pq_in_count, pq_out_count and a script length.
+    const Wire pq = Wire::Decode(PqTx());
+    const auto effects = TransparentEffects::Decode(pq.maps[EFFECTS][0].payload);
+    const auto auth = TransparentAuth::Decode(pq.maps[AUTHS][0].payload, effects.inputs.size(), effects.pqInputs.size());
+    const uint64_t counts[4] = {effects.inputs.size(), effects.outputs.size(), effects.pqInputs.size(), effects.pqOutputs.size()};
+    const char* countNames[4] = {"tx_in_count", "tx_out_count", "pq_in_count", "pq_out_count"};
+    for (int c = 0; c < 4; c++) {
+        Wire w = pq;
+        auto e = effects;
+        e.countWidth[c] = WiderThanCanonical(counts[c]);
+        w.Get(EFFECTS, 0).payload = e.Encode();
+        rows.emplace_back(countNames[c], w.Encode());
+    }
+    {
+        Wire w = pq;
+        auto e = effects;
+        e.scriptLenWidth = 3;
+        w.Get(EFFECTS, 0).payload = e.Encode();
+        rows.emplace_back("scriptPubKey length", w.Encode());
+    }
+    // sizeSighashInfo and the scriptSig length of the legacy and the PQ input.
+    for (bool legacy : {true, false}) {
+        Wire w = pq;
+        auto a = auth;
+        (legacy ? a.legacy : a.pq)[0].sighashInfo = {0xfd, 0x01, 0x00, 0x00};
+        w.Get(AUTHS, 0).payload = a.Encode();
+        rows.emplace_back(std::string("sizeSighashInfo ") + (legacy ? "legacy" : "pq"), w.Encode());
+    }
+    {
+        Wire w = pq;
+        auto a = auth;
+        a.scriptLenWidth = 3;
+        w.Get(AUTHS, 0).payload = a.Encode();
+        rows.emplace_back("scriptSig length", w.Encode());
+    }
+
+    // nLockboxDeposits, lockboxId, coinbaseDataLen and nMinerSignals.
+    const Wire cb = Wire::Decode(CoinbaseTx());
+    const auto coinbase = CoinbaseEffects::Decode(Wire(cb).Get(EFFECTS, 1).payload);
+    for (int field = 0; field < 4; field++) {
+        Wire w = cb;
+        auto c = coinbase;
+        switch (field) {
+        case 0: c.depositCountWidth = 3; break;
+        case 1: c.lockboxIdWidth = 3; break;
+        case 2: c.dataLenWidth = 3; break;
+        case 3: c.signalCountWidth = 3; break;
+        }
+        w.Get(EFFECTS, 1).payload = c.Encode();
+        rows.emplace_back("coinbase field " + std::to_string(field), w.Encode());
+    }
+
+    // nSpendsSapling, nOutputsSapling, nActionsOrchard and the Orchard proof length.
+    const Wire shielded = Wire::Decode(ShieldedTx());
+    {
+        Wire w = shielded;
+        Bytes& p = w.Get(EFFECTS, 2).payload;
+        // Two spends: 02 ‖ 2 × 96 bytes ‖ 01 ‖ 756 bytes.
+        ASSERT_EQ(p[0], 2);
+        Bytes widened = Concat({0xfd, 0x02, 0x00}, Bytes(p.begin() + 1, p.end()));
+        w.Get(EFFECTS, 2).payload = widened;
+        rows.emplace_back("nSpendsSapling", w.Encode());
+        Wire o = shielded;
+        Bytes& q = o.Get(EFFECTS, 2).payload;
+        const size_t at = 1 + 2 * SAPLING_SPEND_EFFECTS;
+        ASSERT_EQ(q[at], 1);
+        Bytes widenedOut(q.begin(), q.begin() + at);
+        widenedOut.insert(widenedOut.end(), {0xfd, 0x01, 0x00});
+        widenedOut.insert(widenedOut.end(), q.begin() + at + 1, q.end());
+        o.Get(EFFECTS, 2).payload = widenedOut;
+        rows.emplace_back("nOutputsSapling", o.Encode());
+    }
+    for (uint64_t type : {3, 4}) {
+        Wire w = shielded;
+        Bytes& p = w.Get(EFFECTS, type).payload;
+        Bytes widened = Concat({0xfd, p[0], 0x00}, Bytes(p.begin() + 1, p.end()));
+        w.Get(EFFECTS, type).payload = widened;
+        rows.emplace_back("nActions type " + std::to_string(type), w.Encode());
+
+        Wire a = shielded;
+        Bytes& q = a.Get(AUTHS, type).payload;
+        // anchor (32) ‖ compactSize proof length ‖ proof ...
+        Reader r(q);
+        r.Take(32);
+        const uint64_t proofLen = r.Compact();
+        const size_t lenAt = 32;
+        const size_t lenWidth = CanonicalWidth(proofLen);
+        Bytes widenedAuth(q.begin(), q.begin() + lenAt);
+        PutCompact(widenedAuth, proofLen, WiderThanCanonical(proofLen));
+        widenedAuth.insert(widenedAuth.end(), q.begin() + lenAt + lenWidth, q.end());
+        a.Get(AUTHS, type).payload = widenedAuth;
+        rows.emplace_back("sizeProofsOrchard type " + std::to_string(type), a.Encode());
+    }
+
+    for (const auto& [row, bytes] : rows) {
+        ExpectParseError(bytes, row, "non-canonical");
+    }
+}
