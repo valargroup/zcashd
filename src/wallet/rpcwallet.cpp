@@ -3404,7 +3404,8 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
     }
 
     std::optional<libzcash::diversifier_index_t> j = std::nullopt;
-    if (params.size() >= 3) {
+    // A null index lets a caller pass pq_key_mode without an index.
+    if (params.size() >= 3 && !params[2].isNull()) {
         if (params[2].getType() != UniValue::VNUM) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid diversifier index, must be an unsigned integer.");
         }
