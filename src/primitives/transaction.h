@@ -424,6 +424,19 @@ public:
         return nValue < GetDustThreshold();
     }
 
+    /**
+     * The dust threshold of a PQ output (ZIP 273 "Relay policy"): the rule of
+     * GetDustThreshold with the 42 bytes that a PQ output encodes to, which gives 57
+     * zatoshis. Zakura's `PqOutput::is_dust` (`zakura-chain/src/transparent/pq.rs`).
+     */
+    static CAmount GetPqDustThreshold();
+
+    /** Whether this PQ output, as CTransaction::GetPqOutputs returns it, is dust. */
+    bool IsPqDust() const
+    {
+        return nValue < GetPqDustThreshold();
+    }
+
     friend bool operator==(const CTxOut& a, const CTxOut& b)
     {
         return (a.nValue       == b.nValue &&

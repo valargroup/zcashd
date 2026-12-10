@@ -83,6 +83,14 @@ CAmount CTxOut::GetDustThreshold() const
     return 3*oneThirdDustThresholdRate.GetFee(nSize);
 }
 
+CAmount CTxOut::GetPqDustThreshold()
+{
+    // See the comment on ONE_THIRD_DUST_THRESHOLD_RATE in policy.h. A PQ output encodes to
+    // PQ_OUTPUT_SIZE bytes. As in GetDustThreshold, spending it counts as a 148-byte input.
+    static const CFeeRate oneThirdDustThresholdRate {ONE_THIRD_DUST_THRESHOLD_RATE};
+    return 3*oneThirdDustThresholdRate.GetFee(PQ_OUTPUT_SIZE + 148u);
+}
+
 uint256 CTxOut::GetHash() const
 {
     return SerializeHash(*this);

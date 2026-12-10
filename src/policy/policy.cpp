@@ -146,6 +146,12 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const CChainParam
             return false;
         }
     }
+    for (const CTxOut& pqOut : tx.GetPqOutputs()) {
+        if (pqOut.IsPqDust()) {
+            reason = "dust";
+            return false;
+        }
+    }
 
     // only one OP_RETURN txout is permitted
     if (nDataOut > 1) {
