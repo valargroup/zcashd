@@ -6,6 +6,30 @@
 //! mempool entry point runs its body under [`guard`]. A caught panic becomes an error
 //! that names the entry point. The C++ caller maps it to `CValidationState::Error`, which
 //! leaves the block retryable and adds no DoS score.
+//!
+//! # D-16 scope boundary
+//!
+//! Guarded consensus and mempool entry points:
+//! - Transaction digests, precomputation, and sighash (`zcash_transaction_digests`,
+//!   `zcash_transaction_precomputed_init`, `zcash_transaction_zip244_signature_digest`).
+//! - Sapling and Orchard bundle parsing and serialization (`sapling::parse_v5_bundle`,
+//!   `sapling::parse_v4_components`, `sapling::parse_v4_spend`, `sapling::parse_v4_output`,
+//!   `sapling::finish_bundle_assembly`, `sapling::serialize_v5`,
+//!   `sapling::serialize_v4_components`, `orchard_bundle::parse`,
+//!   `orchard_bundle::serialize`).
+//! - Block and transaction verification (`equihash::is_valid`, `sprout::verify`,
+//!   `ed25519::verify`, `orchard_bundle::validate_action_encodings`,
+//!   `orchard_bundle::coinbase_outputs_are_valid`, `wallet::try_sapling_output_recovery`,
+//!   `sapling::BatchValidator::{check_bundle, validate}`,
+//!   `orchard::{init_batch_validator, BatchValidator::{add_bundle, validate}}`,
+//!   `merkle_frontier::Orchard::append_bundle`, `mmr::{append, remove, hash_node}`).
+//! - All `v7::*` bridge entry points (`v7_ffi`).
+//!
+//! Outside D-16 scope (non-consensus / local-only / trivial accessors):
+//! - Pure field getters, `box_clone`, `none_*` constructors, memory-usage estimates, and
+//!   free destructors.
+//! - Wallet-only, proving, key-generation, RPC, startup initialization, metrics, and
+//!   tracing entry points.
 
 use std::any::Any;
 use std::panic::{self, AssertUnwindSafe};
@@ -57,8 +81,11 @@ fn payload_message(payload: &(dyn Any + Send)) -> &str {
 
 fn panic_if_armed(entry: &'static str) {
     if TEST_PANIC_ARMED.load(Ordering::Acquire) {
-        let armed = TEST_PANIC_ENTRY.lock().unwrap_or_else(|e| e.into_inner());
-        if *armed == entry {
+        let should_panic = {
+            let armed = TEST_PANIC_ENTRY.lock().unwrap_or_else(|e| e.into_inner());
+            *armed == entry
+        };
+        if should_panic {
             panic!("test-only panic at {}", entry);
         }
     }
@@ -88,9 +115,33 @@ pub(crate) fn test_only_panic_in_guard() -> Result<(), String> {
     })
 }
 
+/// RAII guard for Rust unit tests that arm a panic. Serializes concurrent tests on the
+/// global panic hook and always disarms on drop.
+#[cfg(test)]
+pub(crate) struct ArmedPanicGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl ArmedPanicGuard {
+    pub(crate) fn arm(entry: &str) -> Self {
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        let lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        test_only_arm_panic(entry);
+        Self { _lock: lock }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ArmedPanicGuard {
+    fn drop(&mut self) {
+        test_only_disarm_panic();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{guard, guard_result, test_only_arm_panic, test_only_disarm_panic, PANIC_PREFIX};
+    use super::{guard, guard_result, ArmedPanicGuard, PANIC_PREFIX};
 
     #[test]
     fn a_panic_becomes_an_error_that_names_the_entry_point() {
@@ -113,10 +164,11 @@ mod tests {
 
     #[test]
     fn an_armed_entry_point_panics() {
-        test_only_arm_panic("armed");
-        assert!(guard("armed", || ()).unwrap_err().starts_with(PANIC_PREFIX));
-        assert_eq!(guard("other", || 1), Ok(1));
-        test_only_disarm_panic();
+        {
+            let _armed = ArmedPanicGuard::arm("armed");
+            assert!(guard("armed", || ()).unwrap_err().starts_with(PANIC_PREFIX));
+            assert_eq!(guard("other", || 1), Ok(1));
+        }
         assert_eq!(guard("armed", || 1), Ok(1));
     }
 }

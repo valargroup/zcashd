@@ -10,6 +10,7 @@
 
 #include <rust/bridge.h>
 
+#include <cstddef>
 #include <exception>
 
 /**
@@ -52,11 +53,14 @@ public:
     template<typename Stream>
     static V7Data Read(Stream& s, uint32_t header)
     {
-        try {
-            return V7Data(v7::parse(header, *ToRustStream(s)));
-        } catch (const std::exception& e) {
-            ThrowV7CodecError("v7::parse", e);
-        }
+        auto parsed = [&] {
+            try {
+                return v7::parse(header, *ToRustStream(s));
+            } catch (const std::exception& e) {
+                ThrowV7CodecError("v7::parse", e);
+            }
+        }();
+        return V7Data(std::move(parsed));
     }
 
     /** Writes the transaction after its header and version group ID. */
@@ -73,6 +77,9 @@ public:
     const v7::Tx& GetTx() const { return *inner; }
 
     const v7::V7Shape& GetShape() const { return shape; }
+
+    /** Returns an estimate of dynamically-allocated memory owned by this V7Data. */
+    size_t RecursiveDynamicUsage() const;
 
     /** The legacy inputs and outputs, in the encoding of `vin` and `vout`. */
     rust::Vec<uint8_t> GetLegacyTransparent() const;
