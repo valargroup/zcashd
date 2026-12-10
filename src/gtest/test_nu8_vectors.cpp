@@ -882,3 +882,46 @@ TEST_F(NU8Vectors, ExpiryTable) {
     w.expiryHeight = 500000000;
     ExpectParseError(w.Encode(), "expiry 500000000", "expiry height is out of range");
 }
+
+// ---------------------------------------------------------------------------------------
+// Envelope and layout tables (codec-1). Zakura's codec is
+// zakura-chain/src/transaction/serialize/v7 (cases.md "[Zcodec]"); Common's is
+// zcash_primitives/src/transaction/v7 at 38ce631413.
+
+// case-12 (tab:empty-bundles): an empty transparent, Sapling, Orchard or Ironwood effect
+// must be omitted ([Zcodec]:453, :623, :729).
+TEST_F(NU8Vectors, EmptyBundlesTable) {
+    // (a) A transparent effect with 00 legacy inputs, 00 legacy outputs and 00 00 PQ counts.
+    {
+        Wire w = Wire::Decode(LegacyTx());
+        w.Get(EFFECTS, 0).payload = {0x00, 0x00, 0x00, 0x00};
+        w.Remove(AUTHS, 0);
+        ExpectParseError(w.Encode(), "(a) transparent", "empty v7 transparent bundle");
+    }
+    // (b) A Sapling effect with no spends and no outputs, with a binding signature.
+    {
+        Wire w = Wire::Decode(LegacyTx());
+        Entry effect;
+        effect.type = 2;
+        effect.payload = {0x00, 0x00};
+        w.Insert(EFFECTS, effect);
+        Entry auth;
+        auth.type = 2;
+        auth.payload = Concat({0x01, 0x00}, Bytes(64, 0));
+        w.Insert(AUTHS, auth);
+        ExpectParseError(w.Encode(), "(b) Sapling", "empty v7 Sapling bundle");
+    }
+    // (c) An Orchard, and then an Ironwood, effect with nActions = 0.
+    for (uint64_t type : {3, 4}) {
+        Wire w = Wire::Decode(LegacyTx());
+        Entry effect;
+        effect.type = type;
+        effect.payload = {0x00, 0x03};
+        w.Insert(EFFECTS, effect);
+        Entry auth;
+        auth.type = type;
+        auth.payload = Concat(Concat(Bytes(32, 0), {0x00}), Concat({0x01, 0x00}, Bytes(64, 0)));
+        w.Insert(AUTHS, auth);
+        ExpectParseError(w.Encode(), "(c) type " + std::to_string(type), "empty v7 Orchard-protocol bundle");
+    }
+}
