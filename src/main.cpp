@@ -2147,12 +2147,9 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
 
     if (tx.IsCoinBase())
     {
-        // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
-        // coinbase input, and the checks below and the BIP 34 check in ContextualCheckBlock
-        // read vin[0]. No public network activates NU8 before coinbase-1 lands.
-        if (tx.IsV7())
-            return state.DoS(100, error("CheckTransaction(): v7 coinbase transactions are not supported yet"),
-                             REJECT_INVALID, "bad-cb-v7-unsupported");
+        // A v7 coinbase transaction has a coinbase bundle instead of a coinbase input
+        // (ZIP 248). Common's decoder already rejected one that spends from any pool
+        // (`BundleRuleError::CoinbaseSpends`), so it has no legacy or PQ inputs.
 
         // There should be no joinsplits in a coinbase transaction
         if (tx.vJoinSplit.size() > 0)
@@ -2190,7 +2187,9 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
             return state.DoS(100, error("CheckTransaction(): coinbase has positive Ironwood value balance"),
                              REJECT_INVALID, "bad-cb-positive-ironwood-valuebalance");
 
-        if (tx.vin[0].scriptSig.size() < 2 || tx.vin[0].scriptSig.size() > 100)
+        // A coinbase script is 2 to 100 bytes. A v7 coinbase transaction has none; its
+        // `coinbaseData` is at most 94 bytes, which Common's decoder checks.
+        if (!tx.IsV7() && (tx.vin[0].scriptSig.size() < 2 || tx.vin[0].scriptSig.size() > 100))
             return state.DoS(100, false, REJECT_INVALID, "bad-cb-length");
     }
     else
