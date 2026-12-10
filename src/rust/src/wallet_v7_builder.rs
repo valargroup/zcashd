@@ -534,7 +534,7 @@ mod tests {
         b.add_pq_output(1, commitment(5), 150_000).unwrap();
         b.add_legacy_output(0, [3; 20], 45_000).unwrap();
         let bytes = build_v7_wallet_tx(b, 5_000, &[]).unwrap();
-        let tx = check(&bytes, &[coin.clone()], &[]);
+        let tx = check(&bytes, std::slice::from_ref(&coin), &[]);
         assert_eq!(tx.pq_parts().unwrap().outputs().len(), 1);
 
         let mut b = new_v7_wallet_builder(&regtest(), 10, &[], &[]).unwrap();
