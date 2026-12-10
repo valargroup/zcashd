@@ -84,12 +84,17 @@ zcash_gtest_SOURCES += \
 	wallet/gtest/test_rpc_wallet.cpp \
 	wallet/gtest/test_wallet_nu8.cpp
 endif
+if ENABLE_NU8DIFF
+zcash_gtest_SOURCES += gtest/test_nu8diff_abi.cpp
+gtest/zcash_gtest-test_nu8diff_abi.$(OBJEXT): test/data/zip0244.json.h
+endif
 
 zcash_gtest_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
 zcash_gtest_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 
 zcash_gtest_LDADD = \
   -lgtest -lgmock \
+  $(LIBNU8DIFF) \
   $(LIBBITCOIN_SERVER) \
   $(LIBBITCOIN_CLI) \
   $(LIBBITCOIN_WALLET) \
