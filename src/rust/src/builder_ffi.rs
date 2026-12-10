@@ -300,41 +300,42 @@ pub(crate) fn shielded_signature_digest(
         type OrchardAuth = InProgress<Unproven, Unauthorized>;
     }
 
-    let txdata: TransactionData<Signable> =
-        if tx.version() == zcash_primitives::transaction::TxVersion::V6 {
-            // Each pool has a distinct digest in v6, even when both use the same circuit.
-            let (orchard, ironwood) = match orchard_bundle {
-                Some(bundle)
-                    if bundle.bundle_version().value_pool() == orchard::ValuePool::Ironwood =>
-                {
-                    (None, Some(bundle.clone()))
-                }
-                bundle => (bundle.cloned(), None),
-            };
-            TransactionData::from_parts_v6(
-                consensus_branch_id,
-                tx.lock_time(),
-                tx.expiry_height(),
-                tx.transparent_bundle()
-                    .cloned()
-                    .map(|b| b.map_authorization(f_transparent)),
-                sapling_bundle.bundle.clone(),
-                orchard,
-                ironwood,
-            )
-        } else {
-            // zcashd builds no v7 transactions yet, so this transaction has no
-            // post-quantum parts.
-            if tx.pq_parts().is_some() {
-                return Err("v7 transactions are not supported".to_string());
+    let txdata: TransactionData<Signable> = if tx.version()
+        == zcash_primitives::transaction::TxVersion::V6
+    {
+        // Each pool has a distinct digest in v6, even when both use the same circuit.
+        let (orchard, ironwood) = match orchard_bundle {
+            Some(bundle)
+                if bundle.bundle_version().value_pool() == orchard::ValuePool::Ironwood =>
+            {
+                (None, Some(bundle.clone()))
             }
-            tx.into_data().map_bundles(
-                |b| b.map(|b| b.map_authorization(f_transparent)),
-                |_| sapling_bundle.bundle.clone(),
-                |_| orchard_bundle.cloned(),
-                |_| None,
-            )
+            bundle => (bundle.cloned(), None),
         };
+        TransactionData::from_parts_v6(
+            consensus_branch_id,
+            tx.lock_time(),
+            tx.expiry_height(),
+            tx.transparent_bundle()
+                .cloned()
+                .map(|b| b.map_authorization(f_transparent)),
+            sapling_bundle.bundle.clone(),
+            orchard,
+            ironwood,
+        )
+    } else {
+        // zcashd builds no v7 transactions yet, so reject v7 regardless of
+        // whether it carries post-quantum parts.
+        if tx.version() == zcash_primitives::transaction::TxVersion::V7 || tx.pq_parts().is_some() {
+            return Err("v7 transactions are not supported".to_string());
+        }
+        tx.into_data().map_bundles(
+            |b| b.map(|b| b.map_authorization(f_transparent)),
+            |_| sapling_bundle.bundle.clone(),
+            |_| orchard_bundle.cloned(),
+            |_| None,
+        )
+    };
     let txid_parts = txdata.digest(TxIdDigester);
 
     let sighash = signature_hash(&txdata, &SignableInput::Shielded, &txid_parts)
