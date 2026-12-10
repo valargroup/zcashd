@@ -138,9 +138,11 @@ class ScopedFakeTip
     CBlockIndex* previous;
 
 public:
-    explicit ScopedFakeTip(const CBlock& block) :
+    explicit ScopedFakeTip(const CBlock& block, CBlockIndex* parent = nullptr) :
         hash(block.GetHash()), index(block), previous(chainActive.Tip())
     {
+        index.pprev = parent;
+        index.nHeight = parent ? parent->nHeight + 1 : 0;
         mapBlockIndex.insert(std::make_pair(hash, &index));
         chainActive.SetTip(&index);
     }
@@ -149,8 +151,41 @@ public:
         chainActive.SetTip(previous);
         mapBlockIndex.erase(hash);
     }
+    CBlockIndex* Index() { return &index; }
     ScopedFakeTip(const ScopedFakeTip&) = delete;
     ScopedFakeTip& operator=(const ScopedFakeTip&) = delete;
+};
+
+/** RAII guard that activates NU8 on regtest and always deactivates it on scope exit. */
+class ScopedNu8Regtest
+{
+public:
+    explicit ScopedNu8Regtest(int nu8Height)
+    {
+        RegtestActivateNU8(false, nu8Height);
+    }
+    ~ScopedNu8Regtest()
+    {
+        RegtestDeactivateNU8();
+    }
+    ScopedNu8Regtest(const ScopedNu8Regtest&) = delete;
+    ScopedNu8Regtest& operator=(const ScopedNu8Regtest&) = delete;
+};
+
+/** RAII guard for LoadGlobalWallet / UnloadGlobalWallet. */
+class ScopedGlobalWallet
+{
+public:
+    ScopedGlobalWallet()
+    {
+        LoadGlobalWallet();
+    }
+    ~ScopedGlobalWallet()
+    {
+        UnloadGlobalWallet();
+    }
+    ScopedGlobalWallet(const ScopedGlobalWallet&) = delete;
+    ScopedGlobalWallet& operator=(const ScopedGlobalWallet&) = delete;
 };
 
 /** The fee of the transaction that V7PayingLegacyAndPq builds. */
@@ -466,17 +501,21 @@ TEST(WalletZip219, RefusesSaplingOutputWithNonSaplingInput)
 {
     for (bool nu8Active : {true, false}) {
         // The fake tip is block 0, so the next block is 1.
-        RegtestActivateNU8(false, nu8Active ? 1 : 2);
-        LoadGlobalWallet();
+        ScopedNu8Regtest nu8Guard(nu8Active ? 1 : 2);
+        ScopedGlobalWallet globalWallet;
         {
             LOCK2(cs_main, pwalletMain->cs_wallet);
             if (!pwalletMain->HaveMnemonicSeed()) {
                 pwalletMain->GenerateNewSeed();
             }
 
-            auto [ufvk, account] = pwalletMain->GenerateNewUnifiedSpendingKey();
+            auto generatedAccount = pwalletMain->GenerateNewUnifiedSpendingKey();
+            const UnifiedFullViewingKey& ufvk = generatedAccount.first;
+            const libzcash::AccountId account = generatedAccount.second;
             auto selector = pwalletMain->ZTXOSelectorForAccount(
                     account, true, TransparentCoinbasePolicy::Allow).value();
+            auto ufvkSelector = pwalletMain->ZTXOSelectorForViewingKey(
+                    ufvk, true, TransparentCoinbasePolicy::Allow).value();
             auto saplingSource = ufvk.GetSaplingKey().value().FindAddress(diversifier_index_t{0}).first;
             auto taddr = pwalletMain->GenerateNewKey(true).GetID();
 
@@ -518,6 +557,8 @@ TEST(WalletZip219, RefusesSaplingOutputWithNonSaplingInput)
             coinbaseOnly.utxos.emplace_back(&coinbaseWtx, 0, std::nullopt, 100, true, true);
 
             auto [otherUfvk, otherAccount] = pwalletMain->GenerateNewUnifiedSpendingKey();
+            auto otherSelector = pwalletMain->ZTXOSelectorForAccount(
+                    otherAccount, true, TransparentCoinbasePolicy::Allow).value();
             auto saplingRecipient = otherUfvk.GetSaplingKey().value().FindAddress(diversifier_index_t{0}).first;
             auto transparentRecipient = pwalletMain->GenerateNewKey(true).GetID();
 
@@ -541,6 +582,32 @@ TEST(WalletZip219, RefusesSaplingOutputWithNonSaplingInput)
                 return !result.has_value()
                     && std::holds_alternative<Zip219SaplingOutputError>(result.error());
             };
+            auto verifyOwnedAccountChange = [&](const TransactionEffects& effects) {
+                const ResolvedPayment* changePayment = nullptr;
+                for (const auto& p : effects.GetPayments().GetResolvedPayments()) {
+                    if (p.isInternal) {
+                        changePayment = &p;
+                    }
+                }
+                ASSERT_NE(changePayment, nullptr);
+                const auto* changeKeyId = std::get_if<CKeyID>(&changePayment->address);
+                ASSERT_NE(changeKeyId, nullptr);
+                EXPECT_TRUE(pwalletMain->HaveKey(*changeKeyId));
+                CTxOut changeOut(changePayment->amount, GetScriptForDestination(*changeKeyId));
+                EXPECT_EQ(pwalletMain->IsMine(changeOut), ISMINE_SPENDABLE);
+                EXPECT_TRUE(pwalletMain->IsChange(changeOut));
+                EXPECT_TRUE(pwalletMain->IsInternalRecipient(*changeKeyId));
+                EXPECT_EQ(
+                    pwalletMain->GetPaymentAddressForRecipient(uint256(), *changeKeyId).second,
+                    RecipientType::WalletInternalAddress);
+                EXPECT_TRUE(pwalletMain->SelectorMatchesAddress(selector, *changeKeyId));
+                EXPECT_TRUE(pwalletMain->SelectorMatchesAddress(ufvkSelector, *changeKeyId));
+                EXPECT_FALSE(pwalletMain->SelectorMatchesAddress(
+                    CWallet::LegacyTransparentZTXOSelector(true, TransparentCoinbasePolicy::Allow),
+                    *changeKeyId));
+                EXPECT_FALSE(pwalletMain->SelectorMatchesAddress(otherSelector, *changeKeyId));
+            };
+
             std::vector<Payment> toSapling{Payment(saplingRecipient, COIN / 2, std::nullopt)};
             std::vector<Payment> allToSapling{Payment(saplingRecipient, COIN, std::nullopt)};
             std::vector<Payment> toTransparent{Payment(transparentRecipient, COIN / 2, std::nullopt)};
@@ -564,12 +631,15 @@ TEST(WalletZip219, RefusesSaplingOutputWithNonSaplingInput)
             // case-156: shielding coinbase coins to Sapling.
             auto shield = prepare(coinbaseOnly, NetAmountRecipient(saplingRecipient, std::nullopt));
             EXPECT_EQ(refused(shield), nu8Active);
-            // An account's transparent send gets Sapling change before NU8 and transparent
-            // change from NU8.
+            // An account's transparent send gets Sapling change before NU8 and owned,
+            // tracked internal transparent change from NU8.
             auto t = prepare(transparentOnly, toTransparent);
             ASSERT_TRUE(t.has_value()) << nu8Active << describe(t);
             EXPECT_EQ(t->GetPayments().GetResolvedPayments().size(), 2);
             EXPECT_EQ(t->GetPayments().HasSaplingRecipient(), !nu8Active);
+            if (nu8Active) {
+                verifyOwnedAccountChange(t.value());
+            }
 
             // The Sapling note covers the payment and the fee without inputs, so the first
             // fee iteration picks Sapling change. The fee for the Sapling spend then needs
@@ -582,6 +652,9 @@ TEST(WalletZip219, RefusesSaplingOutputWithNonSaplingInput)
             ASSERT_TRUE(iterated.has_value()) << nu8Active << describe(iterated);
             EXPECT_FALSE(iterated->GetSpendable().utxos.empty());
             EXPECT_EQ(iterated->GetPayments().HasSaplingRecipient(), !nu8Active);
+            if (nu8Active) {
+                verifyOwnedAccountChange(iterated.value());
+            }
 
             // From NU8, a Unified Address with transparent and Sapling receivers resolves to
             // its transparent receiver when the inputs are transparent.
@@ -593,10 +666,64 @@ TEST(WalletZip219, RefusesSaplingOutputWithNonSaplingInput)
             auto ua = prepare(transparentOnly, toUa);
             ASSERT_TRUE(ua.has_value()) << nu8Active << describe(ua);
             EXPECT_EQ(ua->GetPayments().HasSaplingRecipient(), !nu8Active);
+            if (nu8Active) {
+                verifyOwnedAccountChange(ua.value());
+            }
             // From Sapling inputs it still pays the Sapling receiver.
             auto uaFromSapling = prepare(saplingOnly, toUa);
             ASSERT_TRUE(uaFromSapling.has_value()) << nu8Active << describe(uaFromSapling);
             EXPECT_TRUE(uaFromSapling->GetPayments().HasSaplingRecipient());
+
+            // When both Sapling and transparent inputs are available but Sapling alone
+            // funds the UA send, avoidSapling must NOT prematurely downgrade to transparent.
+            auto uaFromMixed = prepare(saplingAndTransparent, toUa);
+            ASSERT_TRUE(uaFromMixed.has_value()) << nu8Active << describe(uaFromMixed);
+            EXPECT_TRUE(uaFromMixed->GetSpendable().utxos.empty());
+            EXPECT_TRUE(uaFromMixed->GetPayments().HasSaplingRecipient());
+            EXPECT_FALSE(uaFromMixed->GetPayments().HasTransparentRecipient());
+
+            // A memo-bearing UA payment stays Sapling when Sapling alone funds it, and is
+            // refused cleanly with Zip219SaplingOutputError (never silently dropping the
+            // memo) when non-Sapling inputs are required at NU8.
+            auto memo = Memo::FromText("deposit-123").value();
+            std::vector<Payment> toUaWithMemo{Payment(uaRecipient, COIN / 2, memo)};
+            auto uaMemoMixed = prepare(saplingAndTransparent, toUaWithMemo);
+            ASSERT_TRUE(uaMemoMixed.has_value()) << nu8Active << describe(uaMemoMixed);
+            EXPECT_TRUE(uaMemoMixed->GetSpendable().utxos.empty());
+            EXPECT_TRUE(uaMemoMixed->GetPayments().HasSaplingRecipient());
+            EXPECT_EQ(uaMemoMixed->GetPayments().GetResolvedPayments()[0].memo, memo);
+
+            auto uaMemoFromTransparent = prepare(transparentOnly, toUaWithMemo);
+            EXPECT_EQ(refused(uaMemoFromTransparent), nu8Active) << describe(uaMemoFromTransparent);
+            if (!nu8Active) {
+                ASSERT_TRUE(uaMemoFromTransparent.has_value());
+                EXPECT_EQ(uaMemoFromTransparent->GetPayments().GetResolvedPayments()[0].memo, memo);
+            }
+
+            // When Sapling notes are insufficient so transparent inputs are required, a UA
+            // without a memo redirects to transparent at NU8, while a memo-bearing UA refuses.
+            SpendableInputs smallSaplingAndTransparent;
+            smallSaplingAndTransparent.saplingNoteEntries.push_back(saplingNote(COIN / 4));
+            smallSaplingAndTransparent.utxos.emplace_back(&wtx, 0, std::nullopt, 100, true);
+            auto uaMixedNeedsT = prepare(smallSaplingAndTransparent, toUa);
+            ASSERT_TRUE(uaMixedNeedsT.has_value()) << nu8Active << describe(uaMixedNeedsT);
+            EXPECT_FALSE(uaMixedNeedsT->GetSpendable().utxos.empty());
+            EXPECT_EQ(uaMixedNeedsT->GetPayments().HasSaplingRecipient(), !nu8Active);
+            auto uaMemoMixedNeedsT = prepare(smallSaplingAndTransparent, toUaWithMemo);
+            EXPECT_EQ(refused(uaMemoMixedNeedsT), nu8Active) << describe(uaMemoMixedNeedsT);
+
+            // NetAmountRecipient (mirroring z_mergetoaddress) from transparent inputs to a
+            // pre-NU8 UA resolves to transparent from NU8 unless a memo or coinbase input
+            // prevents transparent resolution.
+            auto mergeUa = prepare(transparentOnly, NetAmountRecipient(uaRecipient, std::nullopt));
+            ASSERT_TRUE(mergeUa.has_value()) << nu8Active << describe(mergeUa);
+            EXPECT_EQ(mergeUa->GetPayments().HasSaplingRecipient(), !nu8Active);
+            EXPECT_EQ(mergeUa->GetPayments().HasTransparentRecipient(), nu8Active);
+            auto mergeUaMemo = prepare(transparentOnly, NetAmountRecipient(uaRecipient, memo));
+            EXPECT_EQ(refused(mergeUaMemo), nu8Active) << describe(mergeUaMemo);
+            auto shieldCoinbaseUa = prepare(coinbaseOnly, NetAmountRecipient(uaRecipient, std::nullopt));
+            EXPECT_EQ(refused(shieldCoinbaseUa), nu8Active) << describe(shieldCoinbaseUa);
+
             // A legacy transparent send keeps transparent change, at NU8 too.
             auto legacy = builder.PrepareTransaction(
                     *pwalletMain,
@@ -612,7 +739,446 @@ TEST(WalletZip219, RefusesSaplingOutputWithNonSaplingInput)
             EXPECT_EQ(legacy->GetPayments().GetResolvedPayments().size(), 2);
             EXPECT_FALSE(legacy->GetPayments().HasSaplingRecipient());
         }
-        UnloadGlobalWallet();
-        RegtestDeactivateNU8();
+    }
+}
+
+// Unified account / UA / UFVK internal transparent change at NU8 is persisted, recognized
+// as spendable change, attributed to the originating account across wallet reloads
+// (LoadWallet -> LoadCaches), and never emitted for watch-only non-account UFVKs.
+TEST(WalletZip219, InternalTransparentChangeSurvivesReloadAndSelectors)
+{
+    ScopedNu8Regtest nu8Guard(1);
+    ScopedFileWallet fileWallet;
+    CWallet& wallet = *fileWallet.wallet;
+
+    CKeyID changeKeyId;
+    libzcash::AccountId account0;
+    libzcash::AccountId account1;
+    std::optional<UnifiedFullViewingKey> ufvk0;
+    CBlock block;
+    CTransaction changeTx;
+    {
+        LOCK2(cs_main, wallet.cs_wallet);
+        auto [fvk0, acct0] = wallet.GenerateNewUnifiedSpendingKey();
+        auto [fvk1, acct1] = wallet.GenerateNewUnifiedSpendingKey();
+        ufvk0 = fvk0;
+        account0 = acct0;
+        account1 = acct1;
+
+        auto uaRes = wallet.GenerateUnifiedAddress(
+            account0, {ReceiverType::P2PKH, ReceiverType::Orchard});
+        auto uaPair = std::get<std::pair<UnifiedAddress, diversifier_index_t>>(uaRes);
+        auto ua0 = uaPair.first;
+        auto uaP2pkh = ua0.GetP2PKHReceiver().value();
+
+        CMutableTransaction fundingMtx =
+            CreateNewContextualCMutableTransaction(Params().GetConsensus(), 1, false);
+        fundingMtx.vout.push_back(CTxOut(COIN, GetScriptForDestination(uaP2pkh)));
+        CWalletTx fundingWtx(&wallet, fundingMtx);
+        wallet.LoadWalletTx(fundingWtx);
+
+        block.vtx.push_back(fundingWtx);
+        block.hashMerkleRoot = BlockMerkleRoot(block);
+        ScopedFakeTip tip(block);
+        ASSERT_EQ(chainActive.Height(), 0);
+
+        SpendableInputs transparentOnly;
+        transparentOnly.utxos.emplace_back(&fundingWtx, 0, uaP2pkh, 100, true);
+        auto recipient = wallet.GenerateNewKey(true).GetID();
+        std::vector<Payment> toTransparent{Payment(recipient, COIN / 2, std::nullopt)};
+        WalletTxBuilder builder(Params(), minRelayTxFee);
+
+        auto acctSelector = wallet.ZTXOSelectorForAccount(
+            account0, true, TransparentCoinbasePolicy::Allow).value();
+        auto uaSelector = wallet.ZTXOSelectorForAddress(
+            ua0,
+            true,
+            TransparentCoinbasePolicy::Allow,
+            UnifiedAccountSpendingPolicy::ShieldedWithSingleTransparentAddress).value();
+        ASSERT_TRUE(std::holds_alternative<UnifiedAddress>(uaSelector.GetPattern()));
+        auto ufvkSelector = wallet.ZTXOSelectorForViewingKey(
+            ufvk0.value(), true, TransparentCoinbasePolicy::Allow).value();
+
+        auto checkSelector = [&](const ZTXOSelector& sel) -> CKeyID {
+            auto res = builder.PrepareTransaction(
+                wallet,
+                sel,
+                transparentOnly,
+                toTransparent,
+                chainActive,
+                TransactionStrategy(PrivacyPolicy::AllowFullyTransparent),
+                std::nullopt,
+                1);
+            EXPECT_TRUE(res.has_value());
+            if (!res.has_value()) return CKeyID();
+            EXPECT_FALSE(res->GetPayments().HasSaplingRecipient());
+            for (const auto& p : res->GetPayments().GetResolvedPayments()) {
+                if (p.isInternal) {
+                    const auto* keyId = std::get_if<CKeyID>(&p.address);
+                    EXPECT_NE(keyId, nullptr);
+                    if (keyId != nullptr) return *keyId;
+                }
+            }
+            return CKeyID();
+        };
+
+        changeKeyId = checkSelector(acctSelector);
+        ASSERT_FALSE(changeKeyId.IsNull());
+        EXPECT_EQ(checkSelector(uaSelector), changeKeyId);
+        EXPECT_EQ(checkSelector(ufvkSelector), changeKeyId);
+
+        EXPECT_TRUE(wallet.HaveKey(changeKeyId));
+        CTxOut changeOut(COIN / 4, GetScriptForDestination(changeKeyId));
+        EXPECT_EQ(wallet.IsMine(changeOut), ISMINE_SPENDABLE);
+        EXPECT_TRUE(wallet.IsChange(changeOut));
+        EXPECT_TRUE(wallet.IsInternalRecipient(changeKeyId));
+
+        // Watch-only UFVK not backed by a wallet account must never emit an unowned
+        // transparent change address; it refuses cleanly under ZIP 219 instead.
+        auto foreignSeed = MnemonicSeed::Random(Params().BIP44CoinType());
+        auto foreignUfvk = ZcashdUnifiedSpendingKey::ForAccount(
+            foreignSeed, Params().BIP44CoinType(), 0).value().ToFullViewingKey();
+        ASSERT_TRUE(wallet.AddUnifiedFullViewingKey(foreignUfvk));
+        auto foreignZufvk =
+            ZcashdUnifiedFullViewingKey::FromUnifiedFullViewingKey(Params(), foreignUfvk);
+        auto foreignChangeKeyId =
+            foreignZufvk.GetTransparentKey().value().GetChangeAddress(diversifier_index_t(0)).value();
+        auto foreignUfvkSelector = wallet.ZTXOSelectorForViewingKey(
+            foreignUfvk, false, TransparentCoinbasePolicy::Allow).value();
+        ASSERT_TRUE(std::holds_alternative<UnifiedFullViewingKey>(foreignUfvkSelector.GetPattern()));
+        auto watchOnlyRes = builder.PrepareTransaction(
+            wallet,
+            foreignUfvkSelector,
+            transparentOnly,
+            toTransparent,
+            chainActive,
+            TransactionStrategy(PrivacyPolicy::AllowFullyTransparent),
+            std::nullopt,
+            1);
+        ASSERT_FALSE(watchOnlyRes.has_value());
+        EXPECT_TRUE(std::holds_alternative<Zip219SaplingOutputError>(watchOnlyRes.error()));
+        EXPECT_FALSE(wallet.HaveKey(foreignChangeKeyId));
+
+        // Verify the UnifiedFullViewingKey arm of SelectorMatchesAddress consults the
+        // internal transparent address map.
+        EXPECT_FALSE(wallet.SelectorMatchesAddress(foreignUfvkSelector, foreignChangeKeyId));
+        ASSERT_TRUE(wallet.AddInternalTransparentAddressForUFVK(
+            foreignZufvk.GetKeyID(), foreignChangeKeyId));
+        EXPECT_TRUE(wallet.SelectorMatchesAddress(foreignUfvkSelector, foreignChangeKeyId));
+
+        // Persist a transaction paying the internal transparent change address.
+        CMutableTransaction changeMtx =
+            CreateNewContextualCMutableTransaction(Params().GetConsensus(), 1, false);
+        changeMtx.vin.push_back(CTxIn(COutPoint(uint256S("abcd"), 0)));
+        changeMtx.vout.push_back(changeOut);
+        changeTx = CTransaction(changeMtx);
+        auto decrypted = wallet.TryDecryptShieldedOutputs(changeTx);
+        ASSERT_TRUE(wallet.AddToWalletIfInvolvingMe(
+            Params().GetConsensus(), changeTx, nullptr, 1, decrypted, false));
+    }
+
+    // Flush and reload wallet_nu8.dat from scratch through LoadWallet -> LoadCaches.
+    wallet.Flush();
+    CWallet reloaded(Params(), "wallet_nu8.dat");
+    bool firstRun = false;
+    ASSERT_EQ(reloaded.LoadWallet(firstRun), DB_LOAD_OK);
+    ASSERT_TRUE(reloaded.HaveMnemonicSeed());
+
+    {
+        LOCK2(cs_main, reloaded.cs_wallet);
+        CBlock changeBlock;
+        changeBlock.vtx.push_back(changeTx);
+        changeBlock.hashMerkleRoot = BlockMerkleRoot(changeBlock);
+        ScopedFakeTip tip(changeBlock);
+        ASSERT_EQ(reloaded.mapWallet.count(changeTx.GetHash()), 1);
+        reloaded.mapWallet.at(changeTx.GetHash()).SetMerkleBranch(changeBlock);
+
+        EXPECT_TRUE(reloaded.HaveKey(changeKeyId));
+        CTxOut changeOut(COIN / 4, GetScriptForDestination(changeKeyId));
+        EXPECT_EQ(reloaded.IsMine(changeOut), ISMINE_SPENDABLE);
+        EXPECT_TRUE(reloaded.IsChange(changeOut));
+        EXPECT_TRUE(reloaded.IsInternalRecipient(changeKeyId));
+        EXPECT_EQ(
+            reloaded.GetPaymentAddressForRecipient(changeTx.GetHash(), changeKeyId).second,
+            RecipientType::WalletInternalAddress);
+
+        auto acct0Selector = reloaded.ZTXOSelectorForAccount(
+            account0, true, TransparentCoinbasePolicy::Allow).value();
+        auto acct1Selector = reloaded.ZTXOSelectorForAccount(
+            account1, true, TransparentCoinbasePolicy::Allow).value();
+        auto ufvk0Selector = reloaded.ZTXOSelectorForViewingKey(
+            ufvk0.value(), true, TransparentCoinbasePolicy::Allow).value();
+        auto legacySelector = CWallet::LegacyTransparentZTXOSelector(
+            true, TransparentCoinbasePolicy::Allow);
+
+        auto acct0Inputs = reloaded.FindSpendableInputs(acct0Selector, 1, std::nullopt);
+        ASSERT_EQ(acct0Inputs.utxos.size(), 1);
+        EXPECT_EQ(acct0Inputs.utxos[0].tx->GetHash(), changeTx.GetHash());
+        EXPECT_EQ(acct0Inputs.utxos[0].i, 0);
+
+        auto ufvk0Inputs = reloaded.FindSpendableInputs(ufvk0Selector, 1, std::nullopt);
+        ASSERT_EQ(ufvk0Inputs.utxos.size(), 1);
+        EXPECT_EQ(ufvk0Inputs.utxos[0].tx->GetHash(), changeTx.GetHash());
+
+        EXPECT_TRUE(reloaded.FindSpendableInputs(acct1Selector, 1, std::nullopt).utxos.empty());
+        EXPECT_TRUE(reloaded.FindSpendableInputs(legacySelector, 1, std::nullopt).utxos.empty());
+    }
+
+    // A pre-mnemonic wallet (no mnemonicHDChain) using LegacyTransparentZTXOSelector
+    // must not throw in GetUnifiedFullViewingKeyByAccount during change resolution.
+    CWallet preMnemonicWallet(Params());
+    {
+        LOCK2(cs_main, preMnemonicWallet.cs_wallet);
+        CKey legacyKey = AddTestCKeyToKeyStore(preMnemonicWallet);
+        auto legacyDest = legacyKey.GetPubKey().GetID();
+        CMutableTransaction mtx =
+            CreateNewContextualCMutableTransaction(Params().GetConsensus(), 1, false);
+        mtx.vout.push_back(CTxOut(COIN, GetScriptForDestination(legacyDest)));
+        CWalletTx wtx(&preMnemonicWallet, mtx);
+        preMnemonicWallet.LoadWalletTx(wtx);
+        CBlock legacyBlock;
+        legacyBlock.vtx.push_back(wtx);
+        legacyBlock.hashMerkleRoot = BlockMerkleRoot(legacyBlock);
+        ScopedFakeTip tip(legacyBlock);
+
+        SpendableInputs legacyInputs;
+        legacyInputs.utxos.emplace_back(&wtx, 0, legacyDest, 100, true);
+        std::vector<Payment> toSapling{
+            Payment(ufvk0.value().GetSaplingKey().value().FindAddress(diversifier_index_t{0}).first,
+                    COIN / 2, std::nullopt)};
+        WalletTxBuilder builder(Params(), minRelayTxFee);
+        auto res = builder.PrepareTransaction(
+            preMnemonicWallet,
+            CWallet::LegacyTransparentZTXOSelector(true, TransparentCoinbasePolicy::Disallow),
+            legacyInputs,
+            toSapling,
+            chainActive,
+            TransactionStrategy(PrivacyPolicy::AllowRevealedSenders),
+            std::nullopt,
+            1);
+        ASSERT_FALSE(res.has_value());
+        EXPECT_EQ(
+            std::get<AddressResolutionError>(res.error()),
+            AddressResolutionError::TransparentChangeNotAllowed);
+    }
+}
+
+// ApproveAndBuild re-checks ZIP 219 against the current chain tip height so a transaction
+// prepared at H_NU8 - 1 cannot be built if the tip crosses H_NU8 before approval.
+TEST(WalletZip219, ApproveAndBuildRejectsNu8BoundaryCrossing)
+{
+    // NU8 activates at height 2: tip height 0 -> nextBlockHeight 1 (pre-NU8);
+    // advancing tip to height 1 -> nextBlockHeight 2 (NU8 active).
+    ScopedNu8Regtest nu8Guard(2);
+    ScopedGlobalWallet globalWallet;
+
+    std::optional<TransactionEffects> effects;
+    CBlock block0;
+    CBlock block1;
+    std::unique_ptr<ScopedFakeTip> tip0;
+    {
+        LOCK2(cs_main, pwalletMain->cs_wallet);
+        auto [ufvk, account] = pwalletMain->GenerateNewUnifiedSpendingKey();
+        auto selector = pwalletMain->ZTXOSelectorForAccount(
+            account, true, TransparentCoinbasePolicy::Allow).value();
+        auto taddr = pwalletMain->GenerateNewKey(true).GetID();
+        auto saplingRecipient = ufvk.GetSaplingKey().value().FindAddress(diversifier_index_t{0}).first;
+
+        CMutableTransaction mtx =
+            CreateNewContextualCMutableTransaction(Params().GetConsensus(), 1, false);
+        mtx.vout.push_back(CTxOut(COIN, GetScriptForDestination(taddr)));
+        CWalletTx wtx(pwalletMain, mtx);
+        pwalletMain->LoadWalletTx(wtx);
+
+        block0.vtx.push_back(wtx);
+        block0.hashMerkleRoot = BlockMerkleRoot(block0);
+        tip0 = std::make_unique<ScopedFakeTip>(block0);
+        ASSERT_EQ(chainActive.Height(), 0);
+
+        SpendableInputs transparentOnly;
+        transparentOnly.utxos.emplace_back(&wtx, 0, taddr, 100, true);
+        std::vector<Payment> toSapling{Payment(saplingRecipient, COIN / 2, std::nullopt)};
+        WalletTxBuilder builder(Params(), minRelayTxFee);
+        auto prepared = builder.PrepareTransaction(
+            *pwalletMain,
+            selector,
+            transparentOnly,
+            toSapling,
+            chainActive,
+            TransactionStrategy(PrivacyPolicy::AllowFullyTransparent),
+            std::nullopt,
+            1);
+        ASSERT_TRUE(prepared.has_value());
+        EXPECT_TRUE(prepared->GetPayments().HasSaplingRecipient());
+        EXPECT_TRUE(prepared->GetSpendable().HasNonSaplingInputs());
+        effects = std::move(prepared.value());
+    }
+
+    // Advance the chain tip to height 1 so nextBlockHeight == 2 (NU8).
+    block1.hashPrevBlock = block0.GetHash();
+    block1.nTime = block0.nTime + 1;
+    ScopedFakeTip tip1(block1, tip0->Index());
+    ASSERT_EQ(chainActive.Height(), 1);
+
+    auto built = effects->ApproveAndBuild(
+        Params(),
+        *pwalletMain,
+        chainActive,
+        TransactionStrategy(PrivacyPolicy::AllowFullyTransparent));
+    EXPECT_FALSE(built.IsTx());
+    EXPECT_EQ(
+        built.GetError(),
+        "The target height crossed NU8 during transaction construction. Retry the operation.");
+}
+
+// In IterateLimit, switching change from Sapling to transparent when inputs gain a
+// transparent coin can raise the conventional fee by 1,000 zats (e.g., 2 Sapling spends +
+// 1 transparent input + 2 transparent recipient outputs: 4 -> 5 logical actions). Pinning
+// the non-Sapling change address and re-running convergence must either pull an extra note
+// or report the accurate InvalidFundsError rather than falling back to Sapling change.
+TEST(WalletZip219, IterateLimitChangeSwitchFeeIncrease)
+{
+    ScopedNu8Regtest nu8Guard(1);
+    ScopedGlobalWallet globalWallet;
+    LOCK2(cs_main, pwalletMain->cs_wallet);
+
+    auto [ufvk, account] = pwalletMain->GenerateNewUnifiedSpendingKey();
+    auto selector = pwalletMain->ZTXOSelectorForAccount(
+        account, true, TransparentCoinbasePolicy::Allow).value();
+    auto saplingSource = ufvk.GetSaplingKey().value().FindAddress(diversifier_index_t{0}).first;
+    auto taddr = pwalletMain->GenerateNewKey(true).GetID();
+    auto tRecip1 = pwalletMain->GenerateNewKey(true).GetID();
+    auto tRecip2 = pwalletMain->GenerateNewKey(true).GetID();
+
+    auto makeUtxoTx = [&](CAmount value) {
+        CMutableTransaction mtx =
+            CreateNewContextualCMutableTransaction(Params().GetConsensus(), 1, false);
+        mtx.vout.push_back(CTxOut(value, GetScriptForDestination(taddr)));
+        CWalletTx wtx(pwalletMain, mtx);
+        pwalletMain->LoadWalletTx(wtx);
+        return wtx;
+    };
+    auto saplingNote = [&](CAmount value) {
+        return SaplingNoteEntry{
+            SaplingOutPoint{},
+            saplingSource,
+            SaplingNote(saplingSource, value, Zip212Enabled::AfterZip212),
+            {},
+            100};
+    };
+
+    CWalletTx wtx2000 = makeUtxoTx(2000);
+    CWalletTx wtx1500 = makeUtxoTx(1500);
+    CWalletTx wtx2030 = makeUtxoTx(2030);
+    CWalletTx wtx5500 = makeUtxoTx(5500);
+    CWalletTx wtx52000 = makeUtxoTx(52000);
+
+    CBlock block;
+    block.vtx.push_back(wtx2000);
+    block.hashMerkleRoot = BlockMerkleRoot(block);
+    ScopedFakeTip tip(block);
+    ASSERT_EQ(chainActive.Height(), 0);
+
+    std::vector<Payment> twoTransparent{
+        Payment(tRecip1, 100000, std::nullopt),
+        Payment(tRecip2, 100000, std::nullopt),
+    };
+    WalletTxBuilder builder(Params(), minRelayTxFee);
+    auto prepare = [&](const SpendableInputs& inputs, const std::vector<Payment>& payments) {
+        return builder.PrepareTransaction(
+            *pwalletMain,
+            selector,
+            inputs,
+            payments,
+            chainActive,
+            TransactionStrategy(PrivacyPolicy::AllowFullyTransparent),
+            std::nullopt,
+            1);
+    };
+
+    // Case 1: 2 Sapling notes (101,500 + 101,500 = 203,000) + 1 transparent coin (2,000) = 205,000.
+    // Switching from Sapling change (fee 4,000, change 1,000) to transparent change (fee 5,000,
+    // change 0) produces phantom change, so PrepareTransaction reports PhantomChangeError.
+    {
+        SpendableInputs inputs;
+        inputs.saplingNoteEntries.push_back(saplingNote(101500));
+        inputs.saplingNoteEntries.push_back(saplingNote(101500));
+        inputs.utxos.emplace_back(&wtx2000, 0, taddr, 100, true);
+        auto res = prepare(inputs, twoTransparent);
+        ASSERT_FALSE(res.has_value());
+        ASSERT_TRUE(std::holds_alternative<InvalidFundsError>(res.error()));
+        EXPECT_TRUE(std::holds_alternative<PhantomChangeError>(
+            std::get<InvalidFundsError>(res.error()).reason));
+    }
+
+    // Case 2: Total 204,500 -> transparent change fee 5,000 leaves -500 -> InsufficientFundsError.
+    {
+        SpendableInputs inputs;
+        inputs.saplingNoteEntries.push_back(saplingNote(101500));
+        inputs.saplingNoteEntries.push_back(saplingNote(101500));
+        inputs.utxos.emplace_back(&wtx1500, 0, taddr, 100, true);
+        auto res = prepare(inputs, twoTransparent);
+        ASSERT_FALSE(res.has_value());
+        ASSERT_TRUE(std::holds_alternative<InvalidFundsError>(res.error()));
+        EXPECT_TRUE(std::holds_alternative<InsufficientFundsError>(
+            std::get<InvalidFundsError>(res.error()).reason));
+    }
+
+    // Case 3: Total 205,030 -> transparent change fee 5,000 leaves 30 (< dust) -> DustThresholdError.
+    {
+        SpendableInputs inputs;
+        inputs.saplingNoteEntries.push_back(saplingNote(101500));
+        inputs.saplingNoteEntries.push_back(saplingNote(101500));
+        inputs.utxos.emplace_back(&wtx2030, 0, taddr, 100, true);
+        auto res = prepare(inputs, twoTransparent);
+        ASSERT_FALSE(res.has_value());
+        ASSERT_TRUE(std::holds_alternative<InvalidFundsError>(res.error()));
+        EXPECT_TRUE(std::holds_alternative<DustThresholdError>(
+            std::get<InvalidFundsError>(res.error()).reason));
+    }
+
+    // Case 4: Extra unused Sapling note available (S1=100,000, S2=99,500, S3=3,500, T=5,500).
+    // First loop exits with Sapling change using T + S1 + S2 = 205,000 (leaving S3 unused).
+    // Switching to transparent change raises fee to 5,000 (change 0), so pinned re-convergence
+    // pulls in S3 and converges to fee 6,000 with 2,500 transparent change and no Sapling output.
+    {
+        SpendableInputs inputs;
+        inputs.saplingNoteEntries.push_back(saplingNote(100000));
+        inputs.saplingNoteEntries.push_back(saplingNote(99500));
+        inputs.saplingNoteEntries.push_back(saplingNote(3500));
+        inputs.utxos.emplace_back(&wtx5500, 0, taddr, 100, true);
+        auto res = prepare(inputs, twoTransparent);
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(res->GetSpendable().saplingNoteEntries.size(), 3);
+        EXPECT_EQ(res->GetSpendable().utxos.size(), 1);
+        EXPECT_EQ(res->GetFee(), 6000);
+        EXPECT_FALSE(res->GetPayments().HasSaplingRecipient());
+        ASSERT_EQ(res->GetPayments().GetResolvedPayments().size(), 3);
+        const auto& change = res->GetPayments().GetResolvedPayments().back();
+        EXPECT_TRUE(change.isInternal);
+        EXPECT_EQ(change.amount, 2500);
+        const auto* changeKeyId = std::get_if<CKeyID>(&change.address);
+        ASSERT_NE(changeKeyId, nullptr);
+        EXPECT_TRUE(pwalletMain->HaveKey(*changeKeyId));
+        EXPECT_TRUE(pwalletMain->IsChange(CTxOut(change.amount, GetScriptForDestination(*changeKeyId))));
+    }
+
+    // Case 5: Exact-funds transparent send (52,000) to a pre-NU8 UA (50,000, no memo).
+    // Pass 1 (Sapling receiver) needs 53,000 and fails with InvalidFundsError; Pass 2
+    // (avoidSapling = true, transparent receiver) needs 52,000 and succeeds.
+    {
+        auto [otherUfvk, otherAccount] = pwalletMain->GenerateNewUnifiedSpendingKey();
+        auto uaRecipient = std::get<std::pair<UnifiedAddress, diversifier_index_t>>(
+            ZcashdUnifiedFullViewingKey::FromUnifiedFullViewingKey(Params(), otherUfvk)
+                .FindAddress(diversifier_index_t{0},
+                    {ReceiverType::P2PKH, ReceiverType::Sapling, ReceiverType::Orchard})).first;
+        SpendableInputs exactTransparent;
+        exactTransparent.utxos.emplace_back(&wtx52000, 0, taddr, 100, true);
+        std::vector<Payment> toUa{Payment(uaRecipient, 50000, std::nullopt)};
+        auto res = prepare(exactTransparent, toUa);
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(res->GetFee(), 2000);
+        EXPECT_FALSE(res->GetPayments().HasSaplingRecipient());
+        EXPECT_TRUE(res->GetPayments().HasTransparentRecipient());
     }
 }

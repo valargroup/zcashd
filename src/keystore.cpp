@@ -383,6 +383,27 @@ bool CBasicKeyStore::AddTransparentReceiverForUnifiedAddress(
     return true;
 }
 
+bool CBasicKeyStore::AddInternalTransparentAddressForUFVK(
+        const libzcash::UFVKId& keyId,
+        const CKeyID& addr)
+{
+    LOCK(cs_KeyStore);
+    mapP2PKHUnifiedInternal.insert(std::make_pair(addr, keyId));
+    return true;
+}
+
+std::optional<libzcash::UFVKId> CBasicKeyStore::GetUFVKIdForInternalTransparentAddress(
+        const CKeyID& addr) const
+{
+    LOCK(cs_KeyStore);
+    auto mi = mapP2PKHUnifiedInternal.find(addr);
+    if (mi != mapP2PKHUnifiedInternal.end()) {
+        return mi->second;
+    } else {
+        return std::nullopt;
+    }
+}
+
 std::optional<libzcash::ZcashdUnifiedFullViewingKey> CBasicKeyStore::GetUnifiedFullViewingKey(
         const libzcash::UFVKId& keyId) const
 {
