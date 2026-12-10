@@ -3782,6 +3782,115 @@ void ThreadScriptCheck() {
     scriptcheckqueue.Thread();
 }
 
+CAmount V7CoinbaseIssuance::CoinbaseDelta() const
+{
+    CAmount delta = blockSubsidy - nsmFeeContribution;
+    for (const auto& deposit : lockboxDeposits) {
+        delta -= deposit.second;
+    }
+    return delta;
+}
+
+V7CoinbaseIssuance GetV7CoinbaseIssuance(
+    const Consensus::Params& params, int nHeight, CAmount blockSubsidy, CAmount fees)
+{
+    // ZIP 248 Lockbox Identifier Registry: DEFERRED_POOL is lockbox 0. zcashd has one
+    // lockbox, so every lockbox funding stream deposits into it, as in ComputePoolDeltas.
+    // No stream pays FDLDF_POOL (lockbox 1) before pools-1 adds it.
+    static constexpr uint32_t DEFERRED_POOL = 0;
+    std::map<uint32_t, CAmount> deposits;
+    for (const auto& [recipient, value] : params.GetActiveFundingStreamElements(nHeight)) {
+        if (std::holds_alternative<Consensus::Lockbox>(recipient)) {
+            deposits[DEFERRED_POOL] += value;
+        }
+    }
+
+    V7CoinbaseIssuance issuance;
+    issuance.blockSubsidy = blockSubsidy;
+    for (const auto& deposit : deposits) {
+        // ZIP 248 elides a zero deposit.
+        if (deposit.second != 0) {
+            issuance.lockboxDeposits.push_back(deposit);
+        }
+    }
+    issuance.fees = fees;
+    issuance.nsmFeeContribution = fees - params.MinerFeeShare(nHeight, fees);
+    return issuance;
+}
+
+/**
+ * Whether a v7 coinbase transaction's `blockHeight`, an unsigned 32-bit field, is
+ * `nHeight`. It is never cast to int, so heights from 2^31 cannot wrap to a match.
+ */
+static bool V7CoinbaseHeightIs(const v7::V7Shape& shape, int nHeight)
+{
+    return nHeight >= 0 && shape.block_height == static_cast<uint32_t>(nHeight);
+}
+
+/**
+ * Checks a v7 coinbase transaction's coinbase bundle and value pool deltas against its
+ * block, in the order of Zakura's `v7_coinbase_is_valid`
+ * (zakura-consensus/src/block/check.rs). ZIP 248 "Cross-bundle and chain-context rules":
+ *
+ * > For a v7 coinbase transaction, its fee bundle value MUST equal this sum.
+ * > The `blockHeight` field [...] MUST equal the height of the block [...].
+ * > The `blockSubsidy` field [...] MUST equal the block subsidy for that block [...].
+ * > [mLockboxDeposits:] every entry MUST have a `lockboxId` that is assigned [...];
+ * > every entry MUST have `value` equal to LockboxDeposit(lockboxId, height) [...];
+ * > for every assigned lockbox identifier id for which LockboxDeposit(id, height) is
+ * > nonzero, an entry with `lockboxId` equal to id MUST be present.
+ * > The value of mValuePoolDeltas[CoinbaseBundleId] MUST equal the block subsidy less
+ * > the total of the lockbox deposits and NSMFeeContribution(height) [...].
+ *
+ * Comparing the whole deposit list also rejects an unassigned lockbox ID and an ID 1
+ * entry while no funding stream pays FDLDF_POOL. A v7 coinbase transaction cannot pay a
+ * ZIP 271 disbursement: ZIP 248's coinbase delta has no term for it, so the total output
+ * check then fails.
+ */
+static bool CheckV7CoinbaseBundle(
+    const CTransaction& coinbase,
+    int nHeight,
+    const V7CoinbaseIssuance& expected,
+    CValidationState& state)
+{
+    const v7::V7Shape& shape = coinbase.GetV7().GetShape();
+    // ContextualCheckBlock checks this first; it keeps this check whole for other callers.
+    if (!V7CoinbaseHeightIs(shape, nHeight)) {
+        return state.DoS(100, error("%s: v7 coinbase blockHeight %u is not the block height %d", __func__,
+                                    shape.block_height, nHeight),
+                         REJECT_INVALID, "bad-cb-v7-height-mismatch");
+    }
+    if (shape.block_subsidy != expected.blockSubsidy) {
+        return state.DoS(100, error("%s: v7 coinbase blockSubsidy %d is not the block subsidy %d at height %d", __func__,
+                                    shape.block_subsidy, expected.blockSubsidy, nHeight),
+                         REJECT_INVALID, "bad-cb-v7-subsidy-mismatch");
+    }
+    bool depositsMatch = shape.lockbox_deposits.size() == expected.lockboxDeposits.size();
+    for (size_t i = 0; depositsMatch && i < expected.lockboxDeposits.size(); i++) {
+        depositsMatch = shape.lockbox_deposits[i].lockbox_id == expected.lockboxDeposits[i].first &&
+                        shape.lockbox_deposits[i].value == expected.lockboxDeposits[i].second;
+    }
+    if (!depositsMatch) {
+        return state.DoS(100, error("%s: v7 coinbase lockbox deposits do not match the funding streams at height %d", __func__,
+                                    nHeight),
+                         REJECT_INVALID, "bad-cb-v7-lockbox-mismatch");
+    }
+    // Common's local rules tie the coinbase delta to the bundle's subsidy, deposits and fee
+    // delta, so the fee delta is checked first: a wrong fee then fails as a fee mismatch.
+    if (shape.fee_delta != expected.fees) {
+        return state.DoS(100, error("%s: v7 coinbase fee delta %d is not the block's fees %d at height %d", __func__,
+                                    shape.fee_delta, expected.fees, nHeight),
+                         REJECT_INVALID, "bad-cb-v7-fees-mismatch");
+    }
+    // ZIP 235 can make the coinbase delta negative.
+    if (shape.coinbase_delta != expected.CoinbaseDelta()) {
+        return state.DoS(100, error("%s: v7 coinbase delta %d is not %d at height %d", __func__,
+                                    shape.coinbase_delta, expected.CoinbaseDelta(), nHeight),
+                         REJECT_INVALID, "bad-cb-v7-delta-mismatch");
+    }
+    return true;
+}
+
 bool CheckCoinbaseClaim(
     const CTransaction& coinbase,
     int nHeight,
@@ -3791,6 +3900,11 @@ bool CheckCoinbaseClaim(
     const Consensus::Params& params,
     CValidationState& state)
 {
+    if (coinbase.IsV7() &&
+        !CheckV7CoinbaseBundle(coinbase, nHeight, GetV7CoinbaseIssuance(params, nHeight, blockSubsidy, fees), state)) {
+        return false;
+    }
+
     CAmount cbTotalOutputValue;
     try {
         cbTotalOutputValue = coinbase.GetValueOut();
