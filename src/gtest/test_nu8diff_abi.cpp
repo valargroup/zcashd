@@ -425,8 +425,11 @@ TEST_F(NU8DiffAbi, Coins) {
     };
     EXPECT_EQ(DecodeCoins(r.coins, r.coins_len), applied);
 
-    // A second spend of the same coin.
+    // The same transaction again (BIP 30), and a second spend of the same coin.
     EXPECT_EQ(nu8diff_coins_apply(tx.data(), tx.size(), 8, &r), NU8DIFF_STAGE_INPUTS);
+    EXPECT_STREQ(r.reason, "bad-txns-BIP30");
+    Bytes respend = Serialize(CTransaction(V4Spend({COutPoint(funding, 0)}, {500})));
+    EXPECT_EQ(nu8diff_coins_apply(respend.data(), respend.size(), 8, &r), NU8DIFF_STAGE_INPUTS);
     EXPECT_STREQ(r.reason, "bad-txns-inputs-missingorspent");
     CTransaction twice(V4Spend({COutPoint(funding, 2), COutPoint(funding, 2)}, {1000}));
     Bytes twiceTx = Serialize(twice);

@@ -892,6 +892,12 @@ int32_t nu8diff_coins_apply(
         }
         CTransaction parsed = ParseExact<CTransaction>(tx, tx_len);
         CCoinsViewCache cache(g_coins.db.get());
+        // ConnectBlock refuses to overwrite unspent outputs (BIP 30), and UpdateCoins
+        // would overwrite them.
+        const CCoins* existing = cache.AccessCoins(parsed.GetHash());
+        if (existing && !existing->IsPruned()) {
+            throw Stop{NU8DIFF_STAGE_INPUTS, "bad-txns-BIP30"};
+        }
         if (!parsed.IsCoinBase()) {
             // UpdateCoins asserts that every input is unspent, so check that first.
             std::set<COutPoint> seen;
