@@ -6002,10 +6002,17 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
                     RPC_INVALID_PARAMETER,
                     "PQ coins merge only to an issued PQ address of the same account.");
         }
+        // A PQ merge pays a transparent receiver, so it leaves PQ coinbase coins out where
+        // coinbase must be shielded.
         pqSelector = pwalletMain->ZTXOSelectorForAccount(
-                account.value(), true, TransparentCoinbasePolicy::Allow, {ReceiverType::PQ});
+                account.value(),
+                true,
+                chainparams.GetConsensus().fCoinbaseMustBeShielded
+                    ? TransparentCoinbasePolicy::Disallow
+                    : TransparentCoinbasePolicy::Allow,
+                {ReceiverType::PQ});
         auto pqCoins = pwalletMain->FindSpendableInputs(pqSelector.value(), 1, std::nullopt).pqCoins;
-        const size_t pqInputSize = wallet_v7::pq_single_key_input_size(PQ_SCHEME_BONSAI);
+        const size_t pqInputSize = PqSingleKeyInputSize();
         bool maxedOutPq = false;
         for (const auto& coin : pqCoins) {
             pqCounter++;

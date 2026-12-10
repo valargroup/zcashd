@@ -35,7 +35,6 @@ use zcash_primitives::{
 };
 use zcash_protocol::{
     consensus::{BlockHeight, NetworkType},
-    encoding::CompactSize,
     memo::MemoBytes,
     value::Zatoshis,
 };
@@ -44,9 +43,6 @@ use crate::{
     bridge::ffi::OrchardSpendInfoPtr, builder_ffi::OrchardSpendInfo, de_ct,
     ffi_guard::guard_result, params::Network, sapling::StaticTxProver, wallet_pq_keys,
 };
-
-/// Bytes in a `sighashInfo` of variant 0, which each v7 input carries (ZIP 248).
-const SIGHASH_INFO_V0_BYTES: usize = 2;
 
 /// A v7 transaction under construction, with the keys that sign it.
 pub(crate) struct V7Builder {
@@ -128,8 +124,8 @@ pub(crate) fn new_v7_wallet_builder(
 /// The serialized size of the input that spends a single-key coin under `scheme`, as
 /// ZIP 317 counts it: the previous output, the sequence number, the `sighashInfo` and the
 /// `scriptSig` (ZIP 273 "Fees"; Zakura `zip317.rs`). 7,903 bytes for Bonsai.
-pub(crate) fn pq_single_key_input_size(scheme: u8) -> Result<u64, String> {
-    guard_result("wallet_v7::pq_single_key_input_size", || {
+pub(crate) fn pq_single_key_script_size(scheme: u8) -> Result<u64, String> {
+    guard_result("wallet_v7::pq_single_key_script_size", || {
         let parameters = parameters(scheme)?;
         // A single-key body pushes the public key and ends with OP_CHECKPQSIG.
         let body_len = 1 + parameters.public_key_bytes() + 1;
@@ -141,10 +137,7 @@ pub(crate) fn pq_single_key_input_size(scheme: u8) -> Result<u64, String> {
             }
         };
         let script_len = push(parameters.signature_bytes()) + push(body_len);
-        Ok::<_, String>(
-            (36 + 4 + SIGHASH_INFO_V0_BYTES + CompactSize::serialized_size(script_len) + script_len)
-                as u64,
-        )
+        Ok::<_, String>(script_len as u64)
     })
 }
 
@@ -518,7 +511,7 @@ mod tests {
         assert_eq!(parts.inputs()[0].sequence(), u32::MAX);
         assert_eq!(tx.lock_time(), 0);
         assert_eq!(parts.outputs()[0].commitment(), &commitment(0));
-        assert_eq!(pq_single_key_input_size(1).unwrap(), 7_903);
+        assert_eq!(pq_single_key_script_size(1).unwrap(), 7_858);
     }
 
     /// case-184 and case-190: legacy coins pay a PQ receiver, and a legacy coin and a PQ

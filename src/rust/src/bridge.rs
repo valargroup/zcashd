@@ -45,7 +45,7 @@ use crate::{
     },
     wallet_pq_keys::{derive_pq_key, pq_single_key_commitment},
     wallet_v7_builder::{
-        build_v7_wallet_tx, new_v7_wallet_builder, pq_single_key_input_size, V7Builder,
+        build_v7_wallet_tx, new_v7_wallet_builder, pq_single_key_script_size, V7Builder,
     },
     wallet_scanner::{init_batch_scanner, BatchResult, BatchScanner},
 };
@@ -786,7 +786,7 @@ pub(crate) mod ffi {
             ironwood_anchor: &[u8],
         ) -> Result<Box<V7Builder>>;
         /// The ZIP 317 size of an input that spends a single-key coin under `scheme`.
-        fn pq_single_key_input_size(scheme: u8) -> Result<u64>;
+        fn pq_single_key_script_size(scheme: u8) -> Result<u64>;
         fn add_legacy_input(
             self: &mut V7Builder,
             secret_key: &[u8],

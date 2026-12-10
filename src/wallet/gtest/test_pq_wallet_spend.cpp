@@ -740,7 +740,8 @@ TEST(WalletPqSpend, FeeCountsPqSizes)
     PqSpend s;
     s.FundPq(0, {1000000, 1000000});
     CKeyID to = CKeyID(uint160(ParseHex("8182838485868788898a8b8c8d8e8f9091929394")));
-    EXPECT_EQ(wallet_v7::pq_single_key_input_size(PQ_SCHEME_BONSAI), 7903);
+    EXPECT_EQ(PqSingleKeyInputSize(), 7903);
+    EXPECT_EQ(PQ_WALLET_DUST_LIMIT, CTxOut::GetPqDustThreshold());
     auto one = s.Send(s.PqSelector(), Pay(to, 100000));
     ASSERT_TRUE(one.tx.has_value()) << one.error;
     EXPECT_EQ(one.fee, PQ_INPUT_ACTIONS * MARGINAL_FEE);

@@ -67,6 +67,12 @@ public:
 
 typedef std::pair<libzcash::PaymentAddress, std::optional<Memo>> NetAmountRecipient;
 
+/** The script length of an input that spends a single-key Bonsai coin: 7,858 bytes. */
+size_t PqSingleKeyScriptSize();
+
+/** The ZIP 317 size of an input that spends a single-key Bonsai coin: 7,903 bytes. */
+size_t PqSingleKeyInputSize();
+
 typedef std::variant<
     std::vector<Payment>,
     NetAmountRecipient> Recipients;

@@ -67,9 +67,6 @@ static const uint64_t PQ_HIGH_VOLUME_SIGNATURE_BUDGET = uint64_t{1} << 28;
  */
 static const CAmount PQ_WALLET_DUST_LIMIT = 57;
 
-/** The encoded size of a PQ output: value, format, scheme and commitment (ZIP 248). */
-static const size_t PQ_OUTPUT_BYTES = 42;
-
 /** The largest transaction Zakura's mempool admits (D-14; `mempool/config.rs:153`). */
 static const size_t PQ_WALLET_MAX_TX_BYTES = 320000;
 

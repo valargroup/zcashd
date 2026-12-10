@@ -6,6 +6,7 @@
 
 #include "init.h"
 #include "main.h"
+#include "policy/policy.h"
 #include "script/sign.h"
 #include "util/moneystr.h"
 #include "zip317.h"
@@ -46,11 +47,21 @@ static size_t PadCount(size_t n)
     return n == 1 ? 2 : n;
 }
 
-/** The ZIP 317 size of an input that spends a single-key Bonsai coin: 7,903 bytes. */
-static size_t PqSingleKeyInputSize()
+// The wallet's limits are the mempool's (D-14).
+static_assert(PQ_WALLET_MAX_TX_BYTES == MAX_MEMPOOL_TX_SIZE, "wallet and mempool size limits differ");
+static_assert(WALLET_MAX_PACKAGE_TRANSACTIONS == MAX_MEMPOOL_PACKAGE_TRANSACTIONS,
+              "wallet and mempool package limits differ");
+
+size_t PqSingleKeyScriptSize()
 {
-    static const size_t size = wallet_v7::pq_single_key_input_size(PQ_SCHEME_BONSAI);
+    static const size_t size = wallet_v7::pq_single_key_script_size(PQ_SCHEME_BONSAI);
     return size;
+}
+
+size_t PqSingleKeyInputSize()
+{
+    const size_t script = PqSingleKeyScriptSize();
+    return PQ_INPUT_FIXED_SIZE + GetSizeOfCompactSize(script) + script;
 }
 
 static CAmount
@@ -103,7 +114,7 @@ CalcZIP317Fee(
     }
 
     std::vector<CTxIn> vin{};
-    size_t pqInputBytes = 0;
+    std::vector<size_t> pqInputScriptSizes;
     size_t sproutInputCount = 0;
     size_t saplingInputCount = 0;
     size_t orchardInputCount = 0;
@@ -120,29 +131,25 @@ CalcZIP317Fee(
         sproutInputCount = inputs.value().sproutNoteEntries.size();
         saplingInputCount = inputs.value().saplingNoteEntries.size();
         orchardInputCount = inputs.value().orchardNoteMetadata.size();
-        pqInputBytes = inputs.value().pqCoins.size() * PqSingleKeyInputSize();
+        pqInputScriptSizes.assign(inputs.value().pqCoins.size(), PqSingleKeyScriptSize());
     }
+    // Common's v7 builder pads a Sapling bundle with spends to two outputs, and Zakura
+    // counts the padding.
+    size_t saplingOutputs = PadCount(saplingOutputCount);
+    if ((!pqInputScriptSizes.empty() || pqOutputCount > 0) && saplingInputCount > 0) {
+        saplingOutputs = std::max<size_t>(saplingOutputs, 2);
+    }
+    // ZIP 317 counts PQ inputs and outputs at their encoded sizes, with the legacy ones
+    // (ZIP 273 "Fees").
     size_t logicalActionCount = CalculateLogicalActionCount(
             vin,
             vout,
             std::max(sproutInputCount, sproutOutputCount),
             saplingInputCount,
-            PadCount(saplingOutputCount),
-            PadCount(std::max(orchardInputCount, orchardOutputCount)));
-    if (pqInputBytes > 0 || pqOutputCount > 0) {
-        // ZIP 317 counts PQ inputs and outputs at their encoded sizes, with the legacy ones
-        // (ZIP 273 "Fees"; Zakura `conventional_actions`).
-        size_t inBytes = GetSerializeSize(vin, SER_NETWORK, PROTOCOL_VERSION) -
-            GetSizeOfCompactSize(vin.size()) + pqInputBytes;
-        size_t outBytes = GetSerializeSize(vout, SER_NETWORK, PROTOCOL_VERSION) -
-            GetSizeOfCompactSize(vout.size()) + pqOutputCount * PQ_OUTPUT_BYTES;
-        logicalActionCount = std::max(
-                (inBytes + P2PKH_STANDARD_INPUT_SIZE - 1) / P2PKH_STANDARD_INPUT_SIZE,
-                (outBytes + P2PKH_STANDARD_OUTPUT_SIZE - 1) / P2PKH_STANDARD_OUTPUT_SIZE) +
-            2 * std::max(sproutInputCount, sproutOutputCount) +
-            std::max(saplingInputCount, PadCount(saplingOutputCount)) +
-            PadCount(std::max(orchardInputCount, orchardOutputCount));
-    }
+            saplingOutputs,
+            PadCount(std::max(orchardInputCount, orchardOutputCount)),
+            pqInputScriptSizes,
+            pqOutputCount);
 
     return CalculateConventionalFee(logicalActionCount);
 }
@@ -438,7 +445,7 @@ static size_t EstimateV7Size(const SpendableInputs& inputs, const Payments& paym
     size_t saplingOutputs = 0;
     for (const auto& payment : payments.GetResolvedPayments()) {
         examine(payment.address, match {
-            [&](const libzcash::PqTransparentReceiver&) { size += PQ_OUTPUT_BYTES; },
+            [&](const libzcash::PqTransparentReceiver&) { size += PQ_OUTPUT_SIZE; },
             [&](const libzcash::SaplingPaymentAddress&) { ++saplingOutputs; },
             [&](const libzcash::OrchardRawAddress&) { size += 2 * 1000; },
             [&](const auto&) { size += P2PKH_STANDARD_OUTPUT_SIZE + 2; },
