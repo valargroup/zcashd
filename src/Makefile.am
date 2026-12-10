@@ -352,6 +352,7 @@ BITCOIN_CORE_H = \
   wallet/rpcwallet.h \
   wallet/wallet.h \
   wallet/walletdb.h \
+  wallet/wallet_build_entry.h \
   wallet/wallet_tx_builder.h \
   warnings.h \
   weighted_map.h \
@@ -440,6 +441,7 @@ libbitcoin_wallet_a_SOURCES = \
   wallet/asyncrpcoperation_saplingmigration.cpp \
   wallet/asyncrpcoperation_sendmany.cpp \
   wallet/asyncrpcoperation_shieldcoinbase.cpp \
+  wallet/wallet_build_entry.cpp \
   wallet/wallet_tx_builder.cpp \
   wallet/crypter.cpp \
   wallet/db.cpp \
