@@ -968,7 +968,9 @@ std::pair<PaymentAddress, RecipientType> CWallet::GetPaymentAddressForRecipient(
                 auto j = orchardKey.DecryptDiversifier(addr);
                 if (j.has_value()) {
                     if (j.value().second) {
-                        // Attempt to reproduce the original unified address
+                        // Attempt to reproduce the original unified address. Without address
+                        // metadata the receiver types are unknown, so this guesses the
+                        // default at the transaction's height, which omits Sapling from NU8.
                         auto genResult = ufvk->Address(j.value().first, CWallet::DefaultReceiverTypes(nHeight));
                         auto defaultUA = std::get_if<std::pair<UnifiedAddress, diversifier_index_t>>(&genResult);
                         if (defaultUA != nullptr) {
