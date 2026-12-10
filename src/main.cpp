@@ -2468,6 +2468,13 @@ static bool AcceptToMemoryPoolUnguarded(
     if (chainparams.RequireStandard() && !IsStandardTx(tx, reason, chainparams, nextBlockHeight))
         return state.DoS(0, false, REJECT_NONSTANDARD, reason);
 
+    // Zakura's mempool refuses larger transactions on every network.
+    const size_t nTxBytes = ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION);
+    if (nTxBytes > MAX_MEMPOOL_TX_SIZE) {
+        return state.DoS(0, false, REJECT_NONSTANDARD, "tx-size", BodyCorruption::Default,
+            strprintf("%d > %d", nTxBytes, MAX_MEMPOOL_TX_SIZE));
+    }
+
     // Zakura may be a few blocks ahead, and bans a peer that relays a transaction it
     // rejects, so the transaction must also be valid at the highest height Zakura could
     // check it for. From NU7 it must also fit in a block, which Zakura checks for each

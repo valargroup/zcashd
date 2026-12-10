@@ -30,6 +30,13 @@ static const unsigned int MAX_STANDARD_TX_SIGOPS = MAX_BLOCK_SIGOPS/5;
  */
 static const unsigned int MAX_STANDARD_PQ_SCRIPTSIG_SIZE = 163 * 1024;
 /**
+ * The maximum serialized size in bytes of a transaction that the mempool accepts, on every
+ * network (ZIP 273 "Relay policy"). Zakura's `DEFAULT_MAX_TRANSACTION_BYTES`
+ * (`zakurad/src/components/mempool/config.rs`): two fully signed 20-of-20 Bonsai inputs
+ * with a P2PKH output take 314,477 bytes.
+ */
+static const unsigned int MAX_MEMPOOL_TX_SIZE = 320000;
+/**
  * Standard script verification flags that standard transactions will comply
  * with. However scripts violating these flags may still be present in valid
  * blocks and we must accept those blocks.
