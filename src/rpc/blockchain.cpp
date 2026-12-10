@@ -920,6 +920,9 @@ UniValue gettxout(const UniValue& params, bool fHelp)
         throw runtime_error(
             "gettxout \"txid\" n ( includemempool )\n"
             "\nReturns details about an unspent transaction output.\n"
+            "\nReturns null for every post-quantum (PQ) output of a v7 transaction, including an unspent one,\n"
+            "so null does not mean that a PQ coin was spent. Read PQ outputs from the \"pqvout\" field of\n"
+            "verbose getrawtransaction, or list unspent PQ coins with getaddressutxos.\n"
             "\nArguments:\n"
             "1. \"txid\"       (string, required) The transaction id\n"
             "2. n              (numeric, required) vout value\n"
@@ -975,6 +978,11 @@ UniValue gettxout(const UniValue& params, bool fHelp)
             return NullUniValue;
     }
     if (n<0 || (unsigned int)n>=coins.vout.size() || coins.vout[n].IsNull())
+        return NullUniValue;
+    // A PQ coin has no script, so gettxout returns null for it, unspent or not, as Zakura
+    // does (zebra R30). Verbose getrawtransaction lists PQ outputs under "pqvout", and
+    // getaddressutxos lists the unspent ones under -insightexplorer.
+    if (coins.IsPqCoin(n))
         return NullUniValue;
 
     BlockMap::iterator it = mapBlockIndex.find(pcoinsTip->GetBestBlock());
