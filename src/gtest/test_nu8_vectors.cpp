@@ -1328,3 +1328,22 @@ TEST_F(NU8Vectors, CompactSizeTable) {
         ExpectParseError(bytes, row, "non-canonical");
     }
 }
+
+// case-22 (tab:map-count): a map count of 8, 255, 0x02000000 or 2^32 - 1 followed by
+// nothing is a parse error, before any allocation for the count (MAX_MAP_ENTRIES = 7 in
+// Zakura's registry; Common reads entries one at a time and caps compactSize at
+// 0x02000000).
+TEST_F(NU8Vectors, MapCountTable) {
+    const Bytes valid = LegacyTx();
+    for (int map = DELTAS; map <= AUTHS; map++) {
+        for (uint64_t count : {uint64_t(8), uint64_t(255), MAX_COMPACT_SIZE, uint64_t(0xffffffff)}) {
+            Wire w = Wire::Decode(valid);
+            for (int later = map; later <= AUTHS; later++) w.maps[later].clear();
+            Bytes bytes = w.Encode();
+            // Drop the empty counts of this map and the later ones, then write the count.
+            bytes.resize(bytes.size() - (AUTHS - map + 1));
+            PutCompact(bytes, count);
+            ExpectParseError(bytes, "map " + std::to_string(map) + " count " + std::to_string(count));
+        }
+    }
+}
