@@ -1179,6 +1179,18 @@ bool ContextualCheckTransaction(
 
     // Rules that apply to Heartwood and later:
     if (heartwoodActive) {
+        // [NU8 onward] A coinbase transaction MUST NOT contain any Sapling Output
+        // descriptions (ZIP 219). This brings back the pre-Heartwood rule below, for every
+        // transaction version and for outputs of value 0; Common's
+        // `check_v7_transaction_rules` also checks it for v7 (`CoinbaseSaplingOutputs`).
+        // Zakura: `check::coinbase_has_no_sapling_outputs`.
+        if (nu8Active && tx.IsCoinBase() && tx.GetSaplingOutputsCount() > 0) {
+            return state.DoS(
+                DOS_LEVEL_BLOCK,
+                error("ContextualCheckTransaction(): NU8 coinbase has Sapling output descriptions"),
+                REJECT_INVALID, "bad-cb-has-output-description");
+        }
+
         if (tx.IsCoinBase()) {
             // All Sapling outputs in coinbase transactions MUST have valid note commitments
             // when recovered using a 32-byte array of zeroes as the outgoing viewing key.
@@ -1582,7 +1594,8 @@ bool ContextualCheckTransaction(
             // As with Sapling and Orchard shielded coinbase (ZIP 213), Ironwood
             // coinbase outputs must be recoverable with the all-zeroes outgoing
             // viewing key. Recovery dispatches on the bundle's pool, so Ironwood
-            // notes are checked as V3 (ZIP 2005) note plaintexts.
+            // notes are checked as V3 (ZIP 2005) note plaintexts. This covers the
+            // Ironwood bundle of a v7 coinbase too (ZIP 219, "Changes to ZIP 213").
             if (!tx.GetIronwoodBundle().CoinbaseOutputsAreValid()) {
                 return state.DoS(
                     DOS_LEVEL_BLOCK,
@@ -1595,7 +1608,7 @@ bool ContextualCheckTransaction(
         // The Orchard pool is closed to new inflows: a negative
         // valueBalanceOrchard moves value from the transparent value pool into
         // the Orchard pool. Unshielding (positive) and zero balances remain
-        // legal. This applies to both v5 and v6 transactions.
+        // legal. This applies to every transaction version.
         if (orchard_bundle.GetValueBalance() < 0) {
             return state.DoS(
                 dosLevelConstricting,
@@ -1616,6 +1629,21 @@ bool ContextualCheckTransaction(
                 dosLevelPotentiallyRelaxing,
                 error("ContextualCheckTransaction(): pre-NU6.3 transaction has Ironwood actions"),
                 REJECT_INVALID, "bad-tx-has-ironwood-actions");
+        }
+    }
+
+    // Rules that apply to NU8 or later:
+    if (nu8Active) {
+        // [NU8 onward] v^SaplingPoolBalance MUST be nonnegative (ZIP 219). The Sapling pool
+        // takes no deposits: a negative valueBalanceSapling moves value into it.
+        // Withdrawals and transfers within the pool stay valid. This applies to every
+        // transaction version; Common's `check_v7_transaction_rules` also checks it for v7
+        // (`SaplingBalanceNegative`). Zakura: `check::disabled_add_to_sapling_pool`.
+        if (tx.GetValueBalanceSapling() < 0) {
+            return state.DoS(
+                dosLevelConstricting,
+                error("ContextualCheckTransaction(): NU8 transaction has negative Sapling value balance"),
+                REJECT_INVALID, "bad-tx-sapling-negative-valuebalance");
         }
     }
 
@@ -1783,6 +1811,36 @@ static bool CheckTransactionUnguarded(const CTransaction& tx, CValidationState &
     }
 }
 
+const char* V7RuleRejectReason(v7::RuleCode code)
+{
+    switch (code) {
+    case v7::RuleCode::Valid: return "";
+    case v7::RuleCode::CoinbaseFeeNegative: return "bad-cb-v7-fee-negative";
+    case v7::RuleCode::FeePositive: return "bad-tx-v7-fee-positive";
+    case v7::RuleCode::CoinbaseDeltaMismatch: return "bad-cb-v7-delta-mismatch";
+    case v7::RuleCode::UnassignedLockbox: return "bad-cb-v7-unassigned-lockbox";
+    case v7::RuleCode::CoinbaseExpiryMismatch: return "bad-cb-v7-expiry-mismatch";
+    case v7::RuleCode::CoinbaseOrchardActions: return "bad-cb-v7-orchard-actions";
+    case v7::RuleCode::CoinbaseSaplingOutputs: return "bad-cb-v7-sapling-outputs";
+    case v7::RuleCode::NoSpendsOrOutputs: return "bad-tx-v7-flags-disable-actions";
+    case v7::RuleCode::OrchardBalanceNegative: return "bad-tx-v7-orchard-negative-valuebalance";
+    case v7::RuleCode::SaplingBalanceNegative: return "bad-tx-v7-sapling-negative-valuebalance";
+    case v7::RuleCode::NsmDeltaPositive: return "bad-tx-v7-nsm-delta-positive";
+    case v7::RuleCode::TooManyInputs: return "bad-tx-v7-too-many-inputs";
+    case v7::RuleCode::PqInputScriptTooLarge: return "bad-tx-v7-pq-script-too-large";
+    case v7::RuleCode::NullPrevout: return "bad-tx-v7-prevout-null";
+    case v7::RuleCode::DuplicatePrevout: return "bad-tx-v7-inputs-duplicate";
+    case v7::RuleCode::TransparentOutputTotalTooLarge: return "bad-tx-v7-txouttotal-toolarge";
+    case v7::RuleCode::TransparentDeltaMismatch: return "bad-tx-v7-transparent-delta-mismatch";
+    case v7::RuleCode::NoInputs: return "bad-tx-v7-no-inputs";
+    case v7::RuleCode::NoOutputs: return "bad-tx-v7-no-outputs";
+    case v7::RuleCode::Unbalanced: return "bad-tx-v7-unbalanced";
+    case v7::RuleCode::Other: break;
+    }
+    // A rule that a later Common adds.
+    return "bad-tx-v7-rule";
+}
+
 bool CheckTransaction(const CTransaction& tx, CValidationState &state,
                       ProofVerifier& verifier)
 {
@@ -1844,9 +1902,28 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         }
     }
 
+    // ZIP 248, ZIP 233, ZIP 219 and ZIP 273: the rules that a v7 transaction decides by
+    // itself, as Common's `check_v7_transaction_rules` checks them (Zakura's
+    // `zip248::check_bundles_and_deltas`). Among them are the fee and NSM delta signs, the
+    // value pool deltas summing to zero, an input and an output counting PQ entries and
+    // ZIP 233 removals, no null or repeated previous output across the legacy and PQ
+    // inputs, the transparent output total, the coinbase delta and the PQ input script
+    // size. AcceptToMemoryPool checks this before it looks up coins, so an oversize PQ
+    // script is rejected, never kept as an orphan (Common #870).
+    if (tx.IsV7()) {
+        const auto code = static_cast<v7::RuleCode>(tx.GetV7().GetTx().check_rules());
+        if (code != v7::RuleCode::Valid) {
+            const char* reason = V7RuleRejectReason(code);
+            return state.DoS(100, error("CheckTransaction(): v7 transaction breaks rule %u (%s)",
+                                        static_cast<uint32_t>(code), reason),
+                             REJECT_INVALID, reason);
+        }
+    }
+
     // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
-    // coinbase input, so it would otherwise fail the no-source-of-funds check below
-    // and the vin[0] checks later in this function and in ContextualCheckBlock. No
+    // coinbase input, so it would otherwise fail the vin[0] checks later in this
+    // function and in ContextualCheckBlock. Keeping this after check_rules() lets
+    // v7 coinbase rule violations report their specific rule reason first. No
     // public network activates NU8 before coinbase-1 lands.
     if (tx.IsV7() && tx.IsCoinBase()) {
         return state.DoS(100, error("CheckTransaction(): v7 coinbase transactions are not supported yet"),
@@ -1881,7 +1958,11 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
     // joinsplits or Orchard actions may be present.
     // Note that orchard_bundle.SpendsEnabled() is false when no
     // Orchard bundle is present, i.e. when nActionsOrchard == 0.
-    if (tx.vin.empty() &&
+    // A v7 transaction met ZIP 248's input and output conditions above (Common's
+    // `NoInputs` and `NoOutputs`), which also count PQ inputs and outputs, the coinbase
+    // bundle, and ZIP 233 removals.
+    if (!tx.IsV7() &&
+        tx.vin.empty() &&
         tx.vJoinSplit.empty() &&
         tx.GetSaplingSpendsCount() == 0 &&
         !orchard_bundle.SpendsEnabled() &&
@@ -1897,7 +1978,8 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
     // Sprout joinsplits or Orchard actions may be present.
     // Note that orchard_bundle.OutputsEnabled() is false when no
     // Orchard bundle is present, i.e. when nActionsOrchard == 0.
-    if (tx.vout.empty() &&
+    if (!tx.IsV7() &&
+        tx.vout.empty() &&
         tx.vJoinSplit.empty() &&
         tx.GetSaplingOutputsCount() == 0 &&
         !orchard_bundle.OutputsEnabled() &&
