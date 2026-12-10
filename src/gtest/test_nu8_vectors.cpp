@@ -1060,3 +1060,79 @@ TEST_F(NU8Vectors, AuthEffectTable) {
         }
     }
 }
+
+// case-18 (tab:deltas): mValuePoolDeltas encoding ([Zcodec]:110, :306; Common
+// v7/transaction.rs:67-68).
+TEST_F(NU8Vectors, DeltasTable) {
+    // (a) A zero delta entry.
+    {
+        Wire w = Wire::Decode(LegacyTx());
+        w.Get(DELTAS, 0).delta = 0;
+        ExpectParseError(w.Encode(), "(a) transparent", "zero value pool delta");
+        Wire nsm = Wire::Decode(LegacyTx());
+        Entry e;
+        e.type = 6;
+        e.delta = 0;
+        nsm.Insert(DELTAS, e);
+        ExpectParseError(nsm.Encode(), "(a) NSM", "zero value pool delta");
+    }
+    // (b) A delta with no matching bundle. Zakura's native decoder accepts it and
+    // consensus rejects it (V7DeltaWithoutBundle); Common rejects it at decode with
+    // DeltaWithoutBundle (F1). The verdict is the same.
+    for (uint64_t type : {2, 3, 4}) {
+        Wire w = Wire::Decode(LegacyTx());
+        Entry e;
+        e.type = type;
+        e.delta = 1000;
+        w.Insert(DELTAS, e);
+        ExpectParseError(w.Encode(), "(b) type " + std::to_string(type));
+    }
+    {
+        auto builder = v7_test::new_builder();
+        builder->set_header(NU8_BRANCH_ID, 0);
+        builder->set_sapling(1, 1, 1000);
+        builder->set_fee(1000);
+        Wire w = Wire::Decode(Build(builder));
+        ASSERT_EQ(w.Find(EFFECTS, 0), nullptr);
+        Entry e;
+        e.type = 0;
+        e.delta = 1000;
+        w.Insert(DELTAS, e);
+        ExpectParseError(w.Encode(), "(b) transparent");
+    }
+
+    // (d) Each registered pair at MAX_MONEY + 1, -(MAX_MONEY + 1), INT64_MAX and INT64_MIN
+    // is a parse error in both decoders, in a transaction with every bundle the delta
+    // needs; +-MAX_MONEY decodes (audit.md G-24).
+    const std::vector<std::pair<uint64_t, Bytes>> carriers{
+        {0, LegacyTx()},
+        {1, CoinbaseTx()},
+        {2, ShieldedTx()},
+        {3, ShieldedTx()},
+        {4, ShieldedTx()},
+        {5, LegacyTx()},
+        {6, LegacyTx()},
+    };
+    for (const auto& [type, carrier] : carriers) {
+        auto withDelta = [&, type = type, carrier = carrier](int64_t value) {
+            Wire w = Wire::Decode(carrier);
+            if (Entry* existing = w.Find(DELTAS, type)) {
+                existing->delta = value;
+            } else {
+                Entry e;
+                e.type = type;
+                e.delta = value;
+                w.Insert(DELTAS, e);
+            }
+            return w.Encode();
+        };
+        for (int64_t value : {MAX_MONEY + 1, -(MAX_MONEY + 1), std::numeric_limits<int64_t>::max(),
+                 std::numeric_limits<int64_t>::min()}) {
+            ExpectParseError(withDelta(value), "(d) type " + std::to_string(type) + " " + std::to_string(value),
+                "value pool delta is out of range");
+        }
+        for (int64_t value : {MAX_MONEY, -MAX_MONEY}) {
+            ExpectDecodes(withDelta(value), "(d) control type " + std::to_string(type) + " " + std::to_string(value));
+        }
+    }
+}
