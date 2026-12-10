@@ -54,6 +54,8 @@ class CBloomFilter;
 class CChainParams;
 class CInv;
 class CScriptCheck;
+class CTxInUndo;
+class CTxUndo;
 class CValidationInterface;
 class CValidationState;
 class PrecomputedTransactionData;
@@ -479,6 +481,12 @@ bool ContextualCheckTransaction(const CTransaction& tx, CValidationState &state,
 
 /** Apply the effects of this transaction on the UTXO set represented by view */
 void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, int nHeight);
+/** Apply the effects of this transaction on the UTXO set represented by view, and record
+ *  in txundo what spending its inputs removed */
+void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo &txundo, int nHeight);
+/** Restore the spent output `out` from its undo data, as DisconnectBlock does. Returns
+ *  false if the view was inconsistent with the undo data. */
+bool ApplyTxInUndo(const CTxInUndo& undo, CCoinsViewCache& view, const COutPoint& out);
 
 /** Transaction validation functions */
 
