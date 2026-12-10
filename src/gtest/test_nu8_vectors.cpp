@@ -1528,3 +1528,57 @@ TEST_F(NU8Vectors, OrchardLayoutTable) {
     // the version from the bundle type and the branch (Common
     // `bundle_version_for_branch`).
 }
+
+// case-26 (tab:sighashinfo): every v7 signing slot accepts only sighashInfo `01 00`
+// ([Zcodec]:251-261; Common sighash_info.rs). NU8Codec covers the legacy and PQ input
+// slots; this table covers each Sapling spendAuthSig and binding signature, and each
+// Orchard and Ironwood spendAuthSig and binding signature.
+TEST_F(NU8Vectors, SighashInfoTable) {
+    const Bytes valid = ShieldedTx();
+    const Wire base = Wire::Decode(valid);
+    // The offsets of every signature slot in each auth payload.
+    std::vector<std::pair<uint64_t, size_t>> slots;
+    {
+        const Bytes& effects = base.maps[EFFECTS][1].payload;
+        ASSERT_EQ(base.maps[EFFECTS][1].type, 2u);
+        Reader r(effects);
+        const uint64_t nSpends = r.Compact();
+        r.Take(nSpends * SAPLING_SPEND_EFFECTS);
+        const uint64_t nOutputs = r.Compact();
+        size_t at = 32 + nSpends * GROTH_PROOF;
+        for (uint64_t i = 0; i < nSpends; i++) slots.emplace_back(2, at + i * V7_SIGNATURE);
+        at += nSpends * V7_SIGNATURE + nOutputs * GROTH_PROOF;
+        slots.emplace_back(2, at);
+    }
+    for (uint64_t type : {3, 4}) {
+        Wire w = base;
+        Reader e(w.Get(EFFECTS, type).payload);
+        const uint64_t nActions = e.Compact();
+        const Bytes& auth = w.Get(AUTHS, type).payload;
+        Reader r(auth);
+        r.Take(32);
+        const uint64_t proofLen = r.Compact();
+        size_t at = 32 + CanonicalWidth(proofLen) + proofLen;
+        for (uint64_t i = 0; i <= nActions; i++) slots.emplace_back(type, at + i * V7_SIGNATURE);
+    }
+    ASSERT_EQ(slots.size(), 2u + 1 + 3 + 2);
+
+    for (const auto& [type, at] : slots) {
+        const std::string slot = "type " + std::to_string(type) + " at " + std::to_string(at);
+        {
+            Wire w = base;
+            const Bytes& auth = w.Get(AUTHS, type).payload;
+            ASSERT_EQ(auth[at], 0x01) << slot;
+            ASSERT_EQ(auth[at + 1], 0x00) << slot;
+        }
+        for (const Bytes& info : std::vector<Bytes>{{0x00}, {0x01, 0x01}, {0x01, 0x02}, {0x01, 0xff}, {0x02, 0x00, 0x00}}) {
+            Wire w = base;
+            Bytes& auth = w.Get(AUTHS, type).payload;
+            Bytes edited(auth.begin(), auth.begin() + at);
+            edited.insert(edited.end(), info.begin(), info.end());
+            edited.insert(edited.end(), auth.begin() + at + 2, auth.end());
+            auth = edited;
+            ExpectParseError(w.Encode(), slot + " sighashInfo " + HexStr(info));
+        }
+    }
+}
