@@ -924,6 +924,14 @@ public:
         return receiverTypes.empty() || receiverTypes.count(libzcash::ReceiverType::Orchard) > 0;
     }
 
+    /**
+     * PQ coins are selected only when the pattern names `ReceiverType::PQ`, so that the
+     * existing account sends, which cannot spend PQ coins, never select them.
+     */
+    bool IncludesPq() const {
+        return receiverTypes.count(libzcash::ReceiverType::PQ) > 0;
+    }
+
     friend bool operator==(const AccountZTXOPattern &a, const AccountZTXOPattern &b) {
         return a.accountId == b.accountId && a.receiverTypes == b.receiverTypes;
     }
@@ -962,8 +970,9 @@ private:
 
     ZTXOSelector(ZTXOPattern patternIn, bool requireSpendingKeysIn, TransparentCoinbasePolicy transparentCoinbasePolicy):
         pattern(patternIn), requireSpendingKeys(requireSpendingKeysIn), transparentCoinbasePolicy(transparentCoinbasePolicy) {
-        // We can’t require transparent coinbase unless we’re selecting transparent funds.
-        assert(SelectsTransparent() || transparentCoinbasePolicy != TransparentCoinbasePolicy::Require);
+        // We can’t require transparent coinbase unless we’re selecting transparent funds,
+        // legacy or PQ.
+        assert(SelectsTransparent() || SelectsPq() || transparentCoinbasePolicy != TransparentCoinbasePolicy::Require);
 }
 
     friend class CWallet;
@@ -984,6 +993,7 @@ public:
     bool SelectsSprout() const;
     bool SelectsSapling() const;
     bool SelectsOrchard() const;
+    bool SelectsPq() const;
 };
 
 enum class RecipientType {
@@ -991,6 +1001,23 @@ enum class RecipientType {
     WalletInternalAddress,
     LegacyChangeAddress,
     CounterpartyAddress
+};
+
+/**
+ * A PQ coin of the wallet: PQ output j of the wallet transaction `wtx`, at outpoint
+ * (txid, n + j) where n is the number of legacy outputs (ZIP 248; ZIP 273 "Outpoints and
+ * coin kinds"). `origin` names the wallet key that the commitment belongs to.
+ */
+class PqCoin {
+public:
+    const CWalletTx* wtx;
+    COutPoint outpoint;
+    CAmount value;
+    uint8_t scheme;
+    uint256 commitment;
+    PqKeyOrigin origin;
+    int depth;
+    bool isCoinbase;
 };
 
 class SpendableInputs {
@@ -1004,6 +1031,8 @@ public:
     std::vector<SproutNoteEntry> sproutNoteEntries;
     std::vector<SaplingNoteEntry> saplingNoteEntries;
     std::vector<OrchardNoteMetadata> orchardNoteMetadata;
+    //! Filled only for a selector that names `ReceiverType::PQ` (see `ZTXOSelector::SelectsPq`).
+    std::vector<PqCoin> pqCoins;
 
     /**
      * Retain the first `maxUtxoCount` utxos, and discard the rest.
@@ -1038,6 +1067,7 @@ public:
         result += GetSproutTotal();
         result += GetSaplingTotal();
         result += GetOrchardTotal();
+        result += GetPqTotal();
         return result;
     }
 
@@ -1069,6 +1099,14 @@ public:
         CAmount result = 0;
         for (const auto& t : orchardNoteMetadata) {
             result += t.GetNoteValue();
+        }
+        return result;
+    }
+
+    CAmount GetPqTotal() const {
+        CAmount result = 0;
+        for (const auto& t : pqCoins) {
+            result += t.value;
         }
         return result;
     }

@@ -2712,6 +2712,13 @@ SpendableInputs CWallet::FindSpendableInputs(
     bool selectSprout{selector.SelectsSprout()};
     bool selectSapling{selector.SelectsSapling()};
     bool selectOrchard{selector.SelectsOrchard()};
+    bool selectPq{selector.SelectsPq() && mnemonicHDChain.has_value()};
+    std::optional<std::pair<libzcash::SeedFingerprint, libzcash::AccountId>> pqAccount;
+    if (selectPq) {
+        pqAccount = std::make_pair(
+            mnemonicHDChain.value().GetSeedFingerprint(),
+            std::get<AccountZTXOPattern>(selector.GetPattern()).GetAccountId());
+    }
 
     SpendableInputs unspent;
     for (auto const& [wtxid, wtx] : mapWallet) {
@@ -2765,6 +2772,35 @@ SpendableInputs CWallet::FindSpendableInputs(
                             true,
                             isCoinbase);
                 }
+            }
+        }
+
+        if (selectPq) {
+            // PQ coins of the account (ZIP 273), at outpoints (txid, n + j).
+            auto pqOutputs = wtx.GetPqOutputs();
+            for (size_t j = 0; j < pqOutputs.size(); j++) {
+                auto origin = GetPqOutputOrigin(pqOutputs[j]);
+                if (!origin.has_value() ||
+                    std::make_pair(origin.value().seedFp, origin.value().account) != pqAccount.value()) {
+                    continue;
+                }
+                COutPoint outpoint(wtxid, wtx.vout.size() + j);
+                if (IsSpent(outpoint.hash, outpoint.n, asOfHeight)) continue;
+                if (IsLockedCoin(outpoint.hash, outpoint.n)) continue;
+                if (pqOutputs[j].nValue == 0) continue;
+                if (isCoinbase) {
+                    // A PQ coinbase coin matures at 100 confirmations, when the next block
+                    // may spend it (ZIP 213 with ZIP 273; wallet-libraries
+                    // `COINBASE_MATURITY_BLOCKS`).
+                    if (selector.transparentCoinbasePolicy == TransparentCoinbasePolicy::Disallow) continue;
+                    if (nDepth < COINBASE_MATURITY) continue;
+                } else if (selector.transparentCoinbasePolicy == TransparentCoinbasePolicy::Require) {
+                    continue;
+                }
+                auto parsed = ParsePqOutputScript(pqOutputs[j].scriptPubKey).value();
+                unspent.pqCoins.push_back(PqCoin {
+                    &wtx, outpoint, pqOutputs[j].nValue, parsed.scheme, parsed.commitment,
+                    origin.value(), nDepth, isCoinbase });
             }
         }
 
@@ -8546,6 +8582,12 @@ bool ZTXOSelector::SelectsSapling() const {
         [](const libzcash::UnifiedAddress& ua) { return ua.GetSaplingReceiver().has_value(); },
         [](const libzcash::UnifiedFullViewingKey& ufvk) { return ufvk.GetSaplingKey().has_value(); },
         [](const AccountZTXOPattern& acct) { return acct.IncludesSapling(); },
+        [](const auto& addr) { return false; }
+    });
+}
+bool ZTXOSelector::SelectsPq() const {
+    return examine(this->pattern, match {
+        [](const AccountZTXOPattern& acct) { return acct.IncludesPq(); },
         [](const auto& addr) { return false; }
     });
 }
