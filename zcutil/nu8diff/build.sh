@@ -11,7 +11,7 @@
 #
 # The script builds depends for $HOST unless CONFIG_SITE names an existing depends
 # prefix. CONFIGURE_FLAGS adds configure flags. The library lands in
-# src/libzcashd_nu8diff.so; the default make target also builds zcash-gtest, whose
+# src/libzcashd_nu8diff.so. Without --coverage the script also builds zcash-gtest, whose
 # NU8DiffAbi tests cover every export.
 
 export LC_ALL=C
@@ -39,9 +39,13 @@ export CONFIG_SITE
 # shellcheck disable=SC2086
 ./configure --disable-bench --disable-zmq --disable-hardening --enable-nu8diff $COVERAGE ${CONFIGURE_FLAGS:-}
 
-# The default target builds the cxx bridge headers before any C++ object, and then the
-# library (src/Makefile.am, ENABLE_NU8DIFF).
-"$MAKE" "$@" -C src
+# Without coverage the default target builds every binary and the library; zcash-gtest
+# holds the NU8DiffAbi tests. Under coverage only the library links (src/Makefile.am).
+if [ -z "$COVERAGE" ]; then
+    "$MAKE" "$@" -C src
+else
+    "$MAKE" "$@" -C src nu8diff
+fi
 "$MAKE" -C src check-nu8diff-exports
 
 echo "Built $PWD/src/libzcashd_nu8diff.so"

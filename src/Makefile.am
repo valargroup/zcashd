@@ -7,7 +7,7 @@
 DIST_SUBDIRS = secp256k1 univalue
 
 AM_LDFLAGS = $(PTHREAD_CFLAGS) $(LIBTOOL_LDFLAGS) $(HARDENED_LDFLAGS) $(GPROF_LDFLAGS) $(SANITIZER_LDFLAGS)
-AM_CXXFLAGS = $(DEBUG_CXXFLAGS) $(HARDENED_CXXFLAGS) $(ERROR_CXXFLAGS) $(GPROF_CXXFLAGS) $(SANITIZER_CXXFLAGS) $(WARNING_CXXFLAGS)
+AM_CXXFLAGS = $(DEBUG_CXXFLAGS) $(HARDENED_CXXFLAGS) $(ERROR_CXXFLAGS) $(GPROF_CXXFLAGS) $(SANITIZER_CXXFLAGS) $(WARNING_CXXFLAGS) $(NU8DIFF_COVERAGE_CXXFLAGS)
 AM_CPPFLAGS = $(DEBUG_CPPFLAGS) $(HARDENED_CPPFLAGS)
 EXTRA_LIBRARIES =
 
@@ -828,9 +828,10 @@ endif
 
 if ENABLE_NU8DIFF
 # libzcashd_nu8diff.so: zcashd-compat's consensus and policy checks as a test-only C ABI
-# for the NU8 differential fuzz harness (src/fuzzing/nu8diff/nu8diff.h). The default
-# target builds it after the cxx bridge headers and every archive exist.
-# zcutil/nu8diff/build.sh builds it from scratch.
+# for the NU8 differential fuzz harness (src/fuzzing/nu8diff/nu8diff.h). The target
+# `nu8diff` builds it after the cxx bridge headers, which every C++ object includes;
+# without coverage the default target builds it too. zcutil/nu8diff/build.sh builds it
+# from scratch.
 LIBNU8DIFF = libnu8diff.a
 EXTRA_LIBRARIES += $(LIBNU8DIFF)
 libnu8diff_a_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
@@ -870,11 +871,13 @@ NU8DIFF_ARCHIVES = \
   secp256k1/.libs/libsecp256k1.a
 
 # Under coverage the C++ calls the __sanitizer_cov_* hooks, which the fuzz binary
-# exports to the library (-Wl,--export-dynamic), so they stay undefined here.
+# exports to the library (-Wl,--export-dynamic), so they stay undefined here. The
+# executables cannot link without a sanitizer runtime, so only `nu8diff` builds.
 if ENABLE_NU8DIFF_COVERAGE
 NU8DIFF_NO_UNDEFINED =
 else
 NU8DIFF_NO_UNDEFINED = -Wl,--no-undefined
+all-local: $(NU8DIFF_SO)
 endif
 
 $(NU8DIFF_SO): $(LIBNU8DIFF) $(NU8DIFF_LINK_DEPS) $(NU8DIFF_MAP)
@@ -885,7 +888,8 @@ $(NU8DIFF_SO): $(LIBNU8DIFF) $(NU8DIFF_LINK_DEPS) $(NU8DIFF_MAP)
 	  $(BOOST_LIBS) $(BDB_LIBS) $(EVENT_PTHREADS_LIBS) $(EVENT_LIBS) $(ZMQ_LIBS) \
 	  $(LIBZCASH_LIBS) -static-libstdc++ -lc++abi -ldl
 
-all-local: $(NU8DIFF_SO)
+nu8diff: $(BUILT_SOURCES)
+	$(MAKE) $(AM_MAKEFLAGS) $(NU8DIFF_SO)
 
 # The library exports only the nu8diff_* functions.
 check-nu8diff-exports: $(NU8DIFF_SO)
@@ -894,6 +898,6 @@ check-nu8diff-exports: $(NU8DIFF_SO)
 	if test -n "$$extra"; then echo "$(NU8DIFF_SO) exports more than nu8diff_*:"; echo "$$extra"; exit 1; fi; \
 	echo "$(NU8DIFF_SO) exports `echo "$$exports" | wc -l` symbols, all nu8diff_*"
 
-.PHONY: check-nu8diff-exports
+.PHONY: nu8diff check-nu8diff-exports
 CLEANFILES += $(NU8DIFF_SO)
 endif

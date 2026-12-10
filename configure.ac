@@ -160,7 +160,7 @@ AC_ARG_ENABLE([nu8diff],
 
 AC_ARG_ENABLE([nu8diff-coverage],
   [AS_HELP_STRING([--enable-nu8diff-coverage],
-  [compile the C++ for libzcashd_nu8diff.so with libFuzzer coverage (-fsanitize=fuzzer-no-link); requires --enable-nu8diff (default is no)])],
+  [compile the C++ for libzcashd_nu8diff.so with libFuzzer coverage (-fsanitize=fuzzer-no-link), and build only the library with "make -C src nu8diff"; requires --enable-nu8diff (default is no)])],
   [use_nu8diff_coverage=$enableval],
   [use_nu8diff_coverage=no])
 
@@ -755,8 +755,10 @@ if test x$use_nu8diff_coverage = xyes; then
   if test x$use_nu8diff != xyes; then
     AC_MSG_ERROR([--enable-nu8diff-coverage requires --enable-nu8diff])
   fi
+  dnl Not in CXXFLAGS: configure's link checks and zcashd's executables would then need
+  dnl the sanitizer runtime. src/Makefile.am adds it to the C++ objects only.
   AX_CHECK_COMPILE_FLAG([-fsanitize=fuzzer-no-link],
-    [CXXFLAGS="$CXXFLAGS -fsanitize=fuzzer-no-link"],
+    [NU8DIFF_COVERAGE_CXXFLAGS="-fsanitize=fuzzer-no-link"],
     [AC_MSG_ERROR([the C++ compiler does not accept -fsanitize=fuzzer-no-link])])
 fi
 
@@ -1266,6 +1268,7 @@ AC_SUBST(EVENT_PTHREADS_LIBS)
 AC_SUBST(ZMQ_LIBS)
 AC_SUBST(HAVE_GMTIME_R)
 AC_SUBST(LIBZCASH_LIBS)
+AC_SUBST(NU8DIFF_COVERAGE_CXXFLAGS)
 AC_SUBST(HAVE_FDATASYNC)
 AC_SUBST(HAVE_FULLFSYNC)
 AC_SUBST(HAVE_O_CLOEXEC)
