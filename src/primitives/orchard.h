@@ -36,6 +36,8 @@ private:
 public:
     OrchardBundle() : inner(orchard_bundle::none()) {}
 
+    explicit OrchardBundle(rust::Box<orchard_bundle::Bundle>&& bundle) : inner(std::move(bundle)) {}
+
     OrchardBundle(OrchardBundle&& bundle) : inner(std::move(bundle.inner)) {}
 
     OrchardBundle(const OrchardBundle& bundle) :
