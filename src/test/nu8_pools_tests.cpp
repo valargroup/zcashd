@@ -721,10 +721,25 @@ BOOST_AUTO_TEST_CASE(streams_over_the_bonus_connect_and_reload)
                consensus.AdditionalBlockSubsidy(height, chainActive.Tip()->nChainNSMValueBalance.value());
     };
 
-    // R: the miner's pre-v7 coinbase. A coinbase that pays the grants share of the halving
-    // subsidy alone misses the stream output.
     const CAmount subsidyR = subsidyAt(R);
     BOOST_REQUIRE(subsidyR > consensus.GetBlockSubsidy(R));
+
+    // getblocksubsidy values each stream over the subsidy plus the bonus, as ConnectBlock does.
+    {
+        const UniValue rpc = CallRPC(strprintf("getblocksubsidy %d", R));
+        const UniValue& grantsStream = find_value(rpc, "fundingstreams")[0];
+        const UniValue& lockboxStreams = find_value(rpc, "lockboxstreams");
+        BOOST_REQUIRE_EQUAL(lockboxStreams.size(), 2u);
+        BOOST_CHECK_EQUAL(find_value(grantsStream, "valueZat").get_int64(), subsidyR * 8 / 100);
+        BOOST_CHECK_EQUAL(find_value(lockboxStreams[0], "valueZat").get_int64(), subsidyR * 12 / 100);
+        BOOST_CHECK_EQUAL(find_value(lockboxStreams[1], "valueZat").get_int64(), subsidyR * 8 / 100);
+        BOOST_CHECK_EQUAL(AmountFromValue(find_value(rpc, "totalblocksubsidy")), subsidyR);
+        BOOST_CHECK_EQUAL(AmountFromValue(find_value(rpc, "miner")),
+                          subsidyR - 2 * (subsidyR * 8 / 100) - subsidyR * 12 / 100);
+    }
+
+    // R: the miner's pre-v7 coinbase. A coinbase that pays the grants share of the halving
+    // subsidy alone misses the stream output.
     {
         auto halvingOnly = TemplateCoinbase();
         BOOST_REQUIRE_EQUAL(halvingOnly.vout.size(), 2u);
