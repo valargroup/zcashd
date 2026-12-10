@@ -388,11 +388,13 @@ BOOST_AUTO_TEST_CASE(mempool_refuses_what_zakura_would_reject)
     // NU7. (Without an expiry, its expiry is not capped at NU7_HEIGHT - 1.)
     MineTo(NU7_HEIGHT - 2);
     BOOST_CHECK(Submit(FeeTransaction(1, FEE, 0)) == std::nullopt);
+    // Once the next block is NU7's, a transaction committing to NU6.3 is refused.
+    const CTransaction late(FeeTransaction(2, FEE, 0));
     MineBlock();
     {
         LOCK(cs_main);
         CValidationState state;
-        BOOST_CHECK(!AcceptToMemoryPool(Params(), mempool, state, CTransaction(FeeTransaction(2, FEE, 0)), false, nullptr));
+        BOOST_CHECK(!AcceptToMemoryPool(Params(), mempool, state, late, false, nullptr));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-tx-consensus-branch-id-mismatch");
     }
 
