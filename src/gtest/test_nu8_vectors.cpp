@@ -975,3 +975,28 @@ TEST_F(NU8Vectors, PairsRegistryTable) {
         }
     }
 }
+
+// case-15 (tab:map-order): each map is strictly ascending by bundle type ([Zcodec]:172,
+// :185; Common `UnorderedMap`). B3 with (a) two entries swapped and (b) one type repeated,
+// in each map. (c), a delta map ordered differently from the effect map, is (a) on
+// mValuePoolDeltas.
+TEST_F(NU8Vectors, MapOrderTable) {
+    const Bytes valid = ShieldedTx();
+    ExpectDecodes(valid, "B3");
+    for (int map = DELTAS; map <= AUTHS; map++) {
+        const size_t n = Wire::Decode(valid).maps[map].size();
+        ASSERT_GE(n, 2u) << map;
+        for (size_t i = 0; i + 1 < n; i++) {
+            Wire w = Wire::Decode(valid);
+            std::swap(w.maps[map][i], w.maps[map][i + 1]);
+            ExpectParseError(w.Encode(), "(a) map " + std::to_string(map) + " swap " + std::to_string(i),
+                "not in strictly increasing order");
+        }
+        for (size_t i = 0; i < n; i++) {
+            Wire w = Wire::Decode(valid);
+            w.maps[map].insert(w.maps[map].begin() + i, w.maps[map][i]);
+            ExpectParseError(w.Encode(), "(b) map " + std::to_string(map) + " repeat " + std::to_string(i),
+                "not in strictly increasing order");
+        }
+    }
+}
