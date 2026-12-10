@@ -342,7 +342,7 @@ impl Bundle {
 /// the estimate the removed implementation made. The first action lives inline in the
 /// bundle's `NonEmpty`, and actions hold their signatures inline. Parsed bundles allocate
 /// their `Vec`s at exact capacity.
-fn bundle_heap_usage(bundle: &orchard::Bundle<Authorized, ZatBalance>) -> usize {
+pub(crate) fn bundle_heap_usage(bundle: &orchard::Bundle<Authorized, ZatBalance>) -> usize {
     let tail_actions = bundle.actions().len() - 1;
     tail_actions * mem::size_of::<orchard::Action<Signature<SpendAuth>>>()
         + bundle.authorization().proof().as_ref().len()

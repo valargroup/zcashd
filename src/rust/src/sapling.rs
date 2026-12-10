@@ -797,6 +797,8 @@ impl BatchValidator {
 /// the estimate the removed implementation made: each `Vec` allocates one element per
 /// description, and the descriptions hold their proofs inline, so they allocate nothing
 /// further. Parsed bundles allocate their `Vec`s at exact capacity.
-fn bundle_heap_usage(bundle: &sapling::Bundle<sapling::bundle::Authorized, ZatBalance>) -> usize {
+pub(crate) fn bundle_heap_usage(
+    bundle: &sapling::Bundle<sapling::bundle::Authorized, ZatBalance>,
+) -> usize {
     mem::size_of_val(bundle.shielded_spends()) + mem::size_of_val(bundle.shielded_outputs())
 }

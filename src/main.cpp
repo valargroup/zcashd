@@ -1803,6 +1803,16 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
                     REJECT_INVALID, "bad-tx-version-group-id");
         }
     }
+
+    // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
+    // coinbase input, so it would otherwise fail the no-source-of-funds check below
+    // and the vin[0] checks later in this function and in ContextualCheckBlock. No
+    // public network activates NU8 before coinbase-1 lands.
+    if (tx.IsV7() && tx.IsCoinBase()) {
+        return state.DoS(100, error("CheckTransaction(): v7 coinbase transactions are not supported yet"),
+                         REJECT_INVALID, "bad-cb-v7-unsupported");
+    }
+
     auto orchard_bundle = tx.GetOrchardBundle();
     // The Ironwood checks in this function are mirrored from Orchard's.
     const auto& ironwood_bundle = tx.GetIronwoodBundle();
@@ -2132,13 +2142,6 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
 
     if (tx.IsCoinBase())
     {
-        // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
-        // coinbase input, and the checks below and the BIP 34 check in ContextualCheckBlock
-        // read vin[0]. No public network activates NU8 before coinbase-1 lands.
-        if (tx.IsV7())
-            return state.DoS(100, error("CheckTransaction(): v7 coinbase transactions are not supported yet"),
-                             REJECT_INVALID, "bad-cb-v7-unsupported");
-
         // There should be no joinsplits in a coinbase transaction
         if (tx.vJoinSplit.size() > 0)
             return state.DoS(100, error("CheckTransaction(): coinbase has joinsplits"),

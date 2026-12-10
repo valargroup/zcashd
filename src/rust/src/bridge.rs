@@ -492,6 +492,7 @@ pub(crate) mod ffi {
         fn v7_parse(header: u32, stream: &mut CppStream<'_>) -> Result<Box<Tx>>;
         fn write(self: &Tx, stream: &mut CppStream<'_>) -> Result<()>;
         fn box_clone(self: &Tx) -> Result<Box<Tx>>;
+        fn recursive_dynamic_usage(self: &Tx) -> usize;
         fn shape(self: &Tx) -> Result<V7Shape>;
         fn legacy_transparent(self: &Tx) -> Result<Vec<u8>>;
         fn sapling_bundle(self: &Tx) -> Result<Box<SaplingBundle>>;

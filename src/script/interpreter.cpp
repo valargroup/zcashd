@@ -1208,7 +1208,7 @@ void PrecomputedTransactionData::SetPrecomputed(
 SigVersion SignatureHashVersion(const CTransaction& txTo)
 {
     if (txTo.fOverwintered) {
-        // v5 (ZIP 225) and v6 (ZIP 248 / NU6.3 Ironwood) both use the ZIP 244
+        // v5 (ZIP 225) and v6 (NU6.3 Ironwood) both use the ZIP 244
         // signature digest. For v6 the digest additionally commits to the
         // Ironwood bundle; that is handled inside
         // zcash_transaction_zip244_signature_digest, which dispatches on the
