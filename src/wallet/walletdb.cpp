@@ -953,6 +953,11 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
                 return false;
             }
         }
+        else if (strType == "minversion")
+        {
+            int nMinVersion;
+            ssValue >> nMinVersion;
+        }
         else if (strType == "orchard_note_commitment_tree" || strType == "ironwood_note_commitment_tree")
         {
             auto loader = pwallet->GetOrchardNoteCommitmentTreeLoader(strType == "ironwood_note_commitment_tree");
@@ -1356,7 +1361,7 @@ bool CWalletDB::Recover(CDBEnv& dbenv, const std::string& filename, bool fOnlyKe
                 fReadOK = ReadKeyValue(&dummyWallet, ssKey, ssValue,
                                         wss, strType, strErr);
             }
-            if (!IsKeyType(strType))
+            if (!IsKeyType(strType) && strType != "minversion")
                 continue;
             if (!fReadOK)
             {

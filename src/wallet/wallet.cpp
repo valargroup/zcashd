@@ -927,6 +927,9 @@ bool CWallet::LoadPqAccount(
 bool CWallet::LoadPqKey(const PqKeyRecord& record)
 {
     AssertLockHeld(cs_wallet);
+    if (record.commitment.IsNull()) {
+        return false;
+    }
     // `pqissued` records sort before `pqkey` records, so the issuance may be here first.
     auto& entry = mapPqKeys[record.origin];
     if (!entry.commitment.IsNull()) {
@@ -961,19 +964,39 @@ std::variant<PqKeyRecord, PqKeyError> CWallet::AddPqKey(const PqDerivedKey& key)
     auto record = std::get<PqKeyRecord>(committed);
 
     auto existing = mapPqKeys.find(record.origin);
-    if (existing != mapPqKeys.end() && !existing->second.commitment.IsNull()) {
-        if (existing->second.commitment != record.commitment) {
-            return PqKeyError("the wallet already holds a different key at this origin");
+    if (existing != mapPqKeys.end()) {
+        if (!existing->second.commitment.IsNull()) {
+            if (existing->second.commitment != record.commitment) {
+                return PqKeyError("the wallet already holds a different key at this origin");
+            }
+            return existing->second;
         }
-        return existing->second;
+        // Preserve orphaned `pqissued` flags if a salvaged wallet loaded issuance without its key.
+        record.issued = existing->second.issued;
+        record.issuedWithOrchard = existing->second.issuedWithOrchard;
     }
 
-    // Raise `minversion` before the first PQ record, so that an older binary never opens
+    // Raise `minversion` and write `pqkey` atomically, so that an older binary never opens
     // a wallet whose PQ funds it cannot see (wd-4).
-    SetMinVersion(FEATURE_PQ);
-    if (fFileBacked && !CWalletDB(strWalletFile).WritePqKey(record)) {
-        throw std::runtime_error("CWallet::AddPqKey(): writing the pqkey record failed");
+    if (fFileBacked) {
+        int nOldVersion = nWalletVersion;
+        int nOldMaxVersion = nWalletMaxVersion;
+        CWalletDB walletdb(strWalletFile);
+        if (!walletdb.TxnBegin()) {
+            throw std::runtime_error("CWallet::AddPqKey(): starting wallet transaction failed");
+        }
+        if (!SetMinVersion(FEATURE_PQ, &walletdb) ||
+            !walletdb.WritePqKey(record) ||
+            !walletdb.TxnCommit()) {
+            walletdb.TxnAbort();
+            nWalletVersion = nOldVersion;
+            nWalletMaxVersion = nOldMaxVersion;
+            throw std::runtime_error("CWallet::AddPqKey(): writing the pqkey record failed");
+        }
+    } else {
+        SetMinVersion(FEATURE_PQ);
     }
+
     mapPqKeys[record.origin] = record;
     mapPqCommitments.insert({record.commitment, record.origin});
     // A transaction that the wallet already holds may pay the new key.
@@ -1309,19 +1332,21 @@ WalletUAGenerationResult CWallet::GeneratePqAddress(
         index = next.value();
     }
 
-    if (IsCrypted() || !GetMnemonicSeed().has_value()) {
+    auto seed = GetMnemonicSeed();
+    if (IsCrypted() || !seed.has_value()) {
         return WalletUAGenerationError::WalletEncrypted;
     }
 
     PqKeyOrigin origin(seedFp, accountId, index);
-    auto derived = PqDeriveKey(Params().NetworkIDString(), GetMnemonicSeed().value(), origin, mode);
+    auto derived = PqDeriveKey(Params().NetworkIDString(), seed.value(), origin, mode);
     if (std::holds_alternative<PqKeyError>(derived)) {
         LogPrintf("CWallet::GeneratePqAddress(): %s\n", std::get<PqKeyError>(derived).message);
         return WalletUAGenerationError::PqDerivationFailed;
     }
 
-    // Orchard receiver j joins only if no address has shown it (ZIP 333 "Unified
-    // Addresses"; wd-7).
+    // Per ZIP 333 "Unified Addresses" (wd-7), a PQ address always pairs with the
+    // account's Orchard receiver at index j unless another address at index j has
+    // already shown Orchard, regardless of whether Orchard was listed in receiverTypes.
     bool withOrchard = true;
     auto metadata = mapUfvkAddressMetadata.find(ufvkid);
     if (metadata != mapUfvkAddressMetadata.end()) {
@@ -1331,36 +1356,67 @@ WalletUAGenerationResult CWallet::GeneratePqAddress(
         }
     }
 
-    // Record the account's mode, the key and the issuance, in that order, before the
-    // address is shown. The mode goes first, so that a crash cannot leave a key whose
-    // mode a later call would contradict. `minversion` rises before any PQ record.
-    if (std::holds_alternative<PqKeyError>(PqCommitKey(std::get<PqDerivedKey>(derived)))) {
+    // Commit to the single-key body and build the address before writing to the wallet DB,
+    // so any failure leaves both disk and memory unchanged.
+    auto committed = PqCommitKey(std::get<PqDerivedKey>(derived));
+    if (std::holds_alternative<PqKeyError>(committed)) {
+        LogPrintf("CWallet::GeneratePqAddress(): %s\n", std::get<PqKeyError>(committed).message);
         return WalletUAGenerationError::PqDerivationFailed;
     }
-    if (!pqAccount.has_value()) {
-        SetMinVersion(FEATURE_PQ);
-        if (fFileBacked && !CWalletDB(strWalletFile).WritePqAccount(seedFp, accountId, PqAccount(mode))) {
-            throw std::runtime_error("CWallet::GeneratePqAddress(): writing the pqaccount record failed");
+    auto record = std::get<PqKeyRecord>(committed);
+
+    bool needWriteKey = true;
+    auto existing = mapPqKeys.find(origin);
+    if (existing != mapPqKeys.end() && !existing->second.commitment.IsNull()) {
+        if (existing->second.commitment != record.commitment) {
+            LogPrintf("CWallet::GeneratePqAddress(): the wallet already holds a different key at this origin\n");
+            return WalletUAGenerationError::PqDerivationFailed;
         }
-        mapPqAccounts[std::make_pair(seedFp, accountId)] = PqAccount(mode);
+        record = existing->second;
+        needWriteKey = false;
     }
-    auto added = AddPqKey(std::get<PqDerivedKey>(derived));
-    if (std::holds_alternative<PqKeyError>(added)) {
-        LogPrintf("CWallet::GeneratePqAddress(): %s\n", std::get<PqKeyError>(added).message);
-        return WalletUAGenerationError::PqDerivationFailed;
-    }
-    auto record = std::get<PqKeyRecord>(added);
 
     auto ua = BuildPqAddress(ufvk.value(), record, withOrchard);
     if (!ua.has_value()) {
         return UnifiedAddressGenerationError::NoAddressForDiversifier;
     }
 
-    if (fFileBacked && !CWalletDB(strWalletFile).WritePqIssued(origin, PqIssuance(withOrchard))) {
-        throw std::runtime_error("CWallet::GeneratePqAddress(): writing the pqissued record failed");
+    // Persist `minversion`, the account's mode, the key and the issuance in one DB
+    // transaction before the address is shown (wd-4).
+    if (fFileBacked) {
+        int nOldVersion = nWalletVersion;
+        int nOldMaxVersion = nWalletMaxVersion;
+        CWalletDB walletdb(strWalletFile);
+        if (!walletdb.TxnBegin()) {
+            throw std::runtime_error("CWallet::GeneratePqAddress(): starting wallet transaction failed");
+        }
+        bool ok = SetMinVersion(FEATURE_PQ, &walletdb);
+        if (ok && !pqAccount.has_value()) {
+            ok = walletdb.WritePqAccount(seedFp, accountId, PqAccount(mode));
+        }
+        if (ok && needWriteKey) {
+            ok = walletdb.WritePqKey(record);
+        }
+        if (ok) {
+            ok = walletdb.WritePqIssued(origin, PqIssuance(withOrchard));
+        }
+        if (!ok || !walletdb.TxnCommit()) {
+            walletdb.TxnAbort();
+            nWalletVersion = nOldVersion;
+            nWalletMaxVersion = nOldMaxVersion;
+            throw std::runtime_error("CWallet::GeneratePqAddress(): writing PQ wallet records failed");
+        }
+    } else {
+        SetMinVersion(FEATURE_PQ);
     }
-    mapPqKeys[origin].issued = true;
-    mapPqKeys[origin].issuedWithOrchard = withOrchard;
+
+    if (!pqAccount.has_value()) {
+        mapPqAccounts[std::make_pair(seedFp, accountId)] = PqAccount(mode);
+    }
+    record.issued = true;
+    record.issuedWithOrchard = withOrchard;
+    mapPqKeys[origin] = record;
+    mapPqCommitments.insert({record.commitment, origin});
 
     assert(CCryptoKeyStore::AddTransparentReceiverForUnifiedAddress(ufvkid, diversifier_index_t(index), ua.value()));
     if (withOrchard) {
@@ -1696,6 +1752,15 @@ bool CWallet::LoadCaches()
                 LogPrintf("%s: Error: Unable to add Orchard address -> IVK mapping.\n", __func__);
                 return false;
             }
+        }
+    }
+
+    // Restore `minversion` if PQ records survived without it (for example after salvage),
+    // so older pre-PQ binaries never open a wallet containing PQ keys.
+    if (fFileBacked && (!mapPqAccounts.empty() || !mapPqKeys.empty()) && nWalletVersion < FEATURE_PQ) {
+        if (!SetMinVersion(FEATURE_PQ)) {
+            LogPrintf("%s: Error: Unable to restore wallet minversion to FEATURE_PQ.\n", __func__);
+            return false;
         }
     }
 
@@ -2265,6 +2330,8 @@ bool CWallet::SetMinVersion(enum WalletFeature nVersion, CWalletDB* pwalletdbIn,
     if (fExplicit && nVersion > nWalletMaxVersion)
             nVersion = FEATURE_LATEST;
 
+    int nOldVersion = nWalletVersion;
+    int nOldMaxVersion = nWalletMaxVersion;
     nWalletVersion = nVersion;
 
     if (nVersion > nWalletMaxVersion)
@@ -2273,10 +2340,16 @@ bool CWallet::SetMinVersion(enum WalletFeature nVersion, CWalletDB* pwalletdbIn,
     if (fFileBacked)
     {
         CWalletDB* pwalletdb = pwalletdbIn ? pwalletdbIn : new CWalletDB(strWalletFile);
+        bool fWritten = true;
         if (nWalletVersion > 40000)
-            pwalletdb->WriteMinVersion(nWalletVersion);
+            fWritten = pwalletdb->WriteMinVersion(nWalletVersion);
         if (!pwalletdbIn)
             delete pwalletdb;
+        if (!fWritten) {
+            nWalletVersion = nOldVersion;
+            nWalletMaxVersion = nOldMaxVersion;
+            return false;
+        }
     }
 
     return true;
@@ -2570,9 +2643,12 @@ std::optional<ZTXOSelector> CWallet::ZTXOSelectorForAddress(
                             case UnifiedAccountSpendingPolicy::ShieldedOnly:
                                 receiverTypes.erase(ReceiverType::P2SH);
                                 receiverTypes.erase(ReceiverType::P2PKH);
+                                receiverTypes.erase(ReceiverType::PQ);
                                 [[fallthrough]];
                             case UnifiedAccountSpendingPolicy::AnyAddresses:
-                                pattern = AccountZTXOPattern(accountId.value(), receiverTypes);
+                                if (!receiverTypes.empty()) {
+                                    pattern = AccountZTXOPattern(accountId.value(), receiverTypes);
+                                }
                                 break;
                         }
                     } else {
