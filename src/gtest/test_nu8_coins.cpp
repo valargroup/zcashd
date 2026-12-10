@@ -1,3 +1,4 @@
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "amount.h"
@@ -542,7 +543,8 @@ TEST(NU8Coins, FeeDeltaMatchesTheValueLeft) {
     EXPECT_EQ(fee, 500);
 }
 
-// The legacy and PQ inputs of one transaction name each coin at most once.
+// The legacy and PQ inputs of one transaction name each coin at most once. Lane rules-1
+// reports the repeat through Common's DuplicatePrevout first, with its own reason.
 TEST(NU8Coins, RepeatedOutpointAcrossInputKindsRejects) {
     const COutPoint a(uint256S("aa"), 0);
     const COutPoint b(uint256S("aa"), 1);
@@ -557,7 +559,7 @@ TEST(NU8Coins, RepeatedOutpointAcrossInputKindsRejects) {
         const bool ok = CheckTransactionWithoutProofVerification(tx, state);
         if (i + 1 < rows.size()) {
             EXPECT_FALSE(ok) << i;
-            EXPECT_EQ(state.GetRejectReason(), "bad-txns-inputs-duplicate") << i;
+            EXPECT_THAT(state.GetRejectReason(), testing::AnyOf("bad-txns-inputs-duplicate", "bad-tx-v7-inputs-duplicate")) << i;
         } else {
             EXPECT_TRUE(ok) << state.GetRejectReason();
         }

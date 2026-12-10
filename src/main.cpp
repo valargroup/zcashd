@@ -1833,8 +1833,9 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
     // joinsplits or Orchard actions may be present.
     // Note that orchard_bundle.SpendsEnabled() is false when no
     // Orchard bundle is present, i.e. when nActionsOrchard == 0.
-    // A v7 transaction may have only PQ inputs and outputs; Common's NoInputs and
-    // NoOutputs rules check v7 instead (decision cc-8).
+    // A v7 transaction met ZIP 248's input and output conditions above (Common's
+    // `NoInputs` and `NoOutputs`), which also count PQ inputs and outputs, the coinbase
+    // bundle, and ZIP 233 removals.
     if (!tx.IsV7() &&
         tx.vin.empty() &&
         tx.vJoinSplit.empty() &&
