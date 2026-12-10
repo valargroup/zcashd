@@ -1009,6 +1009,24 @@ std::optional<PqKeyOrigin> CWallet::GetPqOutputOrigin(const CTxOut& pqOutput) co
     return origin->second;
 }
 
+std::optional<std::pair<CTxOut, PqKeyOrigin>> CWallet::GetPqCoin(const COutPoint& outpoint) const
+{
+    auto wtx = mapWallet.find(outpoint.hash);
+    if (wtx == mapWallet.end() || outpoint.n < wtx->second.vout.size()) {
+        return std::nullopt;
+    }
+    auto pqOutputs = wtx->second.GetPqOutputs();
+    size_t j = outpoint.n - wtx->second.vout.size();
+    if (j >= pqOutputs.size()) {
+        return std::nullopt;
+    }
+    auto origin = GetPqOutputOrigin(pqOutputs[j]);
+    if (!origin.has_value()) {
+        return std::nullopt;
+    }
+    return std::make_pair(pqOutputs[j], origin.value());
+}
+
 CAmount CWallet::GetPqCredit(const CTransaction& tx) const
 {
     CAmount credit = 0;
@@ -1020,6 +1038,20 @@ CAmount CWallet::GetPqCredit(const CTransaction& tx) const
         }
     }
     return credit;
+}
+
+CAmount CWallet::GetPqDebit(const CTransaction& tx) const
+{
+    CAmount debit = 0;
+    for (const COutPoint& prevout : tx.GetPqPrevouts()) {
+        auto coin = GetPqCoin(prevout);
+        if (coin.has_value()) {
+            debit += coin.value().first.nValue;
+            if (!MoneyRange(debit))
+                throw std::runtime_error("CWallet::GetPqDebit(): value out of range");
+        }
+    }
+    return debit;
 }
 
 bool CWallet::IndexPqCoins(const CWalletTx& wtx)
@@ -2111,11 +2143,11 @@ set<uint256> CWallet::GetConflicts(const uint256& txid) const
 
     std::pair<TxSpends::const_iterator, TxSpends::const_iterator> range;
 
-    for (const CTxIn& txin : wtx.vin)
+    for (const COutPoint& prevout : wtx.GetAllPrevouts())
     {
-        if (mapTxSpends.count(txin.prevout) <= 1)
+        if (mapTxSpends.count(prevout) <= 1)
             continue;  // No conflict if zero or one spends
-        range = mapTxSpends.equal_range(txin.prevout);
+        range = mapTxSpends.equal_range(prevout);
         for (TxSpends::const_iterator _it = range.first; _it != range.second; ++_it)
             result.insert(_it->second);
     }
@@ -2990,6 +3022,11 @@ void CWallet::AddToSpends(const uint256& wtxid)
 
     for (const CTxIn& txin : thisTx.vin) {
         AddToTransparentSpends(txin.prevout, wtxid);
+    }
+    // PQ inputs spend from the same coin set as legacy inputs (ZIP 273 "Outpoints and
+    // coin kinds"), so `IsSpent` covers PQ coins at (txid, n + j).
+    for (const COutPoint& prevout : thisTx.GetPqPrevouts()) {
+        AddToTransparentSpends(prevout, wtxid);
     }
     for (const JSDescription& jsdesc : thisTx.vJoinSplit) {
         for (const uint256& nullifier : jsdesc.nullifiers) {
@@ -4193,10 +4230,10 @@ void CWallet::MarkAffectedTransactionsDirty(const CTransaction& tx)
     // If a transaction changes 'conflicted' state, that changes the balance
     // available of the outputs it spends. So force those to be
     // recomputed, also:
-    for (const CTxIn& txin : tx.vin)
+    for (const COutPoint& prevout : tx.GetAllPrevouts())
     {
-        if (mapWallet.count(txin.prevout.hash))
-            mapWallet[txin.prevout.hash].MarkDirty();
+        if (mapWallet.count(prevout.hash))
+            mapWallet[prevout.hash].MarkDirty();
     }
     for (const JSDescription& jsdesc : tx.vJoinSplit) {
         for (const uint256& nullifier : jsdesc.nullifiers) {
@@ -4621,6 +4658,12 @@ CAmount CWallet::GetDebit(const CTransaction& tx, const isminefilter& filter) co
     for (const CTxIn& txin : tx.vin)
     {
         nDebit += GetDebit(txin, filter);
+        if (!MoneyRange(nDebit))
+            throw std::runtime_error("CWallet::GetDebit(): value out of range");
+    }
+    // The wallet holds the seed of every PQ key it derives, so its PQ coins are spendable.
+    if (filter & ISMINE_SPENDABLE) {
+        nDebit += GetPqDebit(tx);
         if (!MoneyRange(nDebit))
             throw std::runtime_error("CWallet::GetDebit(): value out of range");
     }
@@ -5441,7 +5484,7 @@ set<uint256> CWalletTx::GetConflicts() const
 
 CAmount CWalletTx::GetDebit(const isminefilter& filter) const
 {
-    if (vin.empty())
+    if (vin.empty() && GetPqPrevouts().empty())
         return 0;
 
     CAmount debit = 0;
@@ -5636,6 +5679,11 @@ bool CWalletTx::IsTrusted(const std::optional<int>& asOfHeight) const
             return false;
         const CTxOut& parentOut = parent->vout[txin.prevout.n];
         if (pwallet->IsMine(parentOut) != ISMINE_SPENDABLE)
+            return false;
+    }
+    for (const COutPoint& prevout : GetPqPrevouts())
+    {
+        if (!pwallet->GetPqCoin(prevout).has_value())
             return false;
     }
     return true;

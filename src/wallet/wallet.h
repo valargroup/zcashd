@@ -1937,8 +1937,14 @@ public:
     //! and a commitment of a derived key (ZIP 273).
     std::optional<PqKeyOrigin> GetPqOutputOrigin(const CTxOut& pqOutput) const;
 
+    //! The PQ coin at `outpoint` if it pays a derived key: the output and its key.
+    std::optional<std::pair<CTxOut, PqKeyOrigin>> GetPqCoin(const COutPoint& outpoint) const;
+
     //! The value of the PQ outputs of `tx` that pay derived keys.
     CAmount GetPqCredit(const CTransaction& tx) const;
+
+    //! The value of the wallet's PQ coins that the PQ inputs of `tx` spend.
+    CAmount GetPqDebit(const CTransaction& tx) const;
 
     //! The PQ addresses that the account has issued, by index.
     std::map<uint32_t, libzcash::UnifiedAddress> GetIssuedPqAddresses(libzcash::AccountId account) const;
