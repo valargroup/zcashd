@@ -60,6 +60,7 @@ mod unified_keys_ffi;
 mod v7_ffi;
 mod wallet;
 mod wallet_pq_keys;
+mod wallet_v7_builder;
 mod wallet_scanner;
 mod zip339_ffi;
 

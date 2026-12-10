@@ -44,6 +44,9 @@ use crate::{
         test_only_v7_signature_digests, v7_parse, v7_pq_sigops, v7_precompute, Precomputed, Tx,
     },
     wallet_pq_keys::{derive_pq_key, pq_single_key_commitment},
+    wallet_v7_builder::{
+        build_v7_wallet_tx, new_v7_wallet_builder, pq_single_key_input_size, V7Builder,
+    },
     wallet_scanner::{init_batch_scanner, BatchResult, BatchScanner},
 };
 
@@ -655,6 +658,7 @@ pub(crate) mod ffi {
     unsafe extern "C++" {
         include!("rust/builder.h");
         type OrchardUnauthorizedBundlePtr;
+        type OrchardSpendInfoPtr;
     }
     #[namespace = "builder"]
     extern "Rust" {
@@ -729,6 +733,85 @@ pub(crate) mod ffi {
         ) -> Box<BatchResult>;
 
         fn get_sapling(self: &BatchResult) -> Vec<SaplingDecryptionResult>;
+    }
+
+    // The wallet's v7 builder over Common's `Builder` (`wallet_v7_builder.rs`, wd-9).
+    #[namespace = "wallet_v7"]
+    extern "Rust" {
+        #[cxx_name = "Builder"]
+        type V7Builder;
+
+        /// Starts a v7 transaction for the block at `target_height`. An empty anchor
+        /// leaves out that pool.
+        #[cxx_name = "new_builder"]
+        fn new_v7_wallet_builder(
+            network: &Network,
+            target_height: u32,
+            sapling_anchor: &[u8],
+            ironwood_anchor: &[u8],
+        ) -> Result<Box<V7Builder>>;
+        /// The ZIP 317 size of an input that spends a single-key coin under `scheme`.
+        fn pq_single_key_input_size(scheme: u8) -> Result<u64>;
+        fn add_legacy_input(
+            self: &mut V7Builder,
+            secret_key: &[u8],
+            txid: [u8; 32],
+            index: u32,
+            value: u64,
+            script_pubkey: &[u8],
+        ) -> Result<()>;
+        fn add_pq_input(
+            self: &mut V7Builder,
+            network: &str,
+            seed: &[u8],
+            account: u32,
+            index: u32,
+            mode: u8,
+            txid: [u8; 32],
+            n: u32,
+            value: u64,
+            scheme: u8,
+            commitment: [u8; 32],
+        ) -> Result<()>;
+        fn add_sapling_spend(
+            self: &mut V7Builder,
+            extsk: &[u8],
+            recipient: [u8; 43],
+            value: u64,
+            rcm: [u8; 32],
+            merkle_path: [u8; 1065],
+        ) -> Result<()>;
+        unsafe fn add_ironwood_spend(
+            self: &mut V7Builder,
+            spend_info: *mut OrchardSpendInfoPtr,
+            spending_key: &[u8],
+        ) -> Result<()>;
+        fn add_legacy_output(self: &mut V7Builder, kind: u8, hash: [u8; 20], value: u64)
+            -> Result<()>;
+        fn add_pq_output(
+            self: &mut V7Builder,
+            scheme: u8,
+            commitment: [u8; 32],
+            value: u64,
+        ) -> Result<()>;
+        fn add_sapling_output(
+            self: &mut V7Builder,
+            ovk: [u8; 32],
+            to: [u8; 43],
+            value: u64,
+            memo: [u8; 512],
+        ) -> Result<()>;
+        fn add_ironwood_output(
+            self: &mut V7Builder,
+            ovk: [u8; 32],
+            to: [u8; 43],
+            value: u64,
+            memo: [u8; 512],
+        ) -> Result<()>;
+        /// Builds, signs and encodes the transaction. An empty `rng_seed` uses system
+        /// randomness; 32 bytes make the build deterministic.
+        #[cxx_name = "build"]
+        fn build_v7_wallet_tx(builder: Box<V7Builder>, fee: u64, rng_seed: &[u8]) -> Result<Vec<u8>>;
     }
 
     /// A ZIP 333 post-quantum key: its Bonsai public key and its single-key body. The
