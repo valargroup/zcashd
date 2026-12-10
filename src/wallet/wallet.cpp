@@ -5552,7 +5552,8 @@ CAmount CWalletTx::GetImmatureCredit(const std::optional<int>& asOfHeight, bool 
     {
         if (fUseCache && fImmatureCreditCached)
             return nImmatureCreditCached;
-        nImmatureCreditCached = pwallet->GetCredit(*this, ISMINE_SPENDABLE);
+        // The legacy balances leave out PQ coins (wd-8).
+        nImmatureCreditCached = pwallet->GetCredit(*this, ISMINE_SPENDABLE) - pwallet->GetPqCredit(*this);
         fImmatureCreditCached = true;
         return nImmatureCreditCached;
     }
@@ -5813,7 +5814,8 @@ CAmount CWallet::GetLegacyBalance(const isminefilter& filter, int minDepth) cons
 
         // Loop through tx outputs and add incoming payments. For outgoing txs,
         // treat change outputs specially, as part of the amount debited.
-        CAmount debit = wtx.GetDebit(filter);
+        // The legacy balance leaves out PQ coins (wd-8).
+        CAmount debit = wtx.GetDebit(filter) - ((filter & ISMINE_SPENDABLE) ? GetPqDebit(wtx) : 0);
         const bool outgoing = debit > 0;
         for (const CTxOut& out : wtx.vout) {
             if (outgoing && IsChange(out)) {
