@@ -5114,6 +5114,11 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
             [](const CKeyID &) { return true; },
             [](const CScriptID &) { return true; },
             [&](const UnifiedAddress &ua) {
+                // A PQ receiver is transparent (ZIP 316), so a send to one never selects
+                // coinbase coins.
+                if (ua.GetPqReceiver().has_value()) {
+                    return true;
+                }
                 auto preferredRecipient =
                     ua.GetPreferredRecipientAddress(chainparams.GetConsensus(), nextBlockHeight);
                 return preferredRecipient.has_value()
@@ -5680,6 +5685,8 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
     // Keep track of addresses to spot duplicates
     std::set<std::string> setAddress;
     std::set<ReceiverType> receiverTypes;
+    // PQ addresses of this wallet whose account's PQ coins are merged.
+    std::vector<libzcash::UnifiedAddress> pqSources;
 
     const auto chainparams = Params();
     KeyIO keyIO(chainparams);
@@ -5716,10 +5723,14 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
                     [&](const libzcash::SproutPaymentAddress& zaddr) {
                         zaddrs.push_back(zaddr);
                     },
-                    [&](libzcash::UnifiedAddress) {
-                        throw JSONRPCError(
-                                RPC_INVALID_PARAMETER,
-                                "Funds belonging to unified addresses can not be merged in z_mergetoaddress");
+                    [&](libzcash::UnifiedAddress ua) {
+                        // A PQ address of this wallet merges its account's PQ coins (wd-10).
+                        if (!ua.GetPqReceiver().has_value()) {
+                            throw JSONRPCError(
+                                    RPC_INVALID_PARAMETER,
+                                    "Funds belonging to unified addresses can not be merged in z_mergetoaddress");
+                        }
+                        pqSources.push_back(ua);
                     }
                 });
             } else {
@@ -5956,10 +5967,69 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
         }
     }
 
+    // PQ coins merge only to an issued PQ address of the same account, and never with notes
+    // (wd-10, case-192). Legacy coins may join them.
+    std::optional<ZTXOSelector> pqSelector;
+    size_t pqCounter = 0;
+    CAmount mergedPqValue = 0;
+    CAmount remainingPqValue = 0;
+    if (!pqSources.empty()) {
+        if (!allInputs.sproutNoteEntries.empty() || !allInputs.saplingNoteEntries.empty()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot merge notes together with PQ coins.");
+        }
+        std::optional<libzcash::AccountId> account;
+        for (const auto& ua : pqSources) {
+            auto selector = pwalletMain->ZTXOSelectorForAddress(
+                    ua, true, TransparentCoinbasePolicy::Allow, UnifiedAccountSpendingPolicy::AnyAddresses);
+            auto sourceAccount = selector.has_value() ? pwalletMain->FindAccountForSelector(selector.value()) : std::nullopt;
+            if (!sourceAccount.has_value() || sourceAccount.value() == ZCASH_LEGACY_ACCOUNT
+                || (account.has_value() && account.value() != sourceAccount.value())) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "PQ addresses to merge must belong to one account of this wallet.");
+            }
+            account = sourceAccount;
+        }
+        const auto* destUa = std::get_if<libzcash::UnifiedAddress>(&destaddress.value());
+        std::optional<libzcash::AccountId> destAccount;
+        if (destUa != nullptr && destUa->GetPqReceiver().has_value()) {
+            auto destSelector = pwalletMain->ZTXOSelectorForAddress(
+                    *destUa, true, TransparentCoinbasePolicy::Allow, UnifiedAccountSpendingPolicy::AnyAddresses);
+            if (destSelector.has_value()) {
+                destAccount = pwalletMain->FindAccountForSelector(destSelector.value());
+            }
+        }
+        if (destAccount != account) {
+            throw JSONRPCError(
+                    RPC_INVALID_PARAMETER,
+                    "PQ coins merge only to an issued PQ address of the same account.");
+        }
+        pqSelector = pwalletMain->ZTXOSelectorForAccount(
+                account.value(), true, TransparentCoinbasePolicy::Allow, {ReceiverType::PQ});
+        auto pqCoins = pwalletMain->FindSpendableInputs(pqSelector.value(), 1, std::nullopt).pqCoins;
+        const size_t pqInputSize = wallet_v7::pq_single_key_input_size(PQ_SCHEME_BONSAI);
+        bool maxedOutPq = false;
+        for (const auto& coin : pqCoins) {
+            pqCounter++;
+            if (!maxedOutPq) {
+                if (estimatedTxSize + pqInputSize > PQ_WALLET_MAX_TX_BYTES ||
+                    (mempoolLimit > 0 && utxoCounter + pqCounter > mempoolLimit)) {
+                    maxedOutPq = true;
+                } else {
+                    estimatedTxSize += pqInputSize;
+                    allInputs.pqCoins.push_back(coin);
+                    mergedPqValue += coin.value;
+                }
+            }
+            if (maxedOutPq) {
+                remainingPqValue += coin.value;
+            }
+        }
+    }
+
     size_t numUtxos = allInputs.utxos.size();
     size_t numNotes = allInputs.sproutNoteEntries.size() + allInputs.saplingNoteEntries.size();
+    size_t numPq = allInputs.pqCoins.size();
 
-    if (numUtxos == 0 && numNotes == 0) {
+    if (numUtxos == 0 && numNotes == 0 && numPq == 0) {
         throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, "Could not find any funds to merge.");
     }
 
@@ -5968,7 +6038,7 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
     // - It's equal to toaddress
     // - The address only contains a single UTXO or note
     // TODO: Move this to WalletTxBuilder
-    if (setAddress.size() == 1 && setAddress.count(destStr) && (numUtxos + numNotes) == 1) {
+    if (setAddress.size() == 1 && setAddress.count(destStr) && (numUtxos + numNotes + numPq) == 1) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Destination address is also the only source address, and all its funds are already merged.");
     }
 
@@ -6008,6 +6078,8 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
                 true,
                 TransparentCoinbasePolicy::Disallow,
                 strategy.PermittedAccountSpendingPolicy());
+    } else if (pqSelector.has_value()) {
+        ztxoSelector = pqSelector;
     } else {
         ztxoSelector = CWallet::LegacyTransparentZTXOSelector(true, TransparentCoinbasePolicy::Disallow);
     }
@@ -6047,6 +6119,13 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
     o.pushKV("mergingTransparentValue", ValueFromAmount(mergedUTXOValue));
     o.pushKV("mergingNotes", static_cast<uint64_t>(numNotes));
     o.pushKV("mergingShieldedValue", ValueFromAmount(mergedNoteValue));
+    // PQ fields appear only for a PQ merge, so other results keep their shape (D-7, wd-8).
+    if (!pqSources.empty()) {
+        o.pushKV("remainingPqCoins", static_cast<uint64_t>(pqCounter - numPq));
+        o.pushKV("remainingPqValue", ValueFromAmount(remainingPqValue));
+        o.pushKV("mergingPqCoins", static_cast<uint64_t>(numPq));
+        o.pushKV("mergingPqValue", ValueFromAmount(mergedPqValue));
+    }
     o.pushKV("opid", operationId);
     return o;
 }
