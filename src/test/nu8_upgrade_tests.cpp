@@ -146,6 +146,9 @@ struct NodeState {
 };
 
 struct Nu8UpgradeSetup : public Nu8ChainSetup {
+    /** A failed check inside Reindex() leaves fReindex set; later suites must not see it. */
+    ~Nu8UpgradeSetup() { fReindex = false; }
+
     /** The parameters of a binary without NU8: NU8 is not scheduled. */
     void OldBinary()
     {
