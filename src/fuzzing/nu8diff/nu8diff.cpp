@@ -578,7 +578,10 @@ HistoryInput ReadHistoryInput(Reader& r)
 
 rust::Box<v7::Tx> ParseV7(Reader& r)
 {
+    // As CTransaction does, read the header and the version group ID; Common's v7::parse
+    // reads the rest (src/primitives/v7_data.h).
     uint32_t header = PaddedU32(r);
+    PaddedU32(r);
     RustDataStream ss = StreamOf(r);
     return v7::parse(header, *ToRustStream(ss));
 }

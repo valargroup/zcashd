@@ -314,11 +314,13 @@ TEST_F(NU8DiffAbi, ParseTx) {
     EXPECT_EQ(nu8diff_parse_tx(longer.data(), longer.size(), &v), NU8DIFF_STAGE_PARSE);
     EXPECT_STREQ(v.reason, "parse: 1 trailing bytes");
 
-    // zcashd-compat rejects every v7 transaction at parse until codec-1, which replaces
-    // this with the LEGACY vector's txid f971fb5b...82ae.
+    // codec-1 parses v7 through Common: the ZIP 248 LEGACY vector gives its txid and
+    // re-encodes to the same bytes.
     Bytes v7 = Hex(V7_LEGACY_HEX);
-    EXPECT_EQ(nu8diff_parse_tx(v7.data(), v7.size(), &v), NU8DIFF_STAGE_PARSE);
-    EXPECT_EQ(v.bytes, nullptr);
+    ASSERT_EQ(nu8diff_parse_tx(v7.data(), v7.size(), &v), NU8DIFF_STAGE_OK) << v.reason;
+    EXPECT_EQ(v.version, 7);
+    EXPECT_EQ(TxidHex(v.txid), "f971fb5b7245d6bdbd70bc0422c005467144b888e9762a6137cea126936782ae");
+    EXPECT_EQ(Bytes(v.bytes, v.bytes + v.bytes_len), v7);
 }
 
 TEST_F(NU8DiffAbi, CheckTx) {
@@ -596,10 +598,10 @@ TEST_F(NU8DiffAbi, BridgeCall) {
     uint8_t garbage = 1;
     EXPECT_EQ(nu8diff_bridge_call(NU8DIFF_BRIDGE_TRANSACTION_DIGESTS, &garbage, 1, &v), NU8DIFF_STAGE_BRIDGE);
 
-    // The v7 stubs return errors until their lanes fill them in.
+    // codec-1 fills v7::parse: the LEGACY vector parses, a truncated one does not.
     Bytes v7 = Hex(V7_LEGACY_HEX);
-    EXPECT_EQ(nu8diff_bridge_call(NU8DIFF_BRIDGE_V7_PARSE, v7.data(), v7.size(), &v), NU8DIFF_STAGE_BRIDGE);
-    EXPECT_NE(std::string(v.reason).find("v7::parse"), std::string::npos) << v.reason;
+    EXPECT_EQ(nu8diff_bridge_call(NU8DIFF_BRIDGE_V7_PARSE, v7.data(), v7.size(), &v), NU8DIFF_STAGE_OK) << v.reason;
+    EXPECT_EQ(nu8diff_bridge_call(NU8DIFF_BRIDGE_V7_PARSE, v7.data(), v7.size() - 1, &v), NU8DIFF_STAGE_BRIDGE);
 
     EXPECT_EQ(nu8diff_bridge_call(NU8DIFF_BRIDGE_COUNT, nullptr, 0, &v), NU8DIFF_STAGE_BAD_ARGUMENT);
 
@@ -689,7 +691,10 @@ TEST_F(NU8DiffAbi, NoAbort) {
             expectError(nu8diff_policy(p, n, height, 0, &v), "policy", n);
             expectError(nu8diff_coins_apply(p, n, height, &r), "coins_apply", n);
         }
-        expectError(nu8diff_parse_tx(p, n, &v), "parse_tx", n);
+        // The whole LEGACY vector is a valid v7 transaction (codec-1).
+        if (in != v7) {
+            expectError(nu8diff_parse_tx(p, n, &v), "parse_tx", n);
+        }
         expectError(nu8diff_sigops(p, n, nullptr, 0, &v), "sigops", n);
         expectError(nu8diff_check_inputs(v7.data(), v7.size(), 10, 0, p, n, NU8DIFF_MODE_BLOCK, &v), "check_inputs coins", n);
         expectError(nu8diff_check_block(p, n, &ctx, &v), "check_block", n);
