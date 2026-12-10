@@ -475,11 +475,17 @@ jobs:
           python3 qa/rpc-tests/wallet_ironwood_birthday_restart.py \
             --zcashd ./src/zcashd --zakurad "$RUNNER_TEMP/bin/zakurad" \
             --workdir "$RUNNER_TEMP/birthday-restart"
+      - name: Leave Sapling out of new addresses from NU8
+        timeout-minutes: 10
+        run: |
+          python3 qa/rpc-tests/wallet_nu8_sends.py \
+            --zcashd ./src/zcashd --workdir "$RUNNER_TEMP/nu8-sends"
       - name: Show regtest diagnostics on failure
         if: failure()
         run: |
           tail -n 60 "$RUNNER_TEMP"/payouts/{wallet.log,wallet/regtest/debug.log,zakura.log} || true
           tail -n 60 "$RUNNER_TEMP"/birthday-restart/{wallet.log,wallet/regtest/debug.log,funder.log,zakura.log} || true
+          tail -n 60 "$RUNNER_TEMP"/nu8-sends/{wallet.log,wallet/regtest/debug.log} || true
 
       - name: Test the NU7 dump comparer
         run: python3 qa/zcash/nu7-diff/test_compare.py
