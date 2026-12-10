@@ -535,8 +535,13 @@ static CMainParams mainParams;
  */
 class CTestNetParams : public CChainParams {
 public:
-    /** nu7ActivationHeight overrides the NU7 activation height (for tests). */
-    explicit CTestNetParams(std::optional<int> nu7ActivationHeight = std::nullopt) {
+    /**
+     * nu7ActivationHeight and nu8ActivationHeight override the NU7 and NU8 activation
+     * heights (for tests). An NU8 override of NO_ACTIVATION_HEIGHT leaves NU8 unscheduled.
+     */
+    explicit CTestNetParams(
+        std::optional<int> nu7ActivationHeight = std::nullopt,
+        std::optional<int> nu8ActivationHeight = std::nullopt) {
         keyConstants.strNetworkID = "test";
         strCurrencyUnits = "TAZ";
         keyConstants.bip44CoinType = 1;
@@ -608,12 +613,12 @@ public:
         // 4,726,000, as in Zakura (zakura-chain parameters/constants.rs, zakura #2956) and
         // Common's Testnet table (zcash_protocol consensus.rs, common #853).
         consensus.vUpgrades[Consensus::UPGRADE_NU8].nProtocolVersion = 170200;
-        consensus.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight = 4726000;
+        consensus.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight = nu8ActivationHeight.value_or(4726000);
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nProtocolVersion = 0x7FFFFFFF;
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nActivationHeight =
             Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;
         // A test height need not be a multiple of 3, as on Zakura's configured testnets.
-        ValidateUpgradeTable(consensus, !nu7ActivationHeight.has_value());
+        ValidateUpgradeTable(consensus, !nu7ActivationHeight.has_value() && !nu8ActivationHeight.has_value());
 
         // ZIP 237 INITIAL_NSM_VALUE_BALANCE, measured at 2,975,999 (as in Zakura).
         consensus.nInitialNSMValueBalance = 55768414957;
@@ -1134,6 +1139,11 @@ std::unique_ptr<CChainParams> CreateChainParamsWithNU7ForTesting(const std::stri
         return std::make_unique<CTestNetParams>(nu7ActivationHeight);
     }
     throw std::runtime_error(strprintf("%s: unsupported chain %s", __func__, chain));
+}
+
+std::unique_ptr<CChainParams> CreateTestnetParamsForTesting(int nu7ActivationHeight, int nu8ActivationHeight)
+{
+    return std::make_unique<CTestNetParams>(nu7ActivationHeight, nu8ActivationHeight);
 }
 
 const CChainParams& Params() {

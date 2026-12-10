@@ -204,6 +204,14 @@ void SelectParams(const std::string& chain);
 std::unique_ptr<CChainParams> CreateChainParamsWithNU7ForTesting(const std::string& chain, int nu7ActivationHeight);
 
 /**
+ * Builds a separate copy of the Testnet parameters with NU7 at nu7ActivationHeight and NU8
+ * at nu8ActivationHeight, deriving every dependent value as the real parameters do. An
+ * NU8 height of NO_ACTIVATION_HEIGHT leaves NU8 unscheduled. For tests only; the global
+ * params are not affected.
+ */
+std::unique_ptr<CChainParams> CreateTestnetParamsForTesting(int nu7ActivationHeight, int nu8ActivationHeight);
+
+/**
  * Allows modifying the network upgrade regtest parameters.
  */
 void UpdateNetworkUpgradeParameters(Consensus::UpgradeIndex idx, int nActivationHeight);
