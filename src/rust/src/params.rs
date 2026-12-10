@@ -143,7 +143,10 @@ mod tests {
             );
         }
         for nu in [NetworkUpgrade::Nu7, NetworkUpgrade::Nu8] {
-            assert_eq!(test.activation_height(nu), TEST_NETWORK.activation_height(nu));
+            assert_eq!(
+                test.activation_height(nu),
+                TEST_NETWORK.activation_height(nu)
+            );
         }
         const TESTNET_NU8: u32 = 4_726_000;
         assert_eq!(

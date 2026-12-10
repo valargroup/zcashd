@@ -871,9 +871,7 @@ mod tests {
 
     use zcash_encoding::Vector;
 
-    use super::{
-        parse_after_header, rule_code, stub, v7_precompute, Tx, PQ_FORMAT_0, V7_HEADER,
-    };
+    use super::{parse_after_header, rule_code, stub, v7_precompute, Tx, PQ_FORMAT_0, V7_HEADER};
     use crate::{
         bridge::ffi::RuleCode,
         ffi_guard::{test_only_arm_panic, test_only_disarm_panic, PANIC_PREFIX},
