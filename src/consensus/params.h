@@ -145,6 +145,7 @@ enum FundingStreamIndex : uint32_t {
     FS_DEFERRED,
     FS_FPF_ZCG_H3,
     FS_CCF_H3,
+    FS_FDLDF_H3,
     MAX_FUNDING_STREAMS,
 };
 const auto FIRST_FUNDING_STREAM = FS_ZIP214_BP;
@@ -529,6 +530,20 @@ struct Params {
         int startHeight,
         int endHeight,
         uint32_t lockboxId = Lockbox::DEFERRED_POOL);
+
+    /**
+     * Adds the ZIP 214 Revision 2 Zcash Community Grants stream `FS_FPF_ZCG_H3` over
+     * [startHeight, endHeight), with ZIP 1018 applied: from NU8 activation A, the stream
+     * ends at A, and `FS_FDLDF_H3` pays the same share to the FDLDF lockbox until
+     * endHeight (E, the third halving). Without NU8, or with A at or after E, nothing
+     * changes. As in Zakura's `FundingStreams::with_fdldf_split`, A at or before
+     * startHeight sends the whole range to FDLDF. Call it after the upgrade heights are set.
+     */
+    void AddZIP1018GrantsStreams(
+        const KeyConstants& keyConstants,
+        int startHeight,
+        int endHeight,
+        const std::vector<std::string>& grantsAddresses);
 
     std::optional<OnetimeLockboxDisbursement> vOnetimeLockboxDisbursements[MAX_ONETIME_LOCKBOX_DISBURSEMENTS];
 

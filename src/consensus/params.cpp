@@ -61,6 +61,13 @@ namespace Consensus {
             .specification = "https://zips.z.cash/zip-0214",
             .valueNumerator = 12,
             .valueDenominator = 100,
+        },
+        {
+            // Zakura's name for FundingStreamReceiver::Fdldf.
+            .recipient = "Future Dev and Legal Defense Fund Lockbox",
+            .specification = "https://zips.z.cash/zip-1018",
+            .valueNumerator = 8,
+            .valueDenominator = 100,
         }
     };
     static constexpr bool validateFundingStreamInfo(uint32_t idx) {
@@ -417,6 +424,28 @@ namespace Consensus {
                 endHeight,
                 recipients);
         vFundingStreams[idx] = std::visit(GetFundingStreamOrThrow(), validationResult);
+    };
+
+    void Params::AddZIP1018GrantsStreams(
+        const KeyConstants& keyConstants,
+        int startHeight,
+        int endHeight,
+        const std::vector<std::string>& grantsAddresses)
+    {
+        // ZIP 1018: E = N + 3 * (H3 - N), which is endHeight after the ZIP 214 Revision 3
+        // move. The FDLDF rules apply only where A < E.
+        const auto nu8Activation = GetActivationHeight(Consensus::UPGRADE_NU8);
+        int grantsEnd = endHeight;
+        if (nu8Activation.has_value() && *nu8Activation < endHeight) {
+            grantsEnd = std::max(*nu8Activation, startHeight);
+        }
+        // The grants recipients for periods before A stay.
+        if (grantsEnd > startHeight) {
+            AddZIP207FundingStream(keyConstants, FS_FPF_ZCG_H3, startHeight, grantsEnd, grantsAddresses);
+        }
+        if (grantsEnd < endHeight) {
+            AddZIP207LockboxStream(keyConstants, FS_FDLDF_H3, grantsEnd, endHeight, Lockbox::FDLDF_POOL);
+        }
     };
 
     void Params::AddZIP271LockboxDisbursement(
