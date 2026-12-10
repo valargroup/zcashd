@@ -1146,7 +1146,7 @@ bool ContextualCheckTransaction(
         // Zakura: `check::coinbase_has_no_sapling_outputs`.
         if (nu8Active && tx.IsCoinBase() && tx.GetSaplingOutputsCount() > 0) {
             return state.DoS(
-                dosLevelConstricting,
+                DOS_LEVEL_BLOCK,
                 error("ContextualCheckTransaction(): NU8 coinbase has Sapling output descriptions"),
                 REJECT_INVALID, "bad-cb-has-output-description");
         }
@@ -1568,7 +1568,7 @@ bool ContextualCheckTransaction(
         // The Orchard pool is closed to new inflows: a negative
         // valueBalanceOrchard moves value from the transparent value pool into
         // the Orchard pool. Unshielding (positive) and zero balances remain
-        // legal. This applies to both v5 and v6 transactions.
+        // legal. This applies to every transaction version.
         if (orchard_bundle.GetValueBalance() < 0) {
             return state.DoS(
                 dosLevelConstricting,
