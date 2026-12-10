@@ -55,6 +55,15 @@ static const unsigned int STANDARD_SCRIPT_VERIFY_FLAGS = MANDATORY_SCRIPT_VERIFY
 static const unsigned int STANDARD_NOT_MANDATORY_VERIFY_FLAGS = STANDARD_SCRIPT_VERIFY_FLAGS & ~MANDATORY_SCRIPT_VERIFY_FLAGS;
 
 /**
+ * The script verification flags with which the mempool checks the legacy inputs of v1 to
+ * v6 transactions: the flags that ConnectBlock uses, which Zakura uses in blocks and in its
+ * mempool (`zakura-script/src/lib.rs`). Zakura's mempool adds only the push-only, size and
+ * sigop gates of IsStandardTx, AreInputsStandard and MAX_STANDARD_TX_SIGOPS
+ * (`zakura-consensus/src/transaction.rs`). v7 inputs take fixed flags (CheckV7Inputs).
+ */
+static const unsigned int MEMPOOL_SCRIPT_VERIFY_FLAGS = SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY;
+
+/**
  * The rate used to calculate the dust threshold, in zatoshis per 1000 bytes.
  * This will effectively be multiplied by 3 (it is necessary to express it this
  * way to ensure that rounding will be calculated the same as before #6542).

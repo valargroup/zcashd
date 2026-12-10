@@ -2704,28 +2704,13 @@ static bool AcceptToMemoryPoolUnguarded(
             return state.Error(strprintf("AcceptToMemoryPool(): v7 signature digests: %s", e.what()));
         }
         PrecomputedTransactionData& txdata = txdataOpt.value();
-        if (!ContextualCheckInputs(tx, state, view, true, STANDARD_SCRIPT_VERIFY_FLAGS, true, txdata, chainparams.GetConsensus(), consensusBranchId))
+        // The mempool checks scripts with the consensus flags, as Zakura does, so it
+        // accepts every input that a block accepts (decision D-14). It used to check the
+        // standard flags (STANDARD_SCRIPT_VERIFY_FLAGS) and then the mandatory flags again;
+        // with the consensus flags that second check could not differ.
+        if (!ContextualCheckInputs(tx, state, view, true, MEMPOOL_SCRIPT_VERIFY_FLAGS, true, txdata, chainparams.GetConsensus(), consensusBranchId))
         {
             return false;
-        }
-
-        // Check again against just the consensus-critical mandatory script
-        // verification flags, in case of bugs in the standard flags that cause
-        // transactions to pass as valid when they're actually invalid. For
-        // instance the STRICTENC flag was incorrectly allowing certain
-        // CHECKSIG NOT scripts to pass, even though they were invalid.
-        //
-        // There is a similar check in CreateNewBlock() to prevent creating
-        // invalid blocks, however allowing such transactions into the mempool
-        // can be exploited as a DoS attack.
-        //
-        // The inputs of a v7 transaction take no flags (CheckV7Inputs), so this check
-        // cannot differ for them, and no signature cache covers them: it would repeat
-        // every Bonsai verification.
-        if (!tx.IsV7() && !ContextualCheckInputs(tx, state, view, true, MANDATORY_SCRIPT_VERIFY_FLAGS, true, txdata, chainparams.GetConsensus(), consensusBranchId))
-        {
-            return error("%s: BUG! PLEASE REPORT THIS! ConnectInputs failed against MANDATORY but not STANDARD flags %s, %s",
-                __func__, hash.ToString(), FormatStateMessage(state));
         }
 
         // This will be a single-transaction batch, which will be more efficient
