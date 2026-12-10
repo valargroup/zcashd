@@ -5,26 +5,36 @@ zcashd-compat must link the same consensus code as Zakura (decision D-6). This s
 compares the consensus crates in zcashd-compat's Cargo.lock with those in Zakura's
 Cargo.lock at ZAKURA_COMMIT, and exits 1 on any difference:
 
-- every Common crate (source zakura-core/common) must come from the same Common commit
-  in both locks, and a Common crate that both locks hold must have the same version;
+- every Common crate (source git+https://github.com/zakura-core/common) must come from
+  the same Common commit in both locks, and every crate that either lock takes from
+  Common must resolve from Common with the same (version, commit) in both locks (whenever
+  present in both);
 - each crate in AUDITED that Common's crates depend on must resolve to the same set of
-  (version, checksum) in both locks.
+  (version, source, checksum) in both locks.
 
 Only crates that Common's crates reach count, so zcashd-compat's own dependencies (for
 example librustzcash's older secp256k1) do not fail the audit.
 
-Move ZAKURA_COMMIT when zcashd-compat moves to a new Zakura release.
+Move ZAKURA_COMMIT and ZAKURA_LOCK_SHA256 when zcashd-compat moves to a new Zakura release.
 """
 import argparse
+import hashlib
+import http.client
+import re
 import sys
+import time
 import tomllib
+import urllib.error
 import urllib.request
 
 # Zakura main at #2975 (2026-12-09), which pins Common 38ce631413.
 ZAKURA_COMMIT = "b613f680f920c3d5eea331705962a2d79ad4859a"
+ZAKURA_LOCK_SHA256 = "922bd5ad39693bf499b913d2eca3d45b86a6c2ce656d782bb189267127bca413"
 ZAKURA_LOCK_URL = "https://raw.githubusercontent.com/zakura-core/zakura/{}/Cargo.lock"
 
-COMMON_SOURCE = "zakura-core/common"
+COMMON_SOURCE_RE = re.compile(
+    r"^git\+https://github\.com/zakura-core/common(?:\.git)?(?:\?[^#]*)?#.+"
+)
 AUDITED = ("zpq-blake2-160", "blake2b_simd", "blake2s_simd", "secp256k1-sys")
 
 
@@ -34,12 +44,44 @@ def load(text):
 
 
 def is_common(package):
-    return COMMON_SOURCE in package.get("source", "")
+    return bool(COMMON_SOURCE_RE.match(package.get("source") or ""))
 
 
 def common_commit(package):
     """The commit of a git source, which Cargo.lock writes after '#'."""
-    return package["source"].rsplit("#", 1)[-1]
+    return package["source"].rsplit("#", 1)[1]
+
+
+def common_entry(package):
+    """Normalized (version, origin) for a package expected to come from Common."""
+    if is_common(package):
+        return (package["version"], "common:" + common_commit(package))
+    return (package["version"], package.get("source") or "<path>")
+
+
+def fetch_zakura_lock(url, expected_sha256, attempts=3, backoff=2.0,
+                      opener=urllib.request.urlopen, sleeper=time.sleep):
+    """Downloads Zakura's Cargo.lock with retries and verifies its SHA-256 digest."""
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            with opener(url, timeout=60) as r:
+                data = r.read()
+            break
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError) as err:
+            last_error = err
+            if attempt == attempts:
+                raise
+            sleeper(backoff * attempt)
+    else:
+        raise last_error
+
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected_sha256:
+        raise ValueError(
+            "Zakura Cargo.lock SHA-256 mismatch: got {}, expected {}".format(
+                actual, expected_sha256))
+    return data.decode("utf-8")
 
 
 def resolve(packages, spec):
@@ -88,17 +130,34 @@ def audit(zcashd, zakura):
     if zcashd_commits != zakura_commits:
         problems.append("Common commit: zcashd-compat {} != Zakura {}".format(
             sorted(zcashd_commits), sorted(zakura_commits)))
-    zakura_versions = {p["name"]: p["version"] for p in zakura_common}
-    for p in zcashd_common:
-        theirs = zakura_versions.get(p["name"])
-        if theirs is not None and theirs != p["version"]:
-            problems.append("{}: zcashd-compat {} != Zakura {}".format(p["name"], p["version"], theirs))
+
+    common_names = {p["name"] for p in zcashd_common} | {p["name"] for p in zakura_common}
+    for name in sorted(common_names):
+        ours_pkgs = [p for p in zcashd if p["name"] == name]
+        theirs_pkgs = [p for p in zakura if p["name"] == name]
+        if ours_pkgs and theirs_pkgs:
+            ours = {common_entry(p) for p in ours_pkgs}
+            theirs = {common_entry(p) for p in theirs_pkgs}
+            if ours != theirs:
+                problems.append("{}: zcashd-compat {} != Zakura {}".format(
+                    name, sorted(ours), sorted(theirs)))
+            elif any(not is_common(p) for p in ours_pkgs + theirs_pkgs):
+                problems.append("{}: non-Common package in both locks {}".format(
+                    name, sorted(ours)))
+        else:
+            for label, pkgs in (("zcashd-compat", ours_pkgs), ("Zakura", theirs_pkgs)):
+                non_common = [p for p in pkgs if not is_common(p)]
+                if non_common:
+                    problems.append("{}: {} has non-Common package(s) {}".format(
+                        name, label, sorted(common_entry(p) for p in non_common)))
 
     zcashd_reach = common_closure(zcashd)
     zakura_reach = common_closure(zakura)
     for name in AUDITED:
-        ours = {(p["version"], p.get("checksum")) for p in zcashd_reach if p["name"] == name}
-        theirs = {(p["version"], p.get("checksum")) for p in zakura_reach if p["name"] == name}
+        ours = {(p["version"], p.get("source") or "", p.get("checksum") or "")
+                for p in zcashd_reach if p["name"] == name}
+        theirs = {(p["version"], p.get("source") or "", p.get("checksum") or "")
+                  for p in zakura_reach if p["name"] == name}
         if not ours and not theirs:
             problems.append("{}: Common reaches it in neither lock".format(name))
         elif ours != theirs:
@@ -115,13 +174,13 @@ def main():
     args = parser.parse_args()
 
     with open(args.zcashd_lock, "rb") as f:
-        zcashd = load(f.read().decode())
+        zcashd = load(f.read().decode("utf-8"))
     if args.zakura_lock:
         with open(args.zakura_lock, "rb") as f:
-            zakura_text = f.read().decode()
+            zakura_text = f.read().decode("utf-8")
     else:
-        with urllib.request.urlopen(ZAKURA_LOCK_URL.format(ZAKURA_COMMIT), timeout=60) as r:
-            zakura_text = r.read().decode()
+        zakura_text = fetch_zakura_lock(
+            ZAKURA_LOCK_URL.format(ZAKURA_COMMIT), ZAKURA_LOCK_SHA256)
     zakura = load(zakura_text)
 
     problems = audit(zcashd, zakura)

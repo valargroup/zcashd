@@ -1341,6 +1341,16 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
             if (!ParseInt32(vDeploymentParams[1], &nActivationHeight)) {
                 return InitError(strprintf("Invalid nActivationHeight (%s)", vDeploymentParams[1]));
             }
+            if (nActivationHeight == 0) {
+                return InitError(strprintf(
+                    "Invalid nActivationHeight (%d) for %s: height 0 belongs to the genesis block",
+                    nActivationHeight, vDeploymentParams[0]));
+            }
+            if (nActivationHeight < 0) {
+                return InitError(strprintf(
+                    "Invalid nActivationHeight (%d) for %s: activation height must be positive",
+                    nActivationHeight, vDeploymentParams[0]));
+            }
             bool found = false;
             // Exclude Sprout from upgrades
             for (auto i = Consensus::BASE_SPROUT + 1; i < Consensus::MAX_NETWORK_UPGRADES; ++i)
@@ -1383,20 +1393,15 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
 
         // A Regtest pair configures the same heights in zcashd-compat and Zakura, so refuse
         // what Zakura refuses (`ParametersBuilder::with_activation_heights`,
-        // zakura-chain/src/parameters/network/testnet.rs:925-997): height 0, which belongs
-        // to the genesis block, and upgrades out of order. Equal heights stay allowed; the
-        // later upgrade's rules apply from that height.
+        // zakura-chain/src/parameters/network/testnet.rs:925-997): height 0 and negative
+        // heights (checked above), and upgrades out of order. Equal heights stay allowed;
+        // the later upgrade's rules apply from that height.
         int previousHeight = 0;
         auto previous = Consensus::BASE_SPROUT;
         for (auto i = Consensus::UPGRADE_OVERWINTER; i < Consensus::UPGRADE_ZFUTURE; i = Consensus::UpgradeIndex(i + 1)) {
             const int height = consensus.vUpgrades[i].nActivationHeight;
             if (height == Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT) {
                 continue;
-            }
-            if (height < 1) {
-                return InitError(strprintf(
-                    "Invalid nActivationHeight (%d) for %s: height 0 belongs to the genesis block",
-                    height, NetworkUpgradeInfo[i].strName));
             }
             if (height < previousHeight) {
                 return InitError(strprintf(

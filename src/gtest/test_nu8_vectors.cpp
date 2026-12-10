@@ -30,6 +30,7 @@
 
 #include <array>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <ios>
 #include <limits>
@@ -384,10 +385,10 @@ struct TransparentAuth {
         /** The whole `sighashInfo` field, its compactSize length included. */
         Bytes sighashInfo;
         Bytes scriptSig;
+        int scriptLenWidth = 0;
     };
     std::vector<InputAuth> legacy;
     std::vector<InputAuth> pq;
-    int scriptLenWidth = 0;
 
     static TransparentAuth Decode(const Bytes& payload, size_t nLegacy, size_t nPq)
     {
@@ -416,7 +417,7 @@ struct TransparentAuth {
         for (const auto* list : {&legacy, &pq}) {
             for (const auto& a : *list) {
                 out.insert(out.end(), a.sighashInfo.begin(), a.sighashInfo.end());
-                PutCompact(out, a.scriptSig.size(), scriptLenWidth);
+                PutCompact(out, a.scriptSig.size(), a.scriptLenWidth);
                 out.insert(out.end(), a.scriptSig.begin(), a.scriptSig.end());
             }
         }
@@ -764,7 +765,10 @@ TEST_F(NU8Vectors, TvZakuraLayoutsDecodeUnderNu8) {
 }
 
 // case-81, case-83 ([TV]): the signature digest of each legacy input of a v7 vector equals
-// the vector's, through SignatureHash with the vector's spent coins.
+// the vector's, through SignatureHash with the vector's spent coins. Under ZIP 248, every
+// legacy input signature digest commits to the spent PQ outputs as well (e.g., MIXED in
+// zip0248_pq.json), so digests-1 must wire `v.pqSpentOutputs` into the v7
+// PrecomputedTransactionData overload when unskipping this test.
 TEST_F(NU8Vectors, TvLegacySignatureDigests) {
     NU8_VECTORS_NEED("digests-1");
     for (const auto& v : PqVectors()) {
@@ -775,6 +779,11 @@ TEST_F(NU8Vectors, TvLegacySignatureDigests) {
         std::vector<CTxOut> spent;
         for (size_t i = 0; i < tx.vin.size(); i++) {
             spent.emplace_back(v.amounts[i], CScript(v.scriptPubKeys[i].begin(), v.scriptPubKeys[i].end()));
+        }
+        // digests-1: wire `v.pqSpentOutputs` into the v7 PrecomputedTransactionData
+        // overload here (MIXED has both legacy and PQ inputs).
+        if (!tx.vin.empty() && !v.pqSpentOutputs.empty()) {
+            FAIL() << "digests-1: pass v.pqSpentOutputs into the v7 PrecomputedTransactionData overload";
         }
         const PrecomputedTransactionData txdata(tx, spent);
         for (size_t i = 0; i < v.labels.size(); i++) {
@@ -1258,12 +1267,12 @@ TEST_F(NU8Vectors, CompactSizeTable) {
         w.Get(AUTHS, 0).payload = a.Encode();
         rows.emplace_back(std::string("sizeSighashInfo ") + (legacy ? "legacy" : "pq"), w.Encode());
     }
-    {
+    for (bool legacy : {true, false}) {
         Wire w = pq;
         auto a = auth;
-        a.scriptLenWidth = 3;
+        (legacy ? a.legacy : a.pq)[0].scriptLenWidth = 3;
         w.Get(AUTHS, 0).payload = a.Encode();
-        rows.emplace_back("scriptSig length", w.Encode());
+        rows.emplace_back(std::string("scriptSig length ") + (legacy ? "legacy" : "pq"), w.Encode());
     }
 
     // nLockboxDeposits, lockboxId, coinbaseDataLen and nMinerSignals.
@@ -1666,7 +1675,6 @@ TEST_F(NU8Vectors, PqCountsTable) {
             created += 20000;
         }
         builder->set_fee(spent > created ? spent - created : 0);
-        if (spent < created) builder->set_zip233_amount(0);
         auto bytes = builder->build();
         const std::string row = "(d) mask " + std::to_string(mask);
         if (mask == 0) {
@@ -1692,19 +1700,34 @@ TEST_F(NU8Vectors, PqCountsTable) {
 TEST_F(NU8Vectors, PairsTable) {
     const Bytes valid = PqTx();
     Wire base = Wire::Decode(valid);
-    const auto effects = TransparentEffects::Decode(base.Get(EFFECTS, 0).payload);
+    auto effects = TransparentEffects::Decode(base.Get(EFFECTS, 0).payload);
     ASSERT_EQ(effects.pqOutputs.size(), 1u);
     ASSERT_EQ(effects.pqOutputs[0][8], 0x00);
     ASSERT_EQ(effects.pqOutputs[0][9], 0x01);
 
+    // Locate the 2-byte (format, scheme) pair in the encoded transaction once so the
+    // 65,536-iteration loop mutates in place instead of re-encoding the envelope.
+    effects.pqOutputs[0][8] = 0xaa;
+    effects.pqOutputs[0][9] = 0x55;
+    base.Get(EFFECTS, 0).payload = effects.Encode();
+    const Bytes probe = base.Encode();
+    ASSERT_EQ(probe.size(), valid.size());
+    std::vector<size_t> diffs;
+    for (size_t i = 0; i < valid.size(); i++) {
+        if (valid[i] != probe[i]) diffs.push_back(i);
+    }
+    ASSERT_EQ(diffs.size(), 2u);
+    ASSERT_EQ(diffs[1], diffs[0] + 1);
+    const size_t pairOffset = diffs[0];
+    ASSERT_EQ(valid[pairOffset], 0x00);
+    ASSERT_EQ(valid[pairOffset + 1], 0x01);
+
+    Bytes tx = valid;
     size_t decoded = 0;
     for (uint32_t pair = 0; pair < 65536; pair++) {
-        Wire w = base;
-        auto e = effects;
-        e.pqOutputs[0][8] = pair >> 8;
-        e.pqOutputs[0][9] = pair & 0xff;
-        w.Get(EFFECTS, 0).payload = e.Encode();
-        auto parsed = ParseTx(w.Encode());
+        tx[pairOffset] = pair >> 8;
+        tx[pairOffset + 1] = pair & 0xff;
+        auto parsed = ParseTx(tx);
         if (parsed.tx) {
             decoded++;
             EXPECT_EQ(pair, 0x0001u);
@@ -1884,20 +1907,45 @@ TEST(NU8VectorsLink, ServiceBitsOfZakura) {
 
 namespace {
 
+struct PthreadAttrGuard {
+    pthread_attr_t attr;
+    bool initialized = false;
+    ~PthreadAttrGuard()
+    {
+        if (initialized) {
+            pthread_attr_destroy(&attr);
+        }
+    }
+};
+
 /** Runs `job` on a new thread with a stack of `stackSize` bytes, and waits for it. */
 void RunOnStack(size_t stackSize, std::function<void()> job)
 {
-    pthread_attr_t attr;
-    ASSERT_EQ(pthread_attr_init(&attr), 0);
-    ASSERT_EQ(pthread_attr_setstacksize(&attr, stackSize), 0);
+    PthreadAttrGuard guard;
+    ASSERT_EQ(pthread_attr_init(&guard.attr), 0);
+    guard.initialized = true;
+    ASSERT_EQ(pthread_attr_setstacksize(&guard.attr, stackSize), 0);
+
+    struct StackJob {
+        std::function<void()>& fn;
+        std::exception_ptr exception;
+    } ctx{job, nullptr};
+
     pthread_t thread;
     auto run = [](void* arg) -> void* {
-        (*static_cast<std::function<void()>*>(arg))();
+        auto* state = static_cast<StackJob*>(arg);
+        try {
+            state->fn();
+        } catch (...) {
+            state->exception = std::current_exception();
+        }
         return nullptr;
     };
-    ASSERT_EQ(pthread_create(&thread, &attr, run, &job), 0);
+    ASSERT_EQ(pthread_create(&thread, &guard.attr, run, &ctx), 0);
     ASSERT_EQ(pthread_join(thread, nullptr), 0);
-    pthread_attr_destroy(&attr);
+    if (ctx.exception) {
+        std::rethrow_exception(ctx.exception);
+    }
 }
 
 } // namespace
@@ -1910,13 +1958,19 @@ TEST_F(NU8Vectors, SmallStackDecode) {
     for (const auto& v : PqVectors()) inputs.push_back(v.tx);
     for (const auto& tx : inputs) {
         std::optional<std::string> txid;
+        std::optional<std::string> authDigest;
+        Bytes reencoded;
         RunOnStack(256 * 1024, [&]() {
             auto parsed = ParseTx(tx);
             if (parsed.tx) {
+                reencoded = Serialize(*parsed.tx);
                 txid = parsed.tx->GetHash().GetHex();
+                authDigest = parsed.tx->GetAuthDigest().GetHex();
             }
         });
-        EXPECT_TRUE(txid.has_value());
+        ASSERT_TRUE(txid.has_value());
+        EXPECT_TRUE(authDigest.has_value());
+        EXPECT_EQ(HexStr(reencoded), HexStr(tx));
     }
 }
 
