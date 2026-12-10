@@ -1,0 +1,796 @@
+// Copyright (c) 2026 The Zcash developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or https://www.opensource.org/licenses/mit-license.php .
+
+#include <gtest/gtest.h>
+
+#include "chainparams.h"
+#include "consensus/upgrades.h"
+#include "consensus/validation.h"
+#include "crypto/sha256.h"
+#include "main.h"
+#include "net.h"
+#include "primitives/block.h"
+#include "primitives/transaction.h"
+#include "protocol.h"
+#include "script/script.h"
+#include "script/standard.h"
+#include "streams.h"
+#include "test/data/zip0248_pq.json.h"
+#include "test/data/zip0248_zakura.json.h"
+#include "test/test_util.h"
+#include "tinyformat.h"
+#include "util/strencodings.h"
+#include "util/test.h"
+#include "version.h"
+
+#include <rust/bridge.h>
+
+#include <pthread.h>
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <ios>
+#include <limits>
+#include <optional>
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
+
+// Lane fz-vectors: tier 1 of the NU8 test plan (out/fuzz-plan.md A.4). Each table feeds
+// fixed inputs through zcashd-compat's v7 decoder (Common, through the bridge) and its
+// consensus checks, and compares the verdict with the one that the Zakura code cited by
+// each case in cases.md gives. A table names its case and its `tab:*` name.
+//
+// Rows whose rule a later package implements skip until that package lands. Each
+// implementation lane removes its package from NU8_VECTOR_SKIP in its own PR.
+
+namespace {
+
+/** Packages whose code this branch does not hold yet. */
+const std::set<std::string> NU8_VECTOR_SKIP{
+    "rules-1",
+    "coins-1",
+    "digests-1",
+    "scripts-1",
+    "coinbase-1",
+    "pools-1",
+    "link-1",
+    "im-wallet-3",
+    "im-wallet-5",
+};
+
+/** Skips the current test while `package` is in NU8_VECTOR_SKIP. */
+#define NU8_VECTORS_NEED(package)                                                         \
+    do {                                                                                  \
+        if (NU8_VECTOR_SKIP.count(package)) {                                             \
+            GTEST_SKIP() << "waits for package " << (package) << " (NU8_VECTOR_SKIP)";   \
+        }                                                                                 \
+    } while (0)
+
+constexpr uint32_t NU8_BRANCH_ID = 0x42e13092;
+constexpr uint32_t V7_HEADER = 0x80000007;
+constexpr uint32_t SEQUENCE_FINAL = 0xffffffff;
+/** Common's MAX_COMPACT_SIZE (zcash_protocol/src/encoding.rs:25). */
+constexpr uint64_t MAX_COMPACT_SIZE = 0x02000000;
+/** The NU8 activation height of every chain in this file. */
+constexpr int H = 10;
+
+using Bytes = std::vector<uint8_t>;
+
+rust::Slice<const uint8_t> Slice(const Bytes& bytes)
+{
+    return {bytes.data(), bytes.size()};
+}
+
+Bytes ToBytes(const rust::Vec<uint8_t>& vec)
+{
+    return Bytes(vec.begin(), vec.end());
+}
+
+Bytes ToBytes(const CScript& script)
+{
+    return Bytes(script.begin(), script.end());
+}
+
+std::array<uint8_t, 32> Filled(uint8_t byte)
+{
+    std::array<uint8_t, 32> out;
+    out.fill(byte);
+    return out;
+}
+
+Bytes Concat(Bytes a, const Bytes& b)
+{
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+std::string Sha256Hex(const Bytes& bytes)
+{
+    uint8_t hash[CSHA256::OUTPUT_SIZE];
+    CSHA256().Write(bytes.data(), bytes.size()).Finalize(hash);
+    return HexStr(hash, hash + sizeof(hash));
+}
+
+// ---------------------------------------------------------------------------------------
+// Little-endian and compactSize encoding, for building inputs that Common never writes.
+
+void PutLE(Bytes& out, uint64_t value, size_t width)
+{
+    for (size_t i = 0; i < width; i++) {
+        out.push_back((value >> (8 * i)) & 0xff);
+    }
+}
+
+/** The width of the canonical compactSize encoding of `value`. */
+int CanonicalWidth(uint64_t value)
+{
+    return value < 253 ? 1 : value <= 0xffff ? 3 : value <= 0xffffffff ? 5 : 9;
+}
+
+/** The next wider, and so non-canonical, compactSize width for `value`. */
+int WiderThanCanonical(uint64_t value)
+{
+    switch (CanonicalWidth(value)) {
+    case 1: return 3;
+    case 3: return 5;
+    default: return 9;
+    }
+}
+
+/** Writes `value` as a compactSize of `width` bytes, or canonically for width 0. */
+void PutCompact(Bytes& out, uint64_t value, int width = 0)
+{
+    if (width == 0) width = CanonicalWidth(value);
+    switch (width) {
+    case 1: out.push_back(value); break;
+    case 3: out.push_back(253); PutLE(out, value, 2); break;
+    case 5: out.push_back(254); PutLE(out, value, 4); break;
+    default: out.push_back(255); PutLE(out, value, 8); break;
+    }
+}
+
+/** Reads canonical encodings that Common wrote. */
+class Reader
+{
+    const Bytes& bytes;
+    size_t pos = 0;
+
+public:
+    explicit Reader(const Bytes& bytesIn) : bytes(bytesIn) {}
+
+    uint64_t LE(size_t width)
+    {
+        if (pos + width > bytes.size()) throw std::runtime_error("Reader: end of input");
+        uint64_t value = 0;
+        for (size_t i = 0; i < width; i++) value |= uint64_t(bytes[pos + i]) << (8 * i);
+        pos += width;
+        return value;
+    }
+
+    uint64_t Compact()
+    {
+        uint64_t flag = LE(1);
+        if (flag < 253) return flag;
+        return LE(flag == 253 ? 2 : flag == 254 ? 4 : 8);
+    }
+
+    Bytes Take(size_t n)
+    {
+        if (pos + n > bytes.size()) throw std::runtime_error("Reader: end of input");
+        Bytes out(bytes.begin() + pos, bytes.begin() + pos + n);
+        pos += n;
+        return out;
+    }
+
+    Bytes Rest() { return Take(bytes.size() - pos); }
+    bool Done() const { return pos == bytes.size(); }
+};
+
+// ---------------------------------------------------------------------------------------
+// The v7 envelope (ZIP 248 "Transaction Format"), with opaque payloads. Tests decode a
+// transaction that Common wrote, change one field, and encode it again.
+
+enum MapIndex { DELTAS = 0, EFFECTS = 1, AUTHS = 2 };
+
+struct Entry {
+    uint64_t type = 0;
+    uint64_t variant = 0;
+    /** The payload of an `mEffectBundles` or `mAuthBundles` entry. */
+    Bytes payload;
+    /** The value of an `mValuePoolDeltas` entry. */
+    int64_t delta = 0;
+    int typeWidth = 0;
+    int variantWidth = 0;
+    int lenWidth = 0;
+    /** Replaces `nBundleDataLen` when set. */
+    std::optional<uint64_t> declaredLen;
+};
+
+struct Wire {
+    uint32_t header = V7_HEADER;
+    uint32_t versionGroupId = V7_VERSION_GROUP_ID;
+    uint32_t branchId = NU8_BRANCH_ID;
+    uint32_t expiryHeight = 0;
+    std::array<std::vector<Entry>, 3> maps;
+    std::array<int, 3> countWidth{0, 0, 0};
+
+    static Wire Decode(const Bytes& bytes)
+    {
+        Reader r(bytes);
+        Wire w;
+        w.header = r.LE(4);
+        w.versionGroupId = r.LE(4);
+        w.branchId = r.LE(4);
+        w.expiryHeight = r.LE(4);
+        for (int map = DELTAS; map <= AUTHS; map++) {
+            uint64_t count = r.Compact();
+            for (uint64_t i = 0; i < count; i++) {
+                Entry e;
+                e.type = r.Compact();
+                e.variant = r.Compact();
+                if (map == DELTAS) {
+                    e.delta = int64_t(r.LE(8));
+                } else {
+                    e.payload = r.Take(r.Compact());
+                }
+                w.maps[map].push_back(e);
+            }
+        }
+        if (!r.Done()) throw std::runtime_error("Wire::Decode: trailing bytes");
+        return w;
+    }
+
+    Bytes Encode() const
+    {
+        Bytes out;
+        PutLE(out, header, 4);
+        PutLE(out, versionGroupId, 4);
+        PutLE(out, branchId, 4);
+        PutLE(out, expiryHeight, 4);
+        for (int map = DELTAS; map <= AUTHS; map++) {
+            PutCompact(out, maps[map].size(), countWidth[map]);
+            for (const auto& e : maps[map]) {
+                PutCompact(out, e.type, e.typeWidth);
+                PutCompact(out, e.variant, e.variantWidth);
+                if (map == DELTAS) {
+                    PutLE(out, uint64_t(e.delta), 8);
+                } else {
+                    PutCompact(out, e.declaredLen.value_or(e.payload.size()), e.lenWidth);
+                    out.insert(out.end(), e.payload.begin(), e.payload.end());
+                }
+            }
+        }
+        return out;
+    }
+
+    Entry* Find(int map, uint64_t type)
+    {
+        for (auto& e : maps[map]) {
+            if (e.type == type) return &e;
+        }
+        return nullptr;
+    }
+
+    Entry& Get(int map, uint64_t type)
+    {
+        Entry* e = Find(map, type);
+        if (!e) throw std::runtime_error("Wire::Get: no such entry");
+        return *e;
+    }
+
+    /** Inserts `e` into `map` before the first entry of a larger type. */
+    void Insert(int map, Entry e)
+    {
+        auto& m = maps[map];
+        auto it = m.begin();
+        while (it != m.end() && it->type < e.type) ++it;
+        m.insert(it, e);
+    }
+
+    void Remove(int map, uint64_t type)
+    {
+        auto& m = maps[map];
+        for (auto it = m.begin(); it != m.end(); ++it) {
+            if (it->type == type) {
+                m.erase(it);
+                return;
+            }
+        }
+        throw std::runtime_error("Wire::Remove: no such entry");
+    }
+};
+
+/** The effecting payload of the transparent bundle (bundle type 0). */
+struct TransparentEffects {
+    struct Input {
+        Bytes prevout; // 32-byte txid and 4-byte index
+        uint32_t sequence;
+    };
+    struct Output {
+        uint64_t value;
+        Bytes script;
+    };
+    std::vector<Input> inputs;
+    std::vector<Output> outputs;
+    std::vector<Input> pqInputs;
+    /** Each PQ output: value (8), format (1), scheme (1), commitment (32). */
+    std::vector<Bytes> pqOutputs;
+    std::optional<uint32_t> lockTime;
+    /** Widths of tx_in_count, tx_out_count, pq_in_count and pq_out_count. */
+    std::array<int, 4> countWidth{0, 0, 0, 0};
+    int scriptLenWidth = 0;
+
+    static TransparentEffects Decode(const Bytes& payload)
+    {
+        Reader r(payload);
+        TransparentEffects t;
+        auto inputs = [&](std::vector<Input>& list) {
+            uint64_t n = r.Compact();
+            for (uint64_t i = 0; i < n; i++) {
+                Input in;
+                in.prevout = r.Take(36);
+                in.sequence = r.LE(4);
+                list.push_back(in);
+            }
+        };
+        inputs(t.inputs);
+        uint64_t nOut = r.Compact();
+        for (uint64_t i = 0; i < nOut; i++) {
+            Output out;
+            out.value = r.LE(8);
+            out.script = r.Take(r.Compact());
+            t.outputs.push_back(out);
+        }
+        inputs(t.pqInputs);
+        uint64_t nPqOut = r.Compact();
+        for (uint64_t i = 0; i < nPqOut; i++) t.pqOutputs.push_back(r.Take(42));
+        if (!t.inputs.empty() || !t.pqInputs.empty()) t.lockTime = r.LE(4);
+        if (!r.Done()) throw std::runtime_error("TransparentEffects::Decode: trailing bytes");
+        return t;
+    }
+
+    Bytes Encode() const
+    {
+        Bytes out;
+        auto putInputs = [&](const std::vector<Input>& list, int width) {
+            PutCompact(out, list.size(), width);
+            for (const auto& in : list) {
+                out.insert(out.end(), in.prevout.begin(), in.prevout.end());
+                PutLE(out, in.sequence, 4);
+            }
+        };
+        putInputs(inputs, countWidth[0]);
+        PutCompact(out, outputs.size(), countWidth[1]);
+        for (const auto& o : outputs) {
+            PutLE(out, o.value, 8);
+            PutCompact(out, o.script.size(), scriptLenWidth);
+            out.insert(out.end(), o.script.begin(), o.script.end());
+        }
+        putInputs(pqInputs, countWidth[2]);
+        PutCompact(out, pqOutputs.size(), countWidth[3]);
+        for (const auto& o : pqOutputs) out.insert(out.end(), o.begin(), o.end());
+        if (lockTime) PutLE(out, *lockTime, 4);
+        return out;
+    }
+};
+
+/** The authorizing payload of the transparent bundle. */
+struct TransparentAuth {
+    struct InputAuth {
+        /** The whole `sighashInfo` field, its compactSize length included. */
+        Bytes sighashInfo;
+        Bytes scriptSig;
+    };
+    std::vector<InputAuth> legacy;
+    std::vector<InputAuth> pq;
+    int scriptLenWidth = 0;
+
+    static TransparentAuth Decode(const Bytes& payload, size_t nLegacy, size_t nPq)
+    {
+        Reader r(payload);
+        TransparentAuth t;
+        auto read = [&](std::vector<InputAuth>& list, size_t n) {
+            for (size_t i = 0; i < n; i++) {
+                InputAuth a;
+                uint64_t len = r.Compact();
+                PutCompact(a.sighashInfo, len);
+                Bytes info = r.Take(len);
+                a.sighashInfo.insert(a.sighashInfo.end(), info.begin(), info.end());
+                a.scriptSig = r.Take(r.Compact());
+                list.push_back(a);
+            }
+        };
+        read(t.legacy, nLegacy);
+        read(t.pq, nPq);
+        if (!r.Done()) throw std::runtime_error("TransparentAuth::Decode: trailing bytes");
+        return t;
+    }
+
+    Bytes Encode() const
+    {
+        Bytes out;
+        for (const auto* list : {&legacy, &pq}) {
+            for (const auto& a : *list) {
+                out.insert(out.end(), a.sighashInfo.begin(), a.sighashInfo.end());
+                PutCompact(out, a.scriptSig.size(), scriptLenWidth);
+                out.insert(out.end(), a.scriptSig.begin(), a.scriptSig.end());
+            }
+        }
+        return out;
+    }
+};
+
+/** The effecting payload of the coinbase bundle (bundle type 1). */
+struct CoinbaseEffects {
+    uint32_t blockHeight = 0;
+    uint64_t blockSubsidy = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> deposits;
+    Bytes coinbaseData;
+    std::vector<std::array<uint8_t, 2>> signals;
+    /** The 16-byte pollDigest, encoded exactly when it is set. */
+    std::optional<Bytes> pollDigest;
+    int depositCountWidth = 0;
+    int lockboxIdWidth = 0;
+    int dataLenWidth = 0;
+    int signalCountWidth = 0;
+
+    static CoinbaseEffects Decode(const Bytes& payload)
+    {
+        Reader r(payload);
+        CoinbaseEffects c;
+        c.blockHeight = r.LE(4);
+        c.blockSubsidy = r.LE(8);
+        uint64_t n = r.Compact();
+        for (uint64_t i = 0; i < n; i++) {
+            uint64_t id = r.Compact();
+            c.deposits.emplace_back(id, r.LE(8));
+        }
+        c.coinbaseData = r.Take(r.Compact());
+        uint64_t signals = r.Compact();
+        for (uint64_t i = 0; i < signals; i++) {
+            Bytes s = r.Take(2);
+            c.signals.push_back({s[0], s[1]});
+        }
+        if (signals > 0) c.pollDigest = r.Take(16);
+        if (!r.Done()) throw std::runtime_error("CoinbaseEffects::Decode: trailing bytes");
+        return c;
+    }
+
+    Bytes Encode() const
+    {
+        Bytes out;
+        PutLE(out, blockHeight, 4);
+        PutLE(out, blockSubsidy, 8);
+        PutCompact(out, deposits.size(), depositCountWidth);
+        for (const auto& [id, value] : deposits) {
+            PutCompact(out, id, lockboxIdWidth);
+            PutLE(out, value, 8);
+        }
+        PutCompact(out, coinbaseData.size(), dataLenWidth);
+        out.insert(out.end(), coinbaseData.begin(), coinbaseData.end());
+        PutCompact(out, signals.size(), signalCountWidth);
+        for (const auto& s : signals) out.insert(out.end(), s.begin(), s.end());
+        if (pollDigest) out.insert(out.end(), pollDigest->begin(), pollDigest->end());
+        return out;
+    }
+};
+
+// Sizes of the fixed-length v7 shielded fields (ZIP 248; Common
+// components/sapling.rs:520-640 and components/orchard.rs:155-300 at 38ce631413).
+constexpr size_t SAPLING_SPEND_EFFECTS = 96;   // cv, nullifier, rk
+constexpr size_t SAPLING_OUTPUT_EFFECTS = 756; // cv, cmu, epk, enc, out
+constexpr size_t GROTH_PROOF = 192;
+constexpr size_t V7_SIGNATURE = 2 + 64;        // sighashInfo 01 00, then the signature
+constexpr size_t ORCHARD_ACTION_EFFECTS = 820; // cv, nf, rk, cmx, epk, enc, out
+
+// ---------------------------------------------------------------------------------------
+// Transactions that the tables start from. Common writes them (v7_test::new_builder).
+
+const CScript& P2shOpTrue()
+{
+    static const CScript script = GetScriptForDestination(CScriptID(CScript() << OP_TRUE));
+    return script;
+}
+
+Bytes PushOf20(uint8_t byte)
+{
+    Bytes out(21, byte);
+    out[0] = 20;
+    return out;
+}
+
+/** B2 of cases.md: one legacy input worth `coin` and one P2SH(OP_TRUE) output. */
+rust::Box<v7_test::V7TestBuilder> LegacyBuilder(CAmount coin = 100000, CAmount fee = 1000)
+{
+    auto builder = v7_test::new_builder();
+    builder->set_header(NU8_BRANCH_ID, 0);
+    builder->add_legacy_input(Filled(1), 0, Slice(PushOf20(0x5a)), SEQUENCE_FINAL, coin);
+    builder->add_legacy_output(coin - fee, Slice(ToBytes(P2shOpTrue())));
+    builder->set_fee(fee);
+    return builder;
+}
+
+Bytes Build(const rust::Box<v7_test::V7TestBuilder>& builder)
+{
+    return ToBytes(builder->build());
+}
+
+Bytes LegacyTx() { return Build(LegacyBuilder()); }
+
+/** A legacy input and output, a PQ input and a PQ output. */
+Bytes PqTx()
+{
+    auto builder = LegacyBuilder();
+    builder->add_pq_input(Filled(2), 1, Slice(PushOf20(0x6b)), SEQUENCE_FINAL, 50000);
+    builder->add_pq_output(50000, v7_test::pq_commitment(0));
+    return Build(builder);
+}
+
+/** B3 of cases.md: legacy, Sapling, Orchard and Ironwood bundles, and a fee. */
+Bytes ShieldedTx()
+{
+    auto builder = LegacyBuilder(100000, 0);
+    builder->set_lock_time(77);
+    builder->set_sapling(2, 1, 700);
+    builder->set_orchard(2, 300);
+    builder->set_ironwood(1, -1000);
+    return Build(builder);
+}
+
+/** A v7 coinbase for height 200 with `coinbaseData` and one deposit into lockbox 0. */
+Bytes CoinbaseTx(const Bytes& coinbaseData = Bytes(94, 0x01))
+{
+    const uint64_t subsidy = 312500000;
+    const std::vector<uint32_t> ids{0};
+    const std::vector<uint64_t> deposits{subsidy / 10};
+    auto builder = v7_test::new_builder();
+    builder->set_header(NU8_BRANCH_ID, 0);
+    builder->set_coinbase(
+        200, subsidy, {ids.data(), ids.size()}, {deposits.data(), deposits.size()}, 0,
+        Slice(coinbaseData));
+    builder->add_legacy_output(subsidy - subsidy / 10, Slice(ToBytes(P2shOpTrue())));
+    return Build(builder);
+}
+
+// ---------------------------------------------------------------------------------------
+// Verdicts.
+
+/** The result of parsing bytes as one transaction. */
+struct Parsed {
+    std::optional<CTransaction> tx;
+    /** The decoder's error, when it rejects the bytes. */
+    std::string error;
+    /** Bytes that follow the transaction. */
+    size_t trailing = 0;
+};
+
+Parsed ParseTx(const Bytes& bytes)
+{
+    Parsed out;
+    CDataStream ss(
+        reinterpret_cast<const char*>(bytes.data()),
+        reinterpret_cast<const char*>(bytes.data() + bytes.size()),
+        SER_NETWORK, PROTOCOL_VERSION);
+    try {
+        CTransaction tx;
+        ss >> tx;
+        out.tx = tx;
+        out.trailing = ss.size();
+    } catch (const std::ios_base::failure& e) {
+        out.error = e.what();
+    }
+    // Any other exception, a Rust panic included, escapes and fails the test.
+    return out;
+}
+
+Bytes Serialize(const CTransaction& tx)
+{
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << tx;
+    return Bytes(ss.begin(), ss.end());
+}
+
+/** Expects `bytes` to decode completely and to re-encode to the same bytes. */
+void ExpectDecodes(const Bytes& bytes, const std::string& row)
+{
+    auto parsed = ParseTx(bytes);
+    ASSERT_TRUE(parsed.tx.has_value()) << row << ": " << parsed.error;
+    EXPECT_EQ(parsed.trailing, 0u) << row;
+    EXPECT_EQ(HexStr(Serialize(*parsed.tx)), HexStr(bytes)) << row;
+}
+
+/**
+ * Expects the decoder to reject `bytes`. When `reason` is not empty, the decoder's error
+ * must contain it, so that a row fails for the rule it tests.
+ */
+void ExpectParseError(const Bytes& bytes, const std::string& row, const std::string& reason = "")
+{
+    auto parsed = ParseTx(bytes);
+    if (parsed.tx && parsed.trailing > 0) {
+        // The stream holds more than one transaction; a block or message decoder rejects
+        // the bytes that follow (case-19 (b)). The table rows never expect this.
+        ADD_FAILURE() << row << ": decoded with " << parsed.trailing << " trailing bytes";
+        return;
+    }
+    ASSERT_FALSE(parsed.tx.has_value()) << row << ": decoded";
+    if (!reason.empty()) {
+        EXPECT_NE(parsed.error.find(reason), std::string::npos)
+            << row << ": rejected for another reason: " << parsed.error;
+    }
+}
+
+bool NotInIBD(const Consensus::Params&) { return false; }
+
+/**
+ * The reject reason that CheckTransactionWithoutProofVerification and then
+ * ContextualCheckTransaction give a mined transaction at `height`, or nullopt if both
+ * accept it.
+ */
+std::optional<std::string> ConsensusReject(const CTransaction& tx, int height)
+{
+    CValidationState state;
+    if (!CheckTransactionWithoutProofVerification(tx, state)) {
+        return state.GetRejectReason();
+    }
+    if (!ContextualCheckTransaction(tx, state, Params(), height, true, NotInIBD)) {
+        return state.GetRejectReason();
+    }
+    return std::nullopt;
+}
+
+/** Regtest with every upgrade through NU7 from genesis, and NU8 at H. */
+class NU8Vectors : public ::testing::Test
+{
+protected:
+    void SetUp() override { RegtestActivateNU8(false, H); }
+    void TearDown() override { RegtestDeactivateNU8(); }
+};
+
+// ---------------------------------------------------------------------------------------
+// [TV] vectors: zcash-test-vectors 14c33fc (src/test/data/zip0248_*.json).
+
+UniValue ReadVectors(const unsigned char* data, size_t size)
+{
+    return read_json(std::string(reinterpret_cast<const char*>(data), size));
+}
+
+/** One row of zip0248_pq.json. */
+struct PqVector {
+    std::string name;
+    Bytes tx;
+    std::string txid;
+    std::string authDigest;
+    std::vector<CAmount> amounts;
+    std::vector<Bytes> scriptPubKeys;
+    std::vector<Bytes> pqSpentOutputs;
+    std::vector<std::string> labels;
+    std::vector<std::string> digests;
+};
+
+std::vector<std::string> SplitLabels(const std::string& labels)
+{
+    std::vector<std::string> out;
+    if (labels.empty()) return out;
+    size_t start = 0;
+    while (true) {
+        size_t end = labels.find(';', start);
+        out.push_back(labels.substr(start, end - start));
+        if (end == std::string::npos) return out;
+        start = end + 1;
+    }
+}
+
+std::vector<PqVector> PqVectors()
+{
+    UniValue rows = ReadVectors(json_tests::zip0248_pq, sizeof(json_tests::zip0248_pq));
+    std::vector<PqVector> out;
+    // Rows 0 and 1 are the source and the column names.
+    for (size_t i = 2; i < rows.size(); i++) {
+        const UniValue& row = rows[i];
+        PqVector v;
+        v.name = row[0].get_str();
+        v.tx = ParseHex(row[1].get_str());
+        v.txid = row[2].get_str();
+        v.authDigest = row[3].get_str();
+        for (size_t j = 0; j < row[4].size(); j++) v.amounts.push_back(row[4][j].get_int64());
+        for (size_t j = 0; j < row[5].size(); j++) v.scriptPubKeys.push_back(ParseHex(row[5][j].get_str()));
+        for (size_t j = 0; j < row[6].size(); j++) v.pqSpentOutputs.push_back(ParseHex(row[6][j].get_str()));
+        v.labels = SplitLabels(row[7].get_str());
+        for (size_t j = 0; j < row[8].size(); j++) v.digests.push_back(row[8][j].get_str());
+        out.push_back(v);
+    }
+    return out;
+}
+
+/** The encodings of zip0248_zakura.json, which use the local test branch 0xfffffffb. */
+std::vector<Bytes> ZakuraVectors()
+{
+    UniValue rows = ReadVectors(json_tests::zip0248_zakura, sizeof(json_tests::zip0248_zakura));
+    std::vector<Bytes> out;
+    for (size_t i = 2; i < rows.size(); i++) out.push_back(ParseHex(rows[i][0].get_str()));
+    return out;
+}
+
+Bytes WithBranch(Bytes tx, uint32_t branchId)
+{
+    for (size_t i = 0; i < 4; i++) tx[8 + i] = (branchId >> (8 * i)) & 0xff;
+    return tx;
+}
+
+} // namespace
+
+// case-5, case-39, case-82 ([TV]): every v7 vector of zip0248_pq.json decodes, re-encodes
+// to the same bytes, and has the vector's txid and auth digest. Zakura computes both
+// through Common (zakura-chain/src/transaction.rs, `Transaction::hash`).
+TEST_F(NU8Vectors, TvParseReencodeTxidAndAuthDigest) {
+    auto vectors = PqVectors();
+    ASSERT_EQ(vectors.size(), 5u);
+    for (const auto& v : vectors) {
+        SCOPED_TRACE(v.name);
+        auto parsed = ParseTx(v.tx);
+        ASSERT_TRUE(parsed.tx.has_value()) << parsed.error;
+        EXPECT_EQ(parsed.trailing, 0u);
+        const CTransaction& tx = *parsed.tx;
+        EXPECT_TRUE(tx.IsV7());
+        EXPECT_EQ(HexStr(Serialize(tx)), HexStr(v.tx));
+        EXPECT_EQ(tx.GetHash().GetHex(), v.txid);
+        EXPECT_EQ(tx.GetAuthDigest().GetHex(), v.authDigest);
+
+        // The vector's spent coins match the transaction's inputs.
+        const auto& shape = tx.GetV7().GetShape();
+        EXPECT_EQ(v.amounts.size(), tx.vin.size());
+        EXPECT_EQ(v.pqSpentOutputs.size(), shape.pq_inputs.size());
+        EXPECT_EQ(v.labels.size(), v.digests.size());
+        EXPECT_EQ(v.digests.size(), tx.vin.size() + shape.pq_inputs.size());
+    }
+}
+
+// case-8 ([TV]): zip0248_zakura.json uses the local test branch 0xfffffffb, which neither
+// Common nor Zakura knows, so each vector is a parse error as it stands. With the NU8
+// branch, each decodes and re-encodes to the same bytes. Its digests then differ from the
+// vector's, because the branch ID personalizes them.
+TEST_F(NU8Vectors, TvZakuraLayoutsDecodeUnderNu8) {
+    auto vectors = ZakuraVectors();
+    ASSERT_EQ(vectors.size(), 5u);
+    for (size_t i = 0; i < vectors.size(); i++) {
+        const std::string row = "zakura vector " + std::to_string(i);
+        ExpectParseError(vectors[i], row, "unknown consensus branch ID");
+        ExpectDecodes(WithBranch(vectors[i], NU8_BRANCH_ID), row + " under NU8");
+    }
+}
+
+// case-81, case-83 ([TV]): the signature digest of each legacy input of a v7 vector equals
+// the vector's, through SignatureHash with the vector's spent coins.
+TEST_F(NU8Vectors, TvLegacySignatureDigests) {
+    NU8_VECTORS_NEED("digests-1");
+    for (const auto& v : PqVectors()) {
+        SCOPED_TRACE(v.name);
+        auto parsed = ParseTx(v.tx);
+        ASSERT_TRUE(parsed.tx.has_value()) << parsed.error;
+        const CTransaction& tx = *parsed.tx;
+        std::vector<CTxOut> spent;
+        for (size_t i = 0; i < tx.vin.size(); i++) {
+            spent.emplace_back(v.amounts[i], CScript(v.scriptPubKeys[i].begin(), v.scriptPubKeys[i].end()));
+        }
+        const PrecomputedTransactionData txdata(tx, spent);
+        for (size_t i = 0; i < v.labels.size(); i++) {
+            if (v.labels[i].rfind("t ", 0) != 0) continue;
+            const size_t nIn = std::stoul(v.labels[i].substr(2));
+            const uint256 digest = SignatureHash(
+                spent[nIn].scriptPubKey, tx, nIn, SIGHASH_ALL, spent[nIn].nValue,
+                NU8_BRANCH_ID, txdata);
+            EXPECT_EQ(digest.GetHex(), v.digests[i]) << v.labels[i];
+        }
+    }
+}
+
+// case-81, case-83 ([TV]): the signature digest of each PQ input. digests-1 adds the bridge
+// call that returns a PQ input's digest, and fills this row with it.
+TEST_F(NU8Vectors, TvPqSignatureDigests) {
+    NU8_VECTORS_NEED("digests-1");
+    FAIL() << "digests-1: compare each `pq <n>` digest of zip0248_pq.json with the bridge's";
+}
