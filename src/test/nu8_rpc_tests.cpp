@@ -555,7 +555,9 @@ BOOST_AUTO_TEST_CASE(address_rpcs_read_pq_lookup_strings)
     checkTxids({p2sh, pq0}, {funding, Txid(a)});
     // An uppercase spelling and a repeated address name the same key once.
     std::string upper = pq0;
-    std::transform(upper.begin(), upper.end(), upper.begin(), ::toupper);
+    for (char& c : upper) {
+        if (c >= 'a' && c <= 'z') c = c - 'a' + 'A';
+    }
     checkBalance({upper}, 5000, 5000);
     BOOST_CHECK_EQUAL(find_value(AddressRpc("getaddressutxos", {upper})[0], "address").get_str(), pq0);
     checkBalance({pq0, upper}, 5000, 5000);
