@@ -48,7 +48,7 @@ namespace {
  */
 std::optional<Consensus::UpgradeIndex> Nu8Upgrade()
 {
-    return std::nullopt;
+    return Consensus::UPGRADE_NU8;
 }
 
 /** Testnet with NU8 at `nu8` (lane declare-1), or nullptr. */
@@ -68,11 +68,11 @@ uint32_t LockboxIdOf(const Consensus::Lockbox&)
  * The value pool delta that a v7 coinbase at `height` must state with aggregate fees
  * `fees` and a zero parent NSM balance (lane coinbase-1), or nullopt.
  */
-std::optional<CAmount> V7CoinbaseDelta(const Consensus::Params&, int height, CAmount fees)
+std::optional<CAmount> V7CoinbaseDelta(const Consensus::Params& p, int height, CAmount fees)
 {
-    (void)height;
-    (void)fees;
-    return std::nullopt;
+    // A zero parent NSM balance gives no ZIP 237 reissuance bonus.
+    const CAmount bonus = p.IsNSMReissuanceActive(height) ? p.AdditionalBlockSubsidy(height, 0) : 0;
+    return GetV7CoinbaseIssuance(p, height, p.GetBlockSubsidy(height) + bonus, fees).CoinbaseDelta();
 }
 
 // ---- The dump.
