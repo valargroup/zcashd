@@ -4269,7 +4269,7 @@ UniValue z_getbalanceforaccount(const UniValue& params, bool fHelp)
     if (fHelp || params.size() < 1 || params.size() > 3)
         throw runtime_error(
             "z_getbalanceforaccount account ( minconf asOfHeight )\n"
-            "\nReturns the account's spendable balance for each value pool (\"transparent\", \"sapling\", \"orchard\", and \"ironwood\")."
+            "\nReturns the account's spendable balance for each value pool (\"transparent\", \"sapling\", \"orchard\", \"ironwood\", and \"pq\")."
             "\nArguments:\n"
             "1. account      (numeric) The account number.\n"
             "2. minconf      (numeric, optional, default=1) Only include transactions confirmed at least this many times.\n"
@@ -4285,6 +4285,10 @@ UniValue z_getbalanceforaccount(const UniValue& params, bool fHelp)
             "    \"},\n"
             "    \"orchard\": {\n"
             "        \"valueZat\": amount   (numeric) The amount held by this account in the Orchard value pool\n"
+            "    \"},\n"
+            "    \"pq\": {\n"
+            "        \"valueZat\": amount   (numeric) The amount held by this account in post-quantum (PQ) transparent\n"
+            "                                coins (ZIP 273), which \"transparent\" leaves out\n"
             "    \"}\n"
             "  \"},\n"
             "  \"minimum_confirmations\": n (numeric) The given minconf argument\n"
@@ -4338,6 +4342,13 @@ UniValue z_getbalanceforaccount(const UniValue& params, bool fHelp)
         (t.IsIronwood() ? ironwoodBalance : orchardBalance) += t.GetNoteValue();
     }
 
+    // FindSpendableInputs selects PQ coins (ZIP 273) only for a selector that names them,
+    // and they stay out of "transparent" (wd-8).
+    auto pqSelector = pwalletMain->ZTXOSelectorForAccount(
+        account, false, TransparentCoinbasePolicy::Allow, {libzcash::ReceiverType::PQ});
+    CAmount pqBalance = pwalletMain->FindSpendableInputs(
+        pqSelector.value(), minconf, asOfHeight).GetPqTotal();
+
     UniValue pools(UniValue::VOBJ);
     auto renderBalance = [&](std::string poolName, CAmount balance) {
         if (balance > 0) {
@@ -4350,6 +4361,7 @@ UniValue z_getbalanceforaccount(const UniValue& params, bool fHelp)
     renderBalance("sapling", saplingBalance);
     renderBalance("orchard", orchardBalance);
     renderBalance("ironwood", ironwoodBalance);
+    renderBalance("pq", pqBalance);
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("pools", pools);
@@ -4381,6 +4393,9 @@ UniValue z_gettotalbalance(const UniValue& params, bool fHelp)
             "  \"transparent\": xxxxx,     (numeric) the total balance of transparent funds\n"
             "  \"private\": xxxxx,         (numeric) the total balance of shielded funds (in all shielded addresses)\n"
             "  \"total\": xxxxx,           (numeric) the total balance of both transparent and shielded funds\n"
+            "  \"pq\": xxxxx,              (numeric, optional) the total balance of post-quantum (PQ) transparent coins\n"
+            "                             (ZIP 273), present once the wallet has derived a PQ key. \"transparent\" and\n"
+            "                             \"total\" leave PQ coins out.\n"
             "}\n"
             "\nExamples:\n"
             "\nThe total amount in the wallet\n"
@@ -4411,6 +4426,14 @@ UniValue z_gettotalbalance(const UniValue& params, bool fHelp)
     result.pushKV("transparent", FormatMoney(nBalance));
     result.pushKV("private", FormatMoney(nPrivateBalance));
     result.pushKV("total", FormatMoney(nTotalBalance));
+    // A wallet that never derived a PQ key keeps today's output (D-7).
+    if (!pwalletMain->mapPqKeys.empty()) {
+        CAmount nPqBalance = 0;
+        for (const auto& coin : pwalletMain->GetUnspentPqCoins(std::nullopt, nMinDepth, INT_MAX)) {
+            nPqBalance += coin.value;
+        }
+        result.pushKV("pq", FormatMoney(nPqBalance));
+    }
     return result;
 }
 
