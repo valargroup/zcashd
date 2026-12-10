@@ -993,7 +993,21 @@ std::optional<PqAccount> CWallet::GetPqAccount(libzcash::AccountId account) cons
 
 std::map<uint32_t, int> CWallet::GetPqPaymentDepths(libzcash::AccountId account) const
 {
-    return {};
+    std::map<uint32_t, int> depths;
+    if (!mnemonicHDChain.has_value()) {
+        return depths;
+    }
+    auto seedFp = mnemonicHDChain.value().GetSeedFingerprint();
+    for (const auto& [outpoint, origin] : mapPqCoins) {
+        if (origin.seedFp != seedFp || origin.account != account) continue;
+        auto wtx = mapWallet.find(outpoint.hash);
+        if (wtx == mapWallet.end()) continue;
+        int depth = wtx->second.GetDepthInMainChain(std::nullopt);
+        if (depth < 0) continue;
+        auto [it, inserted] = depths.insert({origin.index, depth});
+        if (!inserted) it->second = std::max(it->second, depth);
+    }
+    return depths;
 }
 
 std::optional<PqKeyOrigin> CWallet::GetPqOutputOrigin(const CTxOut& pqOutput) const
@@ -1065,6 +1079,79 @@ bool CWallet::IndexPqCoins(const CWalletTx& wtx)
         }
     }
     return added;
+}
+
+void CWallet::UpdatePqWatchWindow()
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs_wallet);
+    if (!mnemonicHDChain.has_value()) {
+        return;
+    }
+    auto seedFp = mnemonicHDChain.value().GetSeedFingerprint();
+    for (const auto& [key, pqAccount] : mapPqAccounts) {
+        if (key.first != seedFp) continue;
+        uint32_t windowEnd = PqWindowEnd(GetPqPaymentDepths(key.second), PQ_WATCH_SETTLEMENT_DEPTH);
+        DerivePqWatchKeys(seedFp, key.second, windowEnd);
+    }
+}
+
+void CWallet::DerivePqWatchKeys(
+    const libzcash::SeedFingerprint& seedFp,
+    libzcash::AccountId account,
+    uint32_t windowEnd)
+{
+    AssertLockHeld(cs_wallet);
+    auto pqAccount = mapPqAccounts.find(std::make_pair(seedFp, account));
+    if (pqAccount == mapPqAccounts.end()) {
+        return;
+    }
+
+    std::vector<uint32_t> missing;
+    for (uint32_t index = 0; index < windowEnd; index++) {
+        auto record = mapPqKeys.find(PqKeyOrigin(seedFp, account, index));
+        if (record == mapPqKeys.end() || record->second.commitment.IsNull()) {
+            missing.push_back(index);
+        }
+    }
+    if (missing.empty()) {
+        return;
+    }
+
+    // Deriving needs the mnemonic seed, which a locked wallet does not have.
+    auto seed = GetMnemonicSeed();
+    if (!seed.has_value()) {
+        auto& pending = mapPqPendingWatch[std::make_pair(seedFp, account)];
+        if (windowEnd > pending) {
+            pending = windowEnd;
+            LogPrintf("%s: the wallet is locked; PQ keys of account %d below index %d wait for the next unlock.\n",
+                __func__, account, windowEnd);
+        }
+        return;
+    }
+
+    for (uint32_t index : missing) {
+        PqKeyOrigin origin(seedFp, account, index);
+        auto derived = PqDeriveKey(Params().NetworkIDString(), seed.value(), origin, pqAccount->second.mode);
+        if (std::holds_alternative<PqKeyError>(derived)) {
+            LogPrintf("%s: %s\n", __func__, std::get<PqKeyError>(derived).message);
+            return;
+        }
+        auto added = AddPqKey(std::get<PqDerivedKey>(derived));
+        if (std::holds_alternative<PqKeyError>(added)) {
+            LogPrintf("%s: %s\n", __func__, std::get<PqKeyError>(added).message);
+            return;
+        }
+        LogPrintf("%s: watching PQ key %d of account %d\n", __func__, index, account);
+    }
+    mapPqPendingWatch.erase(std::make_pair(seedFp, account));
+
+    // A transaction that the wallet already holds may pay a key it watches only now.
+    for (auto& [txid, wtx] : mapWallet) {
+        if (IndexPqCoins(wtx)) {
+            wtx.MarkDirty();
+        }
+    }
 }
 
 std::optional<UnifiedAddress> CWallet::GetIssuedPqAddress(const PqKeyOrigin& origin) const
@@ -1770,6 +1857,12 @@ bool CWallet::Unlock(const SecureString& strWalletPassphrase)
                 if (!this->HaveMnemonicSeed()) {
                     this->GenerateNewSeed();
                 }
+                // Derive the PQ keys that the watch window reached while the wallet was
+                // locked (ZIP 333 "Window").
+                auto pendingWatch = mapPqPendingWatch;
+                for (const auto& [key, windowEnd] : pendingWatch) {
+                    DerivePqWatchKeys(key.first, key.second, windowEnd);
+                }
                 return true;
             }
         }
@@ -1898,6 +1991,12 @@ void CWallet::ChainTip(const CBlockIndex *pindex,
         if (pblock->GetBlockTime() > GetTime() - std::min(nMaxTipAge, hibernationOld))
         {
             RunSaplingMigration(pindex->nHeight);
+        }
+
+        // A PQ payment may have reached the watch settlement depth (ZIP 333 "Window").
+        {
+            LOCK2(cs_main, cs_wallet);
+            UpdatePqWatchWindow();
         }
     } else {
         DecrementNoteWitnesses(consensus, pindex);
@@ -5402,12 +5501,18 @@ std::optional<int> CWallet::ScanForWalletTransactions(
                 batchScanner.AddTransaction(tx, txBytes, pindex->GetBlockHash(), pindex->nHeight);
             }
             batchScanner.Flush();
+            size_t pqCoinsBefore = mapPqCoins.size();
             for (CTransaction& tx : block.vtx)
             {
                 if (batchScanner.AddToWalletIfInvolvingMe(consensus, tx, &block, pindex->nHeight, fUpdate)) {
                     myTxHashes.push_back(tx.GetHash());
                     myTransactionsFound++;
                 }
+            }
+            // A rescan extends the watch window at each payment it finds that has settled,
+            // so the blocks after it are scanned for the next key (ZIP 333 "Window"; wd-21).
+            if (mapPqCoins.size() != pqCoinsBefore) {
+                UpdatePqWatchWindow();
             }
 
             MerkleFrontiers frontiers;

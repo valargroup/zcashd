@@ -1521,6 +1521,9 @@ public:
     //! Every PQ output that pays a derived PQ key, by its outpoint (txid, n + j). The
     //! wallet watches every derived key (ZIP 333 "Window"; nu8-229).
     std::map<COutPoint, PqKeyOrigin> mapPqCoins;
+    //! For each account, the watch window end that waits for the mnemonic seed: a locked
+    //! wallet derives these keys at its next unlock.
+    std::map<std::pair<libzcash::SeedFingerprint, libzcash::AccountId>, uint32_t> mapPqPendingWatch;
 
     typedef std::map<unsigned int, CMasterKey> MasterKeyMap;
     MasterKeyMap mapMasterKeys;
@@ -1967,8 +1970,8 @@ public:
     std::optional<PqAccount> GetPqAccount(libzcash::AccountId account) const;
 
     //! For each external PQ index of the account that has received a payment, the depth
-    //! of its deepest payment. The wallet does not detect PQ payments yet, so this is
-    //! empty until im-wallet-3 fills it from the tracked PQ coins.
+    //! of its deepest payment in the best chain. Payments that are not in the best chain
+    //! or the mempool do not count.
     std::map<uint32_t, int> GetPqPaymentDepths(libzcash::AccountId account) const;
 
     //! The wallet key that the PQ output `pqOutput` pays, if it pays one: scheme Bonsai
@@ -1984,6 +1987,12 @@ public:
     //! The value of the wallet's PQ coins that the PQ inputs of `tx` spend.
     CAmount GetPqDebit(const CTransaction& tx) const;
 
+    //! ZIP 333 "Window" (nu8-229, wd-5): derives and watches every external key below the
+    //! watch window end of each PQ account, at settlement depth
+    //! `PQ_WATCH_SETTLEMENT_DEPTH`. A locked wallet queues the derivation for its next
+    //! unlock. `ChainTip` and `ScanForWalletTransactions` call this.
+    void UpdatePqWatchWindow();
+
     //! The PQ addresses that the account has issued, by index.
     std::map<uint32_t, libzcash::UnifiedAddress> GetIssuedPqAddresses(libzcash::AccountId account) const;
 
@@ -1991,6 +2000,9 @@ public:
     std::optional<libzcash::UnifiedAddress> GetIssuedPqAddress(const PqKeyOrigin& origin) const;
 
 private:
+    //! Derives and stores the account's missing keys below `windowEnd`, or queues them in
+    //! `mapPqPendingWatch` while the mnemonic seed is locked.
+    void DerivePqWatchKeys(const libzcash::SeedFingerprint& seedFp, libzcash::AccountId account, uint32_t windowEnd);
     //! Records the PQ outputs of `wtx` that pay derived keys in `mapPqCoins`, and returns
     //! whether it recorded a new one.
     bool IndexPqCoins(const CWalletTx& wtx);
