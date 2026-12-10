@@ -1179,6 +1179,9 @@ bool ContextualCheckTransaction(
                     std::tie(notePt, zaddr) = SaplingNotePlaintext::from_rust(std::move(decrypted));
                     value = notePt.value();
                 } catch (const rust::Error &e) {
+                    if (IsRustPanic(e)) {
+                        throw;
+                    }
                     return state.DoS(
                         DOS_LEVEL_BLOCK,
                         error("ContextualCheckTransaction(): failed to recover plaintext of coinbase output description"),
@@ -1877,6 +1880,16 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         }
     }
 
+    // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
+    // coinbase input, so it would otherwise fail the vin[0] checks later in this
+    // function and in ContextualCheckBlock. Keeping this after check_rules() lets
+    // v7 coinbase rule violations report their specific rule reason first. No
+    // public network activates NU8 before coinbase-1 lands.
+    if (tx.IsV7() && tx.IsCoinBase()) {
+        return state.DoS(100, error("CheckTransaction(): v7 coinbase transactions are not supported yet"),
+                         REJECT_INVALID, "bad-cb-v7-unsupported");
+    }
+
     auto orchard_bundle = tx.GetOrchardBundle();
     // The Ironwood checks in this function are mirrored from Orchard's.
     const auto& ironwood_bundle = tx.GetIronwoodBundle();
@@ -2211,13 +2224,6 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
 
     if (tx.IsCoinBase())
     {
-        // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
-        // coinbase input, and the checks below and the BIP 34 check in ContextualCheckBlock
-        // read vin[0]. No public network activates NU8 before coinbase-1 lands.
-        if (tx.IsV7())
-            return state.DoS(100, error("CheckTransaction(): v7 coinbase transactions are not supported yet"),
-                             REJECT_INVALID, "bad-cb-v7-unsupported");
-
         // There should be no joinsplits in a coinbase transaction
         if (tx.vJoinSplit.size() > 0)
             return state.DoS(100, error("CheckTransaction(): coinbase has joinsplits"),
@@ -2835,18 +2841,17 @@ bool ReadBlockFromDisk(CBlock& block, const CDiskBlockPos& pos, const Consensus:
     if (filein.IsNull())
         return error("ReadBlockFromDisk: OpenBlockFile failed for %s", pos.ToString());
 
-    // Read block
+    // Read block and check header
     try {
         filein >> block;
+
+        if (!(CheckEquihashSolution(&block, consensusParams) &&
+              CheckProofOfWork(block.GetHash(), block.nBits, consensusParams)))
+            return error("ReadBlockFromDisk: Errors in block header at %s", pos.ToString());
     }
     catch (const std::exception& e) {
         return error("%s: Deserialize or I/O error - %s at %s", __func__, e.what(), pos.ToString());
     }
-
-    // Check the header
-    if (!(CheckEquihashSolution(&block, consensusParams) &&
-          CheckProofOfWork(block.GetHash(), block.nBits, consensusParams)))
-        return error("ReadBlockFromDisk: Errors in block header at %s", pos.ToString());
 
     return true;
 }
@@ -3511,7 +3516,7 @@ enum DisconnectResult
  *  When UNCLEAN or FAILED is returned, view is left in an indeterminate state.
  *  The addressIndex and spentIndex will be updated if requested.
  */
-static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& state,
+static DisconnectResult DisconnectBlockUnguarded(const CBlock& block, CValidationState& state,
     const CBlockIndex* pindex, CCoinsViewCache& view, const CChainParams& chainparams,
     const bool updateIndices)
 {
@@ -3729,6 +3734,24 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
         }
     }
     return fClean ? DISCONNECT_OK : DISCONNECT_UNCLEAN;
+}
+
+static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& state,
+    const CBlockIndex* pindex, CCoinsViewCache& view, const CChainParams& chainparams,
+    const bool updateIndices)
+{
+    try {
+        return DisconnectBlockUnguarded(block, state, pindex, view, chainparams, updateIndices);
+    } catch (const RustPanicError& e) {
+        state.Error(strprintf("DisconnectBlock: %s", e.what()));
+        return DISCONNECT_FAILED;
+    } catch (const rust::Error& e) {
+        if (!IsRustPanic(e)) {
+            throw;
+        }
+        state.Error(strprintf("DisconnectBlock: %s", e.what()));
+        return DISCONNECT_FAILED;
+    }
 }
 
 void static FlushBlockFile(bool fFinalize = false)
@@ -4442,6 +4465,9 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                     assert((latest->index + 1) == orchard_tree.current_subtree_index());
                 }
             } catch (const rust::Error& e) {
+                if (IsRustPanic(e)) {
+                    throw;
+                }
                 return state.DoS(100,
                     error("%s: block would overfill the Orchard commitment tree.", __func__),
                     REJECT_INVALID, "orchard-commitment-tree-full");
@@ -4464,6 +4490,9 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                     assert((latest->index + 1) == ironwood_tree.current_subtree_index());
                 }
             } catch (const rust::Error& e) {
+                if (IsRustPanic(e)) {
+                    throw;
+                }
                 return state.DoS(100,
                     error("%s: block would overfill the Ironwood commitment tree.", __func__),
                     REJECT_INVALID, "ironwood-commitment-tree-full");
@@ -6470,7 +6499,7 @@ bool FindUndoPos(CValidationState &state, int nFile, CDiskBlockPos &pos, unsigne
     return true;
 }
 
-bool CheckBlockHeader(
+static bool CheckBlockHeaderUnguarded(
     const CBlockHeader& block,
     CValidationState& state,
     const CChainParams& chainparams,
@@ -6496,6 +6525,17 @@ bool CheckBlockHeader(
                          REJECT_INVALID, "high-hash", BodyCorruption::HeaderOnly);
 
     return true;
+}
+
+bool CheckBlockHeader(
+    const CBlockHeader& block,
+    CValidationState& state,
+    const CChainParams& chainparams,
+    bool fCheckPOW)
+{
+    return MapRustPanicToError("CheckBlockHeader", state, [&] {
+        return CheckBlockHeaderUnguarded(block, state, chainparams, fCheckPOW);
+    });
 }
 
 // Verify that the block's transactions produce the expected Merkle root

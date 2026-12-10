@@ -256,7 +256,7 @@ TEST(TransactionBuilder, TransparentToOrchard)
     // A stored NU5 shielding transaction from transparent to Orchard:
     // 0.00005 t-ZEC in, 0.00004 z-ZEC out, default fee.
     CTransaction tx;
-    DecodeHexTx(tx, txdataTransparentToOrchardNU5);
+    ASSERT_NO_THROW(DecodeHexTx(tx, txdataTransparentToOrchardNU5));
 
     EXPECT_EQ(tx.vin.size(), 1);
     EXPECT_EQ(tx.vout.size(), 0);
@@ -322,7 +322,7 @@ TEST(TransactionBuilder, RejectsTransparentToOrchardIfDisabled)
     // 0.00005 t-ZEC in, 0.00004 z-ZEC out, default fee. The transaction is a fixture,
     // because Common proves Orchard only with the NU6.3 circuit (zakura-core/common #553).
     CTransaction tx;
-    DecodeHexTx(tx, txdataTransparentToOrchardNU6point1);
+    ASSERT_NO_THROW(DecodeHexTx(tx, txdataTransparentToOrchardNU6point1));
 
     EXPECT_EQ(tx.vin.size(), 1);
     EXPECT_EQ(tx.vout.size(), 0);
