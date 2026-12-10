@@ -4,6 +4,7 @@
 #include "base58.h"
 #include "chainparams.h"
 #include "consensus/merkle.h"
+#include "core_io.h"
 #include "fs.h"
 #include "init.h"
 #include "key_io.h"
@@ -13,6 +14,7 @@
 #include "transaction_builder.h"
 #include "ui_interface.h"
 #include "gtest/utils.h"
+#include "gtest/data/tx-orchard-pre-nu6.3.h"
 #include "util/test.h"
 #include "wallet/wallet.h"
 #include "zcash/JoinSplit.hpp"
@@ -835,36 +837,22 @@ TEST(WalletTests, GetConflictedOrchardNotes) {
 
     auto consensusParams = RegtestActivateNU5();
     TestWallet wallet(Params());
-    wallet.GenerateNewSeed();
+
+    // Common proves Orchard only with the NU6.3 circuit (zakura-core/common #553), so this
+    // test reads stored NU5 transactions. They pay and spend account 0 of the seed whose
+    // 32 entropy bytes are all 0x01.
+    auto seed = MnemonicSeed::FromEntropy(RawHDSeed(32, 1), wallet.BIP44CoinType()).value();
+    ASSERT_TRUE(wallet.SetMnemonicSeed(seed));
+    wallet.SetMnemonicHDChain(CHDChain(seed.Fingerprint(), GetTime()), true);
 
     LOCK2(cs_main, wallet.cs_wallet);
 
     // Create an account.
-    auto ufvk = wallet.GenerateNewUnifiedSpendingKey().first;
-    auto fvk = ufvk.GetOrchardKey().value();
-    auto ivk = fvk.ToIncomingViewingKey();
-    libzcash::diversifier_index_t j(0);
-    auto recipient = ivk.Address(j);
+    wallet.GenerateNewUnifiedSpendingKey();
 
-    uint256 orchardAnchor;
-
-    // Generate transparent funds
-    CBasicKeyStore keystore;
-    CKey tsk = AddTestCKeyToKeyStore(keystore);
-    auto tkeyid = tsk.GetPubKey().GetID();
-    auto scriptPubKey = GetScriptForDestination(tkeyid);
-
-    // Generate a bundle containing output note A.
-    auto builder = TransactionBuilder(Params(), 1, orchardAnchor, SaplingMerkleTree::empty_root(), &keystore);
-    builder.AddTransparentInput(COutPoint(uint256(), 0), scriptPubKey, 5000);
-    builder.AddOrchardOutput(std::nullopt, recipient, 4000, {});
-    auto maybeTx = builder.Build();
-    EXPECT_TRUE(maybeTx.IsTx());
-    if (maybeTx.IsError()) {
-        std::cerr << "Failed to build transaction: " << maybeTx.GetError() << std::endl;
-        GTEST_FAIL();
-    }
-    auto tx = maybeTx.GetTxOrThrow();
+    // A transaction containing output note A.
+    CTransaction tx;
+    ASSERT_NO_THROW(DecodeHexTx(tx, txdataOrchardDepositNU5));
     CWalletTx wtx {&wallet, tx};
 
     // Fake-mine the transaction
@@ -906,36 +894,16 @@ TEST(WalletTests, GetConflictedOrchardNotes) {
     EXPECT_EQ(0, saplingEntries.size());
     EXPECT_EQ(1, orchardEntries.size());
 
-    // Generate another recipient
-    libzcash::diversifier_index_t j2(1);
-    auto recipient2 = ivk.Address(j2);
-
-    // Generate tx to spend note A
-    auto builder2 = TransactionBuilder(Params(), 2, orchardTree.root(), SaplingMerkleTree::empty_root());
     // The wallet checkpointed this single block at height 0, so the anchor (the
     // tree root after that block) is at absolute height 0.
-    auto noteToSpend = std::move(wallet.GetOrchardSpendInfo(orchardEntries, orchardTree.root(), 0)[0]);
-    builder2.AddOrchardSpend(std::move(noteToSpend.first), std::move(noteToSpend.second));
-    auto maybeTx2 = builder2.Build();
-    EXPECT_TRUE(maybeTx2.IsTx());
-    if (maybeTx2.IsError()) {
-        std::cerr << "Failed to build transaction: " << maybeTx2.GetError() << std::endl;
-        GTEST_FAIL();
-    }
-    auto tx2 = maybeTx2.GetTxOrThrow();
-    CWalletTx wtx2 {&wallet, tx2};
+    EXPECT_EQ(1, wallet.GetOrchardSpendInfo(orchardEntries, orchardTree.root(), 0).size());
 
-    // Generate conflicting tx to spend note A
-    auto noteToSpend2 = std::move(wallet.GetOrchardSpendInfo(orchardEntries, orchardTree.root(), 0)[0]);
-    auto builder3 = TransactionBuilder(Params(), 2, orchardTree.root(), SaplingMerkleTree::empty_root());
-    builder3.AddOrchardSpend(std::move(noteToSpend2.first), std::move(noteToSpend2.second));
-    auto maybeTx3 = builder3.Build();
-    EXPECT_TRUE(maybeTx3.IsTx());
-    if (maybeTx3.IsError()) {
-        std::cerr << "Failed to build transaction: " << maybeTx3.GetError() << std::endl;
-        GTEST_FAIL();
-    }
-    auto tx3 = maybeTx3.GetTxOrThrow();
+    // Two stored transactions that spend note A.
+    CTransaction tx2;
+    ASSERT_NO_THROW(DecodeHexTx(tx2, txdataOrchardSpendANU5));
+    CWalletTx wtx2 {&wallet, tx2};
+    CTransaction tx3;
+    ASSERT_NO_THROW(DecodeHexTx(tx3, txdataOrchardSpendBNU5));
     CWalletTx wtx3 {&wallet, tx3};
 
     auto hash2 = wtx2.GetHash();

@@ -84,6 +84,7 @@ pub(crate) mod ffi {
             nu6_2: i32,
             nu6_3: i32,
             nu7: i32,
+            nu8: i32,
         ) -> Result<Box<Network>>;
         fn branch_id(network: &Network, height: u32) -> u32;
     }

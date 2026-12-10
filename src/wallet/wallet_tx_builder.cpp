@@ -459,14 +459,16 @@ WalletTxBuilder::PrepareTransaction(
         return tl::make_unexpected(SproutUnsupportedError());
     }
     int anchorHeight = GetAnchorHeight(chain, anchorConfirmations);
-    bool afterNU5 = consensus.NetworkUpgradeActive(anchorHeight, Consensus::UPGRADE_NU5);
     const bool afterNU63 = consensus.NetworkUpgradeActive(chain.Height() + 1, Consensus::UPGRADE_NU6_3);
+    // Common proves Orchard only with the NU6.3 circuit (zakura-core/common #553), so
+    // before NU6.3 the wallet neither spends nor pays Orchard, as before NU5.
+    bool afterNU5 = afterNU63 && consensus.NetworkUpgradeActive(anchorHeight, Consensus::UPGRADE_NU5);
     const bool useIronwood = afterNU63 && enableIronwood;
     const bool allowOrchard = !afterNU63 || useIronwood;
     SpendableInputs selectable = spendable;
     auto& notes = selectable.orchardNoteMetadata;
     notes.erase(std::remove_if(notes.begin(), notes.end(), [&](const OrchardNoteMetadata& note) {
-        return !allowOrchard || note.IsIronwood() != useIronwood;
+        return !afterNU5 || !allowOrchard || note.IsIronwood() != useIronwood;
     }), notes.end());
     const bool transparentSource = SelectsOnlyTransparent(selector);
     if (useIronwood && std::holds_alternative<std::vector<Payment>>(payments) && !transparentSource) {

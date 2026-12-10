@@ -9,7 +9,6 @@ use std::mem;
 use bellman::groth16::Proof;
 use bls12_381::Bls12;
 use group::GroupEncoding;
-use memuse::DynamicUsage;
 use rand_10::rngs::SysRng;
 use rand_core_10::{Rng, UnwrapErr};
 use sapling::keys::EphemeralSecretKey;
@@ -183,8 +182,8 @@ impl Bundle {
     pub(crate) fn recursive_dynamic_usage(&self) -> usize {
         self.inner()
             // Bundles are boxed on the heap, so we count their own size as well as the size
-            // of `Vec`s they allocate.
-            .map(|bundle| mem::size_of_val(bundle) + bundle.dynamic_usage())
+            // of the `Vec`s they allocate.
+            .map(|bundle| mem::size_of_val(bundle) + bundle_heap_usage(bundle))
             // If the transaction has no Sapling component, nothing is allocated for it.
             .unwrap_or(0)
     }
@@ -686,8 +685,10 @@ impl BatchValidator {
                 // Compute the cache entry for this bundle.
                 let cache_entry = {
                     let bundle_commitment = bundle.commitment(TxIdDigester).unwrap();
-                    let bundle_authorizing_commitment =
-                        bundle.commitment(BlockTxCommitmentDigester);
+                    // The digest is `None` only for an absent bundle (Common #752).
+                    let bundle_authorizing_commitment = bundle
+                        .commitment(BlockTxCommitmentDigester)
+                        .expect("bundle is present");
                     cache.compute_entry(
                         bundle_commitment.as_bytes().try_into().unwrap(),
                         bundle_authorizing_commitment.as_bytes().try_into().unwrap(),
@@ -754,4 +755,14 @@ impl BatchValidator {
             false
         }
     }
+}
+
+/// Estimates the heap memory that `bundle` allocates: its spend and output `Vec`s.
+///
+/// Common removed `memuse::DynamicUsage` from Sapling bundles (Common #589). This keeps
+/// the estimate the removed implementation made: each `Vec` allocates one element per
+/// description, and the descriptions hold their proofs inline, so they allocate nothing
+/// further. Parsed bundles allocate their `Vec`s at exact capacity.
+fn bundle_heap_usage(bundle: &sapling::Bundle<sapling::bundle::Authorized, ZatBalance>) -> usize {
+    mem::size_of_val(bundle.shielded_spends()) + mem::size_of_val(bundle.shielded_outputs())
 }

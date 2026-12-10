@@ -27,6 +27,8 @@ impl DynamicUsage for Network {
 
 /// Constructs a `Network` from the given network string and the C++ activation
 /// heights, where a negative height means the upgrade is not scheduled.
+///
+/// C++ passes a negative `nu8` until it declares NU8.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn network(
     network: &str,
@@ -41,6 +43,7 @@ pub(crate) fn network(
     nu6_2: i32,
     nu6_3: i32,
     nu7: i32,
+    nu8: i32,
 ) -> Result<Box<Network>, &'static str> {
     let network_type = match network {
         "main" => NetworkType::Main,
@@ -71,6 +74,7 @@ pub(crate) fn network(
             nu6_2: i32_to_optional_height(nu6_2),
             nu6_3: i32_to_optional_height(nu6_3),
             nu7: i32_to_optional_height(nu7),
+            nu8: i32_to_optional_height(nu8),
         },
     }))
 }
@@ -107,12 +111,12 @@ mod tests {
     fn public_network_activation_schedules() {
         let main = network(
             "main", 347_500, 419_200, 653_600, 903_000, 1_046_400, 1_687_104, 2_726_400, 3_146_400,
-            3_364_600, 3_428_143, 3_543_405,
+            3_364_600, 3_428_143, 3_543_405, -1,
         )
         .unwrap();
         let test = network(
             "test", 207_500, 280_000, 584_000, 903_800, 1_028_500, 1_842_420, 2_976_000, 3_536_500,
-            4_052_000, 4_134_000, 4_465_026,
+            4_052_000, 4_134_000, 4_465_026, -1,
         )
         .unwrap();
 
@@ -161,7 +165,7 @@ mod tests {
     /// The NU7 height passed from C++ selects the NU7 branch id from that height on.
     #[test]
     fn nu7_height_is_plumbed() {
-        let params = network("regtest", 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 150).unwrap();
+        let params = network("regtest", 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 150, -1).unwrap();
 
         assert_eq!(params.network_type(), NetworkType::Regtest);
         assert_eq!(
@@ -173,5 +177,18 @@ mod tests {
             BranchId::Nu7
         );
         assert_eq!(branch_id(&params, 150), 0x7719_0ad9);
+    }
+
+    /// A negative NU8 height leaves NU8 unscheduled, and a height selects the NU8 branch
+    /// id from that height on.
+    #[test]
+    fn nu8_height_is_plumbed() {
+        let unscheduled = network("regtest", 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 150, -1).unwrap();
+        assert_eq!(unscheduled.activation_height(NetworkUpgrade::Nu8), None);
+        assert_eq!(branch_id(&unscheduled, 1_000_000), 0x7719_0ad9);
+
+        let params = network("regtest", 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 150, 200).unwrap();
+        assert_eq!(branch_id(&params, 199), 0x7719_0ad9);
+        assert_eq!(branch_id(&params, 200), 0x42e1_3092);
     }
 }

@@ -98,13 +98,12 @@ $(CXXBRIDGE_H) $(CXXBRIDGE_CPP): $(CXXBRIDGE_RS)
 # We pass through CC etc. flags so they are available to Rust dependencies that internally
 # compile C or C++ code with the `cc` crate.
 #
-# We depend on the secp256k1 crate for some logic on the Rust side of the FFI. This crate
-# is a wrapper around libsecp256k1, which we already vendor in our code; the crate vendors
-# its own copy with non-colliding symbols. To ensure that we only use a single version of
-# libsecp256k1, we disable symbol renaming in the secp256k1-sys crate  so it links to the
-# same library as the C++ code.
-# - Note that this does not prevent the secp256k1-sys vendored code from being built; this
-#   requires https://github.com/rust-bitcoin/rust-secp256k1/issues/380 to be addressed.
+# The Rust side depends on the secp256k1 crate, which wraps libsecp256k1. Each
+# secp256k1-sys version builds its own bundled libsecp256k1 with version-prefixed symbols,
+# so it does not collide with the copy in src/secp256k1 that the C++ code uses. We keep
+# that bundled library, as Zakura does: the Rust bindings then call the C library they
+# were written for. Common's secp256k1 0.33 expects the libsecp256k1 0.8 that
+# secp256k1-sys 0.14 bundles, not the src/secp256k1 copy.
 # Cargo's per-target *_LINKER expects a single program, and linking does not
 # benefit from ccache (which wraps compilation, not linking). $(CC) carries a
 # "ccache <compiler>" prefix, so pass just the compiler (the last word) as the
@@ -121,7 +120,7 @@ ZCASH_UNSTABLE_RUSTFLAG = $(if $(ZCASH_UNSTABLE),--cfg zcash_unstable=\"$(ZCASH_
 ZCASH_UNSTABLE_CHECKCFG = --check-cfg cfg(zcash_unstable,values(\"nu6.3\",\"nu7\"))
 RUST_ENV_VARS = \
   RUSTC="$(RUSTC)" \
-  RUSTFLAGS="--cfg=rust_secp_no_symbol_renaming $(ZCASH_UNSTABLE_RUSTFLAG) $(ZCASH_UNSTABLE_CHECKCFG) -L native=$(abs_top_srcdir)/src/secp256k1/.libs" \
+  RUSTFLAGS="$(ZCASH_UNSTABLE_RUSTFLAG) $(ZCASH_UNSTABLE_CHECKCFG)" \
   CC="$(CC)" \
   CFLAGS="$(CFLAGS)" \
   CXX="$(CXX)" \
@@ -163,7 +162,7 @@ LIBBITCOIN_CRYPTO_SHANI = crypto/libbitcoin_crypto_shani.a
 LIBBITCOIN_CRYPTO += $(LIBBITCOIN_CRYPTO_SHANI)
 endif
 
-cargo-build: $(CARGO_CONFIGURED) $(LIBSECP256K1)
+cargo-build: $(CARGO_CONFIGURED)
 	$(rust_verbose)$(RUST_ENV_VARS) $(CARGO) build $(RUST_BUILD_OPTS) $(cargo_verbose)
 
 cargo-build-lib: cargo-build

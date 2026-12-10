@@ -95,6 +95,9 @@ public:
     // bundle, and proving reads the circuit version back from the bundle itself (see
     // `orchard_unauthorized_bundle_prove_and_sign`). Construct it from the value pool
     // being spent/paid and `orchard::ProtocolVersionForHeight`.
+    //
+    // Throws `std::runtime_error` if Rust refuses `bundle_version`. Common proves only
+    // with the NU6.3 circuit, so every protocol version before `V3` is refused.
     Builder(bool coinbase, orchard::BundleVersion bundle_version, uint256 anchor);
 
     // Builder should never be copied

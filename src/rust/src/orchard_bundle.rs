@@ -1,7 +1,6 @@
 use std::{convert::TryFrom, mem, ptr};
 
 use group::{Group as _, GroupEncoding as _};
-use memuse::DynamicUsage;
 use orchard::{
     bundle::{Authorized, BundleVersion},
     keys::OutgoingViewingKey,
@@ -152,7 +151,7 @@ impl Bundle {
         self.inner()
             // Bundles are boxed on the heap, so we count their own size as well as the size
             // of `Vec`s they allocate.
-            .map(|bundle| mem::size_of_val(bundle) + bundle.dynamic_usage())
+            .map(|bundle| mem::size_of_val(bundle) + bundle_heap_usage(bundle))
             // If the transaction has no Orchard component, nothing is allocated for it.
             .unwrap_or(0)
     }
@@ -306,4 +305,17 @@ impl Bundle {
         // are decryptable with the all-zeros OVK.
         true
     }
+}
+
+/// Estimates the heap memory that `bundle` allocates: the `Vec` that holds every action
+/// after the first, and the proof bytes.
+///
+/// Common removed `memuse::DynamicUsage` from Orchard bundles (Common #589). This keeps
+/// the estimate the removed implementation made. The first action lives inline in the
+/// bundle's `NonEmpty`, and actions hold their signatures inline. Parsed bundles allocate
+/// their `Vec`s at exact capacity.
+fn bundle_heap_usage(bundle: &orchard::Bundle<Authorized, ZatBalance>) -> usize {
+    let tail_actions = bundle.actions().len() - 1;
+    tail_actions * mem::size_of::<orchard::Action<Signature<SpendAuth>>>()
+        + bundle.authorization().proof().as_ref().len()
 }

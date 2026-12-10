@@ -11,7 +11,9 @@ use std::sync::{
 use crossbeam_channel as channel;
 use memuse::DynamicUsage;
 use sapling::bundle::OutputDescription;
-use sapling::{bundle::GrothProofBytes, note_encryption::SaplingDomain};
+use sapling::{
+    bundle::GrothProofBytes, keys::PreparedIncomingViewingKey, note_encryption::SaplingDomain,
+};
 use zcash_note_encryption::{batch, BatchDomain, Domain, ShieldedOutput, ENC_CIPHERTEXT_SIZE};
 use zcash_primitives::{
     block::BlockHash,
@@ -206,6 +208,46 @@ impl<Item: Task> Task for WithUsageTask<Item> {
     }
 }
 
+/// Estimates the heap memory of the Common types that a batch holds.
+///
+/// Common removed `memuse::DynamicUsage` from these types (Common #589), so the batch
+/// scanner estimates their heap use itself.
+trait HeapUsage {
+    fn heap_usage(&self) -> usize;
+}
+
+impl HeapUsage for SaplingDomain {
+    fn heap_usage(&self) -> usize {
+        0
+    }
+}
+
+impl HeapUsage for OutputDescription<GrothProofBytes> {
+    fn heap_usage(&self) -> usize {
+        // Every field, including the proof, is inline.
+        0
+    }
+}
+
+impl HeapUsage for PreparedIncomingViewingKey {
+    fn heap_usage(&self) -> usize {
+        // The key holds the w-NAF form of a Jubjub scalar. `group::WnafScalar::new`
+        // reserves one `i64` digit per bit of the 32-byte scalar encoding.
+        32 * 8 * mem::size_of::<i64>()
+    }
+}
+
+impl<D: HeapUsage, Output: HeapUsage> HeapUsage for (D, Output) {
+    fn heap_usage(&self) -> usize {
+        self.0.heap_usage() + self.1.heap_usage()
+    }
+}
+
+/// Returns the heap memory of `items`: the `Vec` allocation and each item's own heap use.
+fn vec_heap_usage<T: HeapUsage>(items: &Vec<T>) -> usize {
+    items.capacity() * mem::size_of::<T>() + items.iter().map(T::heap_usage).sum::<usize>()
+}
+
 /// A batch of outputs to trial decrypt.
 struct Batch<A, D: BatchDomain, Output: ShieldedOutput<D, ENC_CIPHERTEXT_SIZE>> {
     tags: Vec<A>,
@@ -224,30 +266,28 @@ struct Batch<A, D: BatchDomain, Output: ShieldedOutput<D, ENC_CIPHERTEXT_SIZE>> 
 impl<A, D, Output> DynamicUsage for Batch<A, D, Output>
 where
     A: DynamicUsage,
-    D: BatchDomain + DynamicUsage,
-    D::IncomingViewingKey: DynamicUsage,
-    Output: ShieldedOutput<D, ENC_CIPHERTEXT_SIZE> + DynamicUsage,
+    D: BatchDomain + HeapUsage,
+    D::IncomingViewingKey: HeapUsage,
+    Output: ShieldedOutput<D, ENC_CIPHERTEXT_SIZE> + HeapUsage,
 {
     fn dynamic_usage(&self) -> usize {
         self.tags.dynamic_usage()
-            + self.ivks.dynamic_usage()
-            + self.outputs.dynamic_usage()
+            + vec_heap_usage(&self.ivks)
+            + vec_heap_usage(&self.outputs)
             + self.repliers.dynamic_usage()
     }
 
     fn dynamic_usage_bounds(&self) -> (usize, Option<usize>) {
         let (tags_lower, tags_upper) = self.tags.dynamic_usage_bounds();
-        let (ivks_lower, ivks_upper) = self.ivks.dynamic_usage_bounds();
-        let (outputs_lower, outputs_upper) = self.outputs.dynamic_usage_bounds();
+        let ivks_usage = vec_heap_usage(&self.ivks);
+        let outputs_usage = vec_heap_usage(&self.outputs);
         let (repliers_lower, repliers_upper) = self.repliers.dynamic_usage_bounds();
 
         (
-            tags_lower + ivks_lower + outputs_lower + repliers_lower,
+            tags_lower + ivks_usage + outputs_usage + repliers_lower,
             tags_upper
-                .zip(ivks_upper)
-                .zip(outputs_upper)
                 .zip(repliers_upper)
-                .map(|(((a, b), c), d)| a + b + c + d),
+                .map(|(a, d)| a + ivks_usage + outputs_usage + d),
         )
     }
 }
@@ -418,9 +458,9 @@ where
 impl<A, D, Output, T> DynamicUsage for BatchRunner<A, D, Output, T>
 where
     A: DynamicUsage,
-    D: BatchDomain + DynamicUsage,
-    D::IncomingViewingKey: DynamicUsage,
-    Output: ShieldedOutput<D, ENC_CIPHERTEXT_SIZE> + DynamicUsage,
+    D: BatchDomain + HeapUsage,
+    D::IncomingViewingKey: HeapUsage,
+    Output: ShieldedOutput<D, ENC_CIPHERTEXT_SIZE> + HeapUsage,
     T: Tasks<Batch<A, D, Output>> + DynamicUsage,
 {
     fn dynamic_usage(&self) -> usize {
