@@ -15,6 +15,7 @@
 #include "fuzzing/nu8diff/nu8diff.h"
 #include "fuzzing/nu8diff/nu8diff_testing.h"
 #include "gtest/json_test_vectors.h"
+#include "policy/policy.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
 #include "script/script.h"
@@ -547,7 +548,10 @@ TEST_F(NU8DiffAbi, Policy) {
     EXPECT_EQ(v.conventional_fee, CAmount(MARGINAL_FEE * GRACE_ACTIONS));
     EXPECT_EQ(v.unpaid_actions, GRACE_ACTIONS);
     EXPECT_EQ(v.dust_outputs, 0u);
-    ASSERT_EQ(nu8diff_policy(tx.data(), tx.size(), 10, CAmount(MARGINAL_FEE * GRACE_ACTIONS), &v), NU8DIFF_STAGE_OK);
+    // The mempool counts unpaid actions at MEMPOOL_MARGINAL_FEE, Zakura's 400 (mp-3).
+    ASSERT_EQ(nu8diff_policy(tx.data(), tx.size(), 10, CAmount(MEMPOOL_MARGINAL_FEE), &v), NU8DIFF_STAGE_OK);
+    EXPECT_EQ(v.unpaid_actions, GRACE_ACTIONS - 1);
+    ASSERT_EQ(nu8diff_policy(tx.data(), tx.size(), 10, CAmount(MEMPOOL_MARGINAL_FEE * GRACE_ACTIONS), &v), NU8DIFF_STAGE_OK);
     EXPECT_EQ(v.unpaid_actions, 0u);
 
     mtx.vout[0].nValue = 1;
@@ -560,6 +564,14 @@ TEST_F(NU8DiffAbi, Policy) {
     EXPECT_EQ(nu8diff_policy(nonstandard.data(), nonstandard.size(), 10, 0, &v), NU8DIFF_STAGE_POLICY);
     EXPECT_STREQ(v.reason, "scriptpubkey");
     EXPECT_EQ(nu8diff_policy(tx.data(), tx.size(), -1, 0, &v), NU8DIFF_STAGE_BAD_ARGUMENT);
+
+    // A standard transaction above Zakura's 320,000-byte mempool cap (mp-1).
+    CMutableTransaction big = V4Spend({COutPoint(uint256S("dd"), 0)}, {});
+    big.vout.assign(MAX_MEMPOOL_TX_SIZE / 34 + 1, CTxOut(10000, p2pkh));
+    Bytes bigTx = Serialize(CTransaction(big));
+    ASSERT_GT(bigTx.size(), MAX_MEMPOOL_TX_SIZE);
+    EXPECT_EQ(nu8diff_policy(bigTx.data(), bigTx.size(), 10, 0, &v), NU8DIFF_STAGE_POLICY);
+    EXPECT_STREQ(v.reason, "tx-size");
 }
 
 TEST_F(NU8DiffAbi, WalletBuild) {

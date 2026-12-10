@@ -1091,15 +1091,18 @@ int32_t nu8diff_policy(
         }
         v.logical_actions = parsed.GetLogicalActionCount();
         v.conventional_fee = parsed.GetConventionalFee();
-        // CTxMemPoolEntry::GetUnpaidActionCount (src/txmempool.cpp) at the given fee.
+        // CTxMemPoolEntry::GetUnpaidActionCount (src/txmempool.cpp) at the given fee, at
+        // the mempool's MEMPOOL_MARGINAL_FEE (mempool-1, mp-3).
         if (!parsed.IsCoinBase()) {
-            int64_t paid = fee / MARGINAL_FEE;
-            int64_t actions = std::max(GRACE_ACTIONS, parsed.GetLogicalActionCount());
-            v.unpaid_actions = std::max<int64_t>(0, actions - paid);
+            v.unpaid_actions = CalculateMempoolUnpaidActionCount(parsed.GetLogicalActionCount(), fee);
         }
         std::string reason;
         if (!IsStandardTx(parsed, reason, Params(), height)) {
             throw Stop{NU8DIFF_STAGE_POLICY, reason};
+        }
+        // AcceptToMemoryPool's size cap, after IsStandardTx, on every network (mp-1).
+        if (::GetSerializeSize(parsed, SER_NETWORK, PROTOCOL_VERSION) > MAX_MEMPOOL_TX_SIZE) {
+            throw Stop{NU8DIFF_STAGE_POLICY, "tx-size"};
         }
     });
 }
