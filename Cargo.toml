@@ -70,6 +70,8 @@ zcash_note_encryption = { version = "=7.0.0-alpha.5", package = "zakura-note-enc
 zcash_primitives = { version = "=7.0.0-alpha.5", package = "zakura-primitives", features = ["temporary-zcashd", "transparent-inputs"] }
 zcash_proofs = { version = "=7.0.0-alpha.5", package = "zakura-proofs", features = ["directories"] }
 zcash_protocol = { version = "=7.0.0-alpha.5", package = "zakura-protocol", features = ["local-consensus"] }
+# Common's interpreter for the legacy inputs of v7 transactions (decision D-9).
+zcash_script = { version = "=0.0.4-alpha.5", package = "zakura-zcash-script" }
 ed25519-zebra = "4"
 zeroize = "1.4.2"
 zip32 = "0.2"

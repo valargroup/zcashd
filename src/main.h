@@ -34,6 +34,7 @@
 #include "timestampindex.h"
 
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <map>
 #include <optional>
@@ -423,6 +424,17 @@ unsigned int GetLegacySigOpCount(const CTransaction& tx);
  */
 unsigned int GetP2SHSigOpCount(const CTransaction& tx, const CCoinsViewCache& mapInputs);
 
+/**
+ * Count the signature operations of the PQ inputs of a v7 transaction (ZIP 273 "Signature
+ * operation count"): for each, the PQ checks of the body that its coin commits to, or the
+ * checks that its size pays for, whichever is fewer. Zero for any other transaction.
+ *
+ * The caller must have checked that `inputs` holds every spent coin. Throws
+ * std::runtime_error if a coin's value is out of range, and rust::Error if Common cannot
+ * read the coins.
+ */
+unsigned int GetPqSigOpCount(const CTransaction& tx, const CCoinsViewCache& inputs);
+
 
 /**
  * Check whether all inputs of this transaction are valid (no double spends, scripts & sigs, amounts)
@@ -559,6 +571,20 @@ bool CheckFinalTx(const CTransaction &tx, int flags = -1);
  */
 class CScriptCheck
 {
+public:
+    /** The input that a check verifies, and the verifier that runs it. */
+    enum class Kind : uint8_t {
+        /** A legacy input of a v1 to v6 transaction, in the C++ interpreter. */
+        Legacy,
+        /**
+         * A legacy input of a v7 transaction, in Common's interpreter with fixed flags
+         * (ZIP 248; decision D-9).
+         */
+        V7Legacy,
+        /** A PQ input of a v7 transaction, by Common (ZIP 273). `nIn` is its PQ index. */
+        Pq,
+    };
+
 private:
     CScript scriptPubKey;
     CAmount amount;
@@ -571,12 +597,30 @@ private:
     // We store a pointer instead of a reference here, to allow it to be null for
     // performance reasons (enabling fast swaps in CCheckQueue::Loop).
     PrecomputedTransactionData *txdata;
+    Kind kind;
+    /**
+     * Set when a v7 check could not run: its digests were unavailable or Rust panicked.
+     * That is a local failure, not an invalid input (decision D-16).
+     */
+    bool localFailure;
+    /** If set, a local failure also sets this flag, which outlives the check queue. */
+    std::atomic<bool>* localFailureFlag;
 
 public:
-    CScriptCheck(): amount(0), ptxTo(0), nIn(0), nFlags(0), cacheStore(false), consensusBranchId(0), error(SCRIPT_ERR_UNKNOWN_ERROR) {}
+    CScriptCheck(): amount(0), ptxTo(0), nIn(0), nFlags(0), cacheStore(false), consensusBranchId(0), error(SCRIPT_ERR_UNKNOWN_ERROR), txdata(nullptr), kind(Kind::Legacy), localFailure(false), localFailureFlag(nullptr) {}
     CScriptCheck(const CCoins& txFromIn, const CTransaction& txToIn, unsigned int nInIn, unsigned int nFlagsIn, bool cacheIn, uint32_t consensusBranchIdIn, PrecomputedTransactionData* txdataIn) :
         scriptPubKey(txFromIn.vout[txToIn.vin[nInIn].prevout.n].scriptPubKey), amount(txFromIn.vout[txToIn.vin[nInIn].prevout.n].nValue),
-        ptxTo(&txToIn), nIn(nInIn), nFlags(nFlagsIn), cacheStore(cacheIn), consensusBranchId(consensusBranchIdIn), error(SCRIPT_ERR_UNKNOWN_ERROR), txdata(txdataIn) { }
+        ptxTo(&txToIn), nIn(nInIn), nFlags(nFlagsIn), cacheStore(cacheIn), consensusBranchId(consensusBranchIdIn), error(SCRIPT_ERR_UNKNOWN_ERROR), txdata(txdataIn),
+        kind(Kind::Legacy), localFailure(false), localFailureFlag(nullptr) { }
+
+    /**
+     * A check of the legacy input `nInIn` of the v7 transaction `txToIn`, which spends a
+     * coin in `txFromIn`. It reads the input's digest from `txdataIn->v7Precomputed`.
+     */
+    static CScriptCheck V7Legacy(const CCoins& txFromIn, const CTransaction& txToIn, unsigned int nInIn, PrecomputedTransactionData* txdataIn);
+
+    /** A check of the PQ input `pqIndex` of the v7 transaction `txToIn`. */
+    static CScriptCheck Pq(const CTransaction& txToIn, unsigned int pqIndex, PrecomputedTransactionData* txdataIn);
 
     bool operator()();
 
@@ -590,9 +634,15 @@ public:
         std::swap(consensusBranchId, check.consensusBranchId);
         std::swap(error, check.error);
         std::swap(txdata, check.txdata);
+        std::swap(kind, check.kind);
+        std::swap(localFailure, check.localFailure);
+        std::swap(localFailureFlag, check.localFailureFlag);
     }
 
     ScriptError GetScriptError() const { return error; }
+    Kind GetKind() const { return kind; }
+    bool IsLocalFailure() const { return localFailure; }
+    void SetLocalFailureFlag(std::atomic<bool>* flag) { localFailureFlag = flag; }
 };
 
 bool GetSpentIndex(CSpentIndexKey &key, CSpentIndexValue &value);
