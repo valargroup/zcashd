@@ -129,6 +129,9 @@ public:
 
                     examine(fs.Recipient(consensus, nHeight), match {
                         [&](const libzcash::SaplingPaymentAddress& pa) {
+                            if (consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU8)) {
+                                throw std::runtime_error("Sapling funding stream recipients are invalid from NU8 (ZIP 219)");
+                            }
                             LogPrint("pow", "%s: Adding Sapling funding stream output of value %d", __func__, amount);
                             saplingBuilder.add_recipient(
                                 {},
@@ -215,7 +218,7 @@ public:
     // Create Orchard output
     void operator()(const libzcash::OrchardRawAddress &to) const {
         if (chainparams.GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6_3)) {
-            throw std::runtime_error("Orchard shielded coinbase invalid from NU6.3; use transparent/Sapling -mineraddress or mine with Zebra");
+            throw std::runtime_error("Orchard shielded coinbase invalid from NU6.3; use a transparent -mineraddress (or a Sapling one before NU8) or mine with Zebra");
         }
 
         std::array<uint8_t, 32> saplingAnchor{};
@@ -262,6 +265,11 @@ public:
 
     // Create Sapling output
     void operator()(const libzcash::SaplingPaymentAddress &pa) const {
+        // ZIP 219: a coinbase transaction has no Sapling outputs from NU8.
+        if (chainparams.GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU8)) {
+            throw std::runtime_error("Sapling shielded coinbase invalid from NU8 (ZIP 219); use a transparent -mineraddress or mine with Zebra");
+        }
+
         std::array<uint8_t, 32> saplingAnchor{};
         auto saplingBuilder = sapling::new_builder(*chainparams.RustNetwork(), nHeight, saplingAnchor, true);
 
