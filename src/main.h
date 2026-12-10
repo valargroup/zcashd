@@ -347,6 +347,8 @@ void ThreadScriptCheck();
 bool IsInitialBlockDownload(const Consensus::Params& params);
 /** testing-only, set or reset initial block down (IBD) state, return previous */
 bool TestSetIBD(bool);
+/** Test only: sets when the peer `nodeid` started stalling block download, in microseconds. */
+void TestSetStallingSince(NodeId nodeid, int64_t nTime);
 /** Format a string that describes several potential problems detected by the core */
 std::pair<std::string, int64_t> GetWarnings(const std::string& strFor);
 /** Retrieve a transaction (from memory pool, or from disk, if possible) */
