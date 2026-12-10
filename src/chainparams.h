@@ -261,4 +261,11 @@ void UpdateRegtestNSMReissuanceHeightForTesting(std::optional<int> nHeight);
  */
 MapCheckpoints UpdateRegtestCheckpointsForTesting(const MapCheckpoints& checkpoints);
 
+/**
+ * For tests only: sets whether regtest applies the standard transaction rules
+ * (RequireStandard), and returns the previous setting, so that a test can check mempool
+ * policy as Testnet and Mainnet apply it. No node option sets this.
+ */
+bool UpdateRegtestRequireStandardForTesting(bool requireStandard);
+
 #endif // BITCOIN_CHAINPARAMS_H
