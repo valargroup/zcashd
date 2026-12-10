@@ -212,6 +212,22 @@ public:
     }
 };
 
+/** The kind and ZIP 316 revision of a unified viewing key string. */
+struct UnifiedViewingKeyInfo {
+    bool isFull;
+    uint8_t revision;
+    bool hasPqItem;
+};
+
+/**
+ * The kind and revision of `str` if Common decodes it as a unified full or incoming
+ * viewing key for the network of `keyConstants`. The wallet imports neither kind; this
+ * lets an RPC name the revision of a key that it refuses (wd-15).
+ */
+std::optional<UnifiedViewingKeyInfo> InspectUnifiedViewingKey(
+        const std::string& str,
+        const KeyConstants& keyConstants);
+
 class UnifiedFullViewingKeyBuilder;
 
 /**

@@ -3,9 +3,12 @@ use std::ffi::{CStr, CString};
 use tracing::error;
 
 use transparent::keys::AccountPubKey;
-use zcash_address::unified::{Container, Encoding, Fvk, Revision, Ufvk, Uitem};
+use zcash_address::unified::{
+    Container, Encoding, Fvk, Ivk, Revision, Ufvk, Uitem, Uivk, PQ_FORMAT_0_TYPECODE,
+};
 
 use crate::address_ffi::network_from_cstr;
+use crate::ffi_guard::guard;
 
 #[no_mangle]
 pub extern "C" fn unified_full_viewing_key_free(key: *mut Ufvk) {
@@ -97,6 +100,79 @@ pub extern "C" fn unified_full_viewing_key_parse(
         Err(e) => {
             error!("Failure reading bytes of unified full viewing key: {}", e);
             std::ptr::null_mut()
+        }
+    }
+}
+
+/// The kind and ZIP 316 revision of a unified viewing key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnifiedViewingKeyInfo {
+    is_full: bool,
+    revision: u8,
+    has_pq_item: bool,
+}
+
+/// Decodes `encoded` with Common as a UFVK, then as a UIVK, for `network`. Returns `None`
+/// if Common decodes it as neither.
+fn inspect_unified_viewing_key(
+    network: zcash_protocol::consensus::NetworkType,
+    encoded: &str,
+) -> Option<UnifiedViewingKeyInfo> {
+    let revision = |r: Revision| r.number() as u8;
+    match Ufvk::decode(encoded) {
+        // Common refuses a PQ item (typecode 0x04) in a UFVK (ZIP 316 with ZIP 273).
+        Ok((n, r, _)) if n == network => {
+            return Some(UnifiedViewingKeyInfo {
+                is_full: true,
+                revision: revision(r),
+                has_pq_item: false,
+            })
+        }
+        _ => (),
+    }
+    match Uivk::decode(encoded) {
+        Ok((n, r, ivk)) if n == network => Some(UnifiedViewingKeyInfo {
+            is_full: false,
+            revision: revision(r),
+            // Common reads a PQ item in a UIVK as an unknown item (wd-14).
+            has_pq_item: ivk.items().iter().any(|item| {
+                matches!(item, Ivk::Unknown { typecode, .. } if *typecode == PQ_FORMAT_0_TYPECODE)
+            }),
+        }),
+        _ => None,
+    }
+}
+
+/// Reports the kind and ZIP 316 revision of a unified viewing key that Common decodes
+/// for `network`, so that an RPC that refuses the key can name its revision (wd-15).
+/// `unified_full_viewing_key_parse` returns no key for a Revision 2 UFVK, and nothing in
+/// zcashd parses a UIVK.
+#[no_mangle]
+pub extern "C" fn unified_viewing_key_inspect(
+    network: *const c_char,
+    encoded: *const c_char,
+    is_full_ret: *mut bool,
+    revision_ret: *mut u8,
+    has_pq_item_ret: *mut bool,
+) -> bool {
+    let result = guard("unified_viewing_key_inspect", || {
+        let network = network_from_cstr(network)?;
+        let encoded = unsafe { CStr::from_ptr(encoded) }.to_str().ok()?;
+        inspect_unified_viewing_key(network, encoded)
+    });
+    match result {
+        Ok(Some(info)) => {
+            unsafe {
+                *is_full_ret = info.is_full;
+                *revision_ret = info.revision;
+                *has_pq_item_ret = info.has_pq_item;
+            }
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            error!("{}", e);
+            false
         }
     }
 }
@@ -223,5 +299,92 @@ pub extern "C" fn transparent_key_ovks(
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zcash_address::unified::{
+        Encoding, Fvk, Ivk, MetadataItem, Revision, Ufvk, Uitem, Uivk, PQ_FORMAT_0_TYPECODE,
+    };
+    use zcash_protocol::consensus::NetworkType;
+
+    use super::{inspect_unified_viewing_key, UnifiedViewingKeyInfo};
+
+    const P2PKH_KEY: [u8; 65] = [7; 65];
+
+    fn uivk(revision: Revision, pq: bool, expiry: bool) -> String {
+        let mut items = vec![Uitem::Data(Ivk::P2pkh(P2PKH_KEY))];
+        if revision == Revision::R0 {
+            // Revision 0 needs a shielded item; Common checks only its length.
+            items.push(Uitem::Data(Ivk::Sapling([3; 64])));
+        }
+        if pq {
+            items.push(Uitem::Data(Ivk::Unknown {
+                typecode: PQ_FORMAT_0_TYPECODE,
+                data: [&[1u8][..], &[0x11; 32][..]].concat(),
+            }));
+        }
+        if expiry {
+            items.push(Uitem::Metadata(MetadataItem::ExpiryHeight(1_000_000)));
+            items.push(Uitem::Metadata(MetadataItem::ExpiryTime(2_000_000_000)));
+        }
+        Uivk::try_from_items(revision, items)
+            .unwrap()
+            .encode(&NetworkType::Regtest)
+    }
+
+    fn ufvk(revision: Revision) -> String {
+        let mut items = vec![Uitem::Data(Fvk::P2pkh(P2PKH_KEY))];
+        if revision == Revision::R0 {
+            items.push(Uitem::Data(Fvk::Sapling([3; 128])));
+        }
+        Ufvk::try_from_items(revision, items)
+            .unwrap()
+            .encode(&NetworkType::Regtest)
+    }
+
+    fn info(is_full: bool, revision: u8, has_pq_item: bool) -> Option<UnifiedViewingKeyInfo> {
+        Some(UnifiedViewingKeyInfo {
+            is_full,
+            revision,
+            has_pq_item,
+        })
+    }
+
+    // case-215: Common names the kind and revision of every unified viewing key that
+    // z_importviewingkey refuses.
+    #[test]
+    fn names_the_revision_of_each_unified_viewing_key() {
+        let regtest = NetworkType::Regtest;
+        for (pq, expiry) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(
+                inspect_unified_viewing_key(regtest, &uivk(Revision::R2, pq, expiry)),
+                info(false, 2, pq),
+                "R2 UIVK, pq {pq}, expiry {expiry}",
+            );
+        }
+        assert_eq!(
+            inspect_unified_viewing_key(regtest, &uivk(Revision::R0, false, false)),
+            info(false, 0, false),
+        );
+        assert_eq!(
+            inspect_unified_viewing_key(regtest, &ufvk(Revision::R2)),
+            info(true, 2, false),
+        );
+        assert_eq!(
+            inspect_unified_viewing_key(regtest, &ufvk(Revision::R0)),
+            info(true, 0, false),
+        );
+    }
+
+    #[test]
+    fn refuses_other_networks_and_other_strings() {
+        let key = uivk(Revision::R2, true, false);
+        assert_eq!(inspect_unified_viewing_key(NetworkType::Test, &key), None);
+        assert_eq!(
+            inspect_unified_viewing_key(NetworkType::Regtest, "not a key"),
+            None
+        );
     }
 }
