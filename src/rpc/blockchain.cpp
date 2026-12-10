@@ -281,6 +281,7 @@ UniValue blockToJSON(const CBlock& block, const CBlockIndex* blockindex, bool tx
     valuePools.push_back(ValuePoolDesc("orchard", blockindex->nChainOrchardValue, blockindex->nOrchardValue));
     valuePools.push_back(ValuePoolDesc("ironwood", blockindex->nChainIronwoodValue, blockindex->nIronwoodValue));
     valuePools.push_back(ValuePoolDesc("lockbox", blockindex->nChainLockboxValue, blockindex->nLockboxValue));
+    valuePools.push_back(ValuePoolDesc("fdldf", blockindex->nChainFdldfValue, blockindex->nFdldfValue));
     result.pushKV("valuePools", valuePools);
 
     {
@@ -1181,6 +1182,7 @@ UniValue getblockchaininfo(const UniValue& params, bool fHelp)
     valuePools.push_back(ValuePoolDesc("orchard", tip->nChainOrchardValue, std::nullopt));
     valuePools.push_back(ValuePoolDesc("ironwood", tip->nChainIronwoodValue, std::nullopt));
     valuePools.push_back(ValuePoolDesc("lockbox", tip->nChainLockboxValue, std::nullopt));
+    valuePools.push_back(ValuePoolDesc("fdldf", tip->nChainFdldfValue, std::nullopt));
     obj.pushKV("valuePools",            valuePools);
     // ZIP 237: value removed from circulation and not yet reissued. It is not a value
     // pool and is not part of chainSupply. As in Zakura, it is omitted if unknown.

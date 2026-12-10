@@ -204,6 +204,15 @@ void SelectParams(const std::string& chain);
 std::unique_ptr<CChainParams> CreateChainParamsWithNU7ForTesting(const std::string& chain, int nu7ActivationHeight);
 
 /**
+ * Builds a separate copy of the Testnet parameters with NU8 at nu8ActivationHeight (and NU7
+ * at nu7ActivationHeight if given), deriving the ZIP 1018 funding streams as the real
+ * parameters do. There is no Mainnet counterpart: Mainnet has no NU8 height. For tests
+ * only; the global params are not affected.
+ */
+std::unique_ptr<CChainParams> CreateTestnetParamsWithNU8ForTesting(
+    int nu8ActivationHeight, std::optional<int> nu7ActivationHeight = std::nullopt);
+
+/**
  * Allows modifying the network upgrade regtest parameters.
  */
 void UpdateNetworkUpgradeParameters(Consensus::UpgradeIndex idx, int nActivationHeight);
@@ -215,16 +224,18 @@ void UpdateRegtestPow(
     bool noRetargeting);
 
 /**
- * Allows modifying the regtest funding stream parameters.
+ * Allows modifying the regtest funding stream parameters. `std::nullopt` removes the
+ * stream, so a test can restore the default.
  */
-void UpdateFundingStreamParameters(Consensus::FundingStreamIndex idx, Consensus::FundingStream fs);
+void UpdateFundingStreamParameters(Consensus::FundingStreamIndex idx, std::optional<Consensus::FundingStream> fs);
 
 /**
- * Allows modifying the regtest one-time lockbox disbursement parameters.
+ * Allows modifying the regtest one-time lockbox disbursement parameters. `std::nullopt`
+ * removes the disbursement, so a test can restore the default.
  */
 void UpdateOnetimeLockboxDisbursementParameters(
     Consensus::OnetimeLockboxDisbursementIndex idx,
-    Consensus::OnetimeLockboxDisbursement ld);
+    std::optional<Consensus::OnetimeLockboxDisbursement> ld);
 
 /**
  * Allows modifying the regtest temporary Orchard disabling soft fork.

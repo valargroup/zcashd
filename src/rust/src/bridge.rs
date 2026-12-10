@@ -459,6 +459,37 @@ pub(crate) mod ffi {
         value: i64,
     }
 
+    /// The rule of Common's `check_v7_transaction_rules` that a v7 transaction breaks, as
+    /// `Tx::check_rules` returns it. `Valid` means that every rule holds. Each other value
+    /// names one `TransactionRuleError` variant, and `Other` stands for a variant that a
+    /// later Common adds. C++ maps each value to a reject reason (`src/main.cpp`).
+    #[namespace = "v7"]
+    #[repr(u32)]
+    enum RuleCode {
+        Valid = 0,
+        CoinbaseFeeNegative = 1,
+        FeePositive = 2,
+        CoinbaseDeltaMismatch = 3,
+        UnassignedLockbox = 4,
+        CoinbaseExpiryMismatch = 5,
+        CoinbaseOrchardActions = 6,
+        CoinbaseSaplingOutputs = 7,
+        NoSpendsOrOutputs = 8,
+        OrchardBalanceNegative = 9,
+        SaplingBalanceNegative = 10,
+        NsmDeltaPositive = 11,
+        TooManyInputs = 12,
+        PqInputScriptTooLarge = 13,
+        NullPrevout = 14,
+        DuplicatePrevout = 15,
+        TransparentOutputTotalTooLarge = 16,
+        TransparentDeltaMismatch = 17,
+        NoInputs = 18,
+        NoOutputs = 19,
+        Unbalanced = 20,
+        Other = 21,
+    }
+
     /// The fields of a v7 transaction that C++ copies into `V7Data`, beyond the legacy
     /// inputs and outputs that it copies into `vin` and `vout`.
     ///
@@ -501,6 +532,7 @@ pub(crate) mod ffi {
         fn sapling_bundle(self: &Tx) -> Result<Box<SaplingBundle>>;
         fn orchard_bundle(self: &Tx) -> Result<Box<Bundle>>;
         fn ironwood_bundle(self: &Tx) -> Result<Box<Bundle>>;
+        /// Returns a `RuleCode` value.
         fn check_rules(self: &Tx) -> Result<u32>;
 
         #[cxx_name = "precompute"]
@@ -598,6 +630,7 @@ pub(crate) mod ffi {
         fn set_sapling(self: &mut V7TestBuilder, spends: usize, outputs: usize, value_balance: i64);
         fn set_orchard(self: &mut V7TestBuilder, actions: usize, value_balance: i64);
         fn set_ironwood(self: &mut V7TestBuilder, actions: usize, value_balance: i64);
+        fn set_ironwood_outputs(self: &mut V7TestBuilder, values: &[u64], recoverable: bool);
         fn set_signed_sapling_outputs(
             self: &mut V7TestBuilder,
             outputs: usize,

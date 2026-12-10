@@ -1008,14 +1008,21 @@ unsigned int GetPqSigOpCount(const CTransaction& tx, const CCoinsViewCache& inpu
  *    nHeight can become valid at a later height), we make the bans conditional on not
  *    being in Initial Block Download mode.
  * 4. The isInitBlockDownload argument is a function parameter to assist with testing.
+ * 5. `fundingStreamSubsidy` is the block subsidy that the ZIP 207 funding streams take their
+ *    shares of. Once ZIP 234 reissuance is active, the block subsidy includes the reissuance
+ *    bonus, which depends on the parent's NSM value balance (Zakura: `funding_stream_values`
+ *    over `expected_block_subsidy`). Without that subsidy, this skips the coinbase funding
+ *    stream checks at those heights, and ConnectBlock runs them. ContextualCheckTransaction
+ *    gives no subsidy.
  */
-bool ContextualCheckTransaction(
+static bool ContextualCheckTransactionWithSubsidy(
         const CTransaction& tx,
         CValidationState &state,
         const CChainParams& chainparams,
         const int nHeight,
         const bool isMined,
-        bool (*isInitBlockDownload)(const Consensus::Params&))
+        bool (*isInitBlockDownload)(const Consensus::Params&),
+        std::optional<CAmount> fundingStreamSubsidy)
 {
     const int DOS_LEVEL_BLOCK = 100;
     // DoS level set to 10 to be more forgiving.
@@ -1162,10 +1169,28 @@ bool ContextualCheckTransaction(
     // ZIP 207 consensus funding streams active at the current block height. To avoid
     // double-decrypting, we detect any shielded funding streams during the Heartwood
     // consensus check. If Canopy is not yet active, fundingStreamElements will be empty.
-    auto fundingStreamElements = consensus.GetActiveFundingStreamElements(nHeight);
+    if (!fundingStreamSubsidy.has_value() && !consensus.IsNSMReissuanceActive(nHeight)) {
+        fundingStreamSubsidy = consensus.GetBlockSubsidy(nHeight);
+    }
+    const bool checkFundingStreams = fundingStreamSubsidy.has_value();
+    auto fundingStreamElements = checkFundingStreams
+        ? consensus.GetActiveFundingStreamElements(nHeight, fundingStreamSubsidy.value())
+        : std::set<Consensus::FundingStreamElement>();
 
     // Rules that apply to Heartwood and later:
     if (heartwoodActive) {
+        // [NU8 onward] A coinbase transaction MUST NOT contain any Sapling Output
+        // descriptions (ZIP 219). This brings back the pre-Heartwood rule below, for every
+        // transaction version and for outputs of value 0; Common's
+        // `check_v7_transaction_rules` also checks it for v7 (`CoinbaseSaplingOutputs`).
+        // Zakura: `check::coinbase_has_no_sapling_outputs`.
+        if (nu8Active && tx.IsCoinBase() && tx.GetSaplingOutputsCount() > 0) {
+            return state.DoS(
+                dosLevelConstricting,
+                error("ContextualCheckTransaction(): NU8 coinbase has Sapling output descriptions"),
+                REJECT_INVALID, "bad-cb-has-output-description");
+        }
+
         if (tx.IsCoinBase()) {
             // All Sapling outputs in coinbase transactions MUST have valid note commitments
             // when recovered using a 32-byte array of zeroes as the outgoing viewing key.
@@ -1261,16 +1286,19 @@ bool ContextualCheckTransaction(
                 }
             }
 
+            // A lockbox stream pays no coinbase output. From NU8 two lockboxes can receive
+            // deposits at one height (ZIP 1018), so drop every lockbox element.
             if (nu6Active) {
-                for (auto it = fundingStreamElements.begin(); it != fundingStreamElements.end(); ++it) {
+                for (auto it = fundingStreamElements.begin(); it != fundingStreamElements.end();) {
                     if (std::holds_alternative<Consensus::Lockbox>(it->first)) {
-                        fundingStreamElements.erase(it);
-                        break;
+                        it = fundingStreamElements.erase(it);
+                    } else {
+                        ++it;
                     }
                 }
             }
 
-            if (!fundingStreamElements.empty()) {
+            if (checkFundingStreams && !fundingStreamElements.empty()) {
                 return state.DoS(100, error("ContextualCheckTransaction(): funding stream missing at height %d", nHeight),
                                  REJECT_INVALID, "cb-funding-stream-missing");
             }
@@ -1299,16 +1327,6 @@ bool ContextualCheckTransaction(
             dosLevelPotentiallyRelaxing,
             error("ContextualCheckTransaction(): v7 transactions are invalid before NU8"),
             REJECT_INVALID, "bad-tx-v7-before-nu8");
-    }
-
-    // TEMPORARY (lane pools-1 removes this): zcashd does not yet count a v7 transaction's
-    // ZIP 233 amount, so it would miscount an NSM removal. Reject these v7 transactions
-    // instead. No public network activates NU8 before pools-1 lands.
-    if (tx.IsV7() && tx.GetV7().GetShape().nsm_delta != 0) {
-        return state.DoS(
-            dosLevelPotentiallyRelaxing,
-            error("ContextualCheckTransaction(): v7 NSM removals are not supported yet"),
-            REJECT_INVALID, "bad-tx-v7-unsupported");
     }
 
     // Rules that apply to NU5 or later:
@@ -1561,7 +1579,8 @@ bool ContextualCheckTransaction(
             // As with Sapling and Orchard shielded coinbase (ZIP 213), Ironwood
             // coinbase outputs must be recoverable with the all-zeroes outgoing
             // viewing key. Recovery dispatches on the bundle's pool, so Ironwood
-            // notes are checked as V3 (ZIP 2005) note plaintexts.
+            // notes are checked as V3 (ZIP 2005) note plaintexts. This covers the
+            // Ironwood bundle of a v7 coinbase too (ZIP 219, "Changes to ZIP 213").
             if (!tx.GetIronwoodBundle().CoinbaseOutputsAreValid()) {
                 return state.DoS(
                     DOS_LEVEL_BLOCK,
@@ -1595,6 +1614,21 @@ bool ContextualCheckTransaction(
                 dosLevelPotentiallyRelaxing,
                 error("ContextualCheckTransaction(): pre-NU6.3 transaction has Ironwood actions"),
                 REJECT_INVALID, "bad-tx-has-ironwood-actions");
+        }
+    }
+
+    // Rules that apply to NU8 or later:
+    if (nu8Active) {
+        // [NU8 onward] v^SaplingPoolBalance MUST be nonnegative (ZIP 219). The Sapling pool
+        // takes no deposits: a negative valueBalanceSapling moves value into it.
+        // Withdrawals and transfers within the pool stay valid. This applies to every
+        // transaction version; Common's `check_v7_transaction_rules` also checks it for v7
+        // (`SaplingBalanceNegative`). Zakura: `check::disabled_add_to_sapling_pool`.
+        if (tx.GetValueBalanceSapling() < 0) {
+            return state.DoS(
+                dosLevelConstricting,
+                error("ContextualCheckTransaction(): NU8 transaction has negative Sapling value balance"),
+                REJECT_INVALID, "bad-tx-sapling-negative-valuebalance");
         }
     }
 
@@ -1686,6 +1720,18 @@ static bool QueueV7ShieldedAuthValidation(
         return state.Error(strprintf("ContextualCheckShieldedInputs(): %s", e.what()));
     }
     return true;
+}
+
+bool ContextualCheckTransaction(
+        const CTransaction& tx,
+        CValidationState &state,
+        const CChainParams& chainparams,
+        const int nHeight,
+        const bool isMined,
+        bool (*isInitBlockDownload)(const Consensus::Params&))
+{
+    return ContextualCheckTransactionWithSubsidy(
+        tx, state, chainparams, nHeight, isMined, isInitBlockDownload, std::nullopt);
 }
 
 bool ContextualCheckShieldedInputs(
@@ -1817,6 +1863,36 @@ static bool CheckTransactionUnguarded(const CTransaction& tx, CValidationState &
     }
 }
 
+const char* V7RuleRejectReason(v7::RuleCode code)
+{
+    switch (code) {
+    case v7::RuleCode::Valid: return "";
+    case v7::RuleCode::CoinbaseFeeNegative: return "bad-cb-v7-fee-negative";
+    case v7::RuleCode::FeePositive: return "bad-tx-v7-fee-positive";
+    case v7::RuleCode::CoinbaseDeltaMismatch: return "bad-cb-v7-delta-mismatch";
+    case v7::RuleCode::UnassignedLockbox: return "bad-cb-v7-unassigned-lockbox";
+    case v7::RuleCode::CoinbaseExpiryMismatch: return "bad-cb-v7-expiry-mismatch";
+    case v7::RuleCode::CoinbaseOrchardActions: return "bad-cb-v7-orchard-actions";
+    case v7::RuleCode::CoinbaseSaplingOutputs: return "bad-cb-v7-sapling-outputs";
+    case v7::RuleCode::NoSpendsOrOutputs: return "bad-tx-v7-flags-disable-actions";
+    case v7::RuleCode::OrchardBalanceNegative: return "bad-tx-v7-orchard-negative-valuebalance";
+    case v7::RuleCode::SaplingBalanceNegative: return "bad-tx-v7-sapling-negative-valuebalance";
+    case v7::RuleCode::NsmDeltaPositive: return "bad-tx-v7-nsm-delta-positive";
+    case v7::RuleCode::TooManyInputs: return "bad-tx-v7-too-many-inputs";
+    case v7::RuleCode::PqInputScriptTooLarge: return "bad-tx-v7-pq-script-too-large";
+    case v7::RuleCode::NullPrevout: return "bad-tx-v7-prevout-null";
+    case v7::RuleCode::DuplicatePrevout: return "bad-tx-v7-inputs-duplicate";
+    case v7::RuleCode::TransparentOutputTotalTooLarge: return "bad-tx-v7-txouttotal-toolarge";
+    case v7::RuleCode::TransparentDeltaMismatch: return "bad-tx-v7-transparent-delta-mismatch";
+    case v7::RuleCode::NoInputs: return "bad-tx-v7-no-inputs";
+    case v7::RuleCode::NoOutputs: return "bad-tx-v7-no-outputs";
+    case v7::RuleCode::Unbalanced: return "bad-tx-v7-unbalanced";
+    case v7::RuleCode::Other: break;
+    }
+    // A rule that a later Common adds.
+    return "bad-tx-v7-rule";
+}
+
 bool CheckTransaction(const CTransaction& tx, CValidationState &state,
                       ProofVerifier& verifier)
 {
@@ -1877,6 +1953,25 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
                     REJECT_INVALID, "bad-tx-version-group-id");
         }
     }
+
+    // ZIP 248, ZIP 233, ZIP 219 and ZIP 273: the rules that a v7 transaction decides by
+    // itself, as Common's `check_v7_transaction_rules` checks them (Zakura's
+    // `zip248::check_bundles_and_deltas`). Among them are the fee and NSM delta signs, the
+    // value pool deltas summing to zero, an input and an output counting PQ entries and
+    // ZIP 233 removals, no null or repeated previous output across the legacy and PQ
+    // inputs, the transparent output total, the coinbase delta and the PQ input script
+    // size. AcceptToMemoryPool checks this before it looks up coins, so an oversize PQ
+    // script is rejected, never kept as an orphan (Common #870).
+    if (tx.IsV7()) {
+        const auto code = static_cast<v7::RuleCode>(tx.GetV7().GetTx().check_rules());
+        if (code != v7::RuleCode::Valid) {
+            const char* reason = V7RuleRejectReason(code);
+            return state.DoS(100, error("CheckTransaction(): v7 transaction breaks rule %u (%s)",
+                                        static_cast<uint32_t>(code), reason),
+                             REJECT_INVALID, reason);
+        }
+    }
+
     auto orchard_bundle = tx.GetOrchardBundle();
     // The Ironwood checks in this function are mirrored from Orchard's.
     const auto& ironwood_bundle = tx.GetIronwoodBundle();
@@ -2219,12 +2314,9 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
 
     if (tx.IsCoinBase())
     {
-        // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
-        // coinbase input, and the checks below and the BIP 34 check in ContextualCheckBlock
-        // read vin[0]. No public network activates NU8 before coinbase-1 lands.
-        if (tx.IsV7())
-            return state.DoS(100, error("CheckTransaction(): v7 coinbase transactions are not supported yet"),
-                             REJECT_INVALID, "bad-cb-v7-unsupported");
+        // A v7 coinbase transaction has a coinbase bundle instead of a coinbase input
+        // (ZIP 248). Common's decoder already rejected one that spends from any pool
+        // (`BundleRuleError::CoinbaseSpends`), so it has no legacy or PQ inputs.
 
         // There should be no joinsplits in a coinbase transaction
         if (tx.vJoinSplit.size() > 0)
@@ -2262,7 +2354,9 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
             return state.DoS(100, error("CheckTransaction(): coinbase has positive Ironwood value balance"),
                              REJECT_INVALID, "bad-cb-positive-ironwood-valuebalance");
 
-        if (tx.vin[0].scriptSig.size() < 2 || tx.vin[0].scriptSig.size() > 100)
+        // A coinbase script is 2 to 100 bytes. A v7 coinbase transaction has none; its
+        // `coinbaseData` is at most 94 bytes, which Common's decoder checks.
+        if (!tx.IsV7() && (tx.vin[0].scriptSig.size() < 2 || tx.vin[0].scriptSig.size() > 100))
             return state.DoS(100, false, REJECT_INVALID, "bad-cb-length");
     }
     else
@@ -2503,7 +2597,10 @@ static bool AcceptToMemoryPoolUnguarded(
         } catch (const std::runtime_error& e) {
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-output-value-out-of-range");
         }
-        CAmount nFees = nValueIn-nValueOut;
+        // The fee of a v7 transaction is its negated fee delta, which leaves out a ZIP 233
+        // removal (ZIP 248 "ValuePoolDelta"); ContextualCheckInputs below checks that it
+        // equals the value in less the value out and the removal.
+        CAmount nFees = tx.IsV7() ? -tx.GetV7().GetShape().fee_delta : nValueIn - nValueOut;
         // nModifiedFees includes any fee deltas from PrioritiseTransaction
         CAmount nModifiedFees = nFees;
         pool.ApplyDelta(hash, nModifiedFees);
@@ -3993,6 +4090,177 @@ void ThreadScriptCheck() {
     scriptcheckqueue.Thread();
 }
 
+CAmount V7CoinbaseIssuance::CoinbaseDelta() const
+{
+    CAmount delta = blockSubsidy - nsmFeeContribution;
+    for (const auto& deposit : lockboxDeposits) {
+        delta -= deposit.second;
+    }
+    return delta;
+}
+
+V7CoinbaseIssuance GetV7CoinbaseIssuance(
+    const Consensus::Params& params, int nHeight, CAmount blockSubsidy, CAmount fees)
+{
+    // ZIP 248 Lockbox Identifier Registry: each lockbox funding stream deposits into the
+    // lockbox it names, DEFERRED_POOL (0) or FDLDF_POOL (1), as in ComputeLockboxDeltas.
+    // The streams take their shares of the block subsidy with the reissuance bonus, as in
+    // Zakura's `V7CoinbaseIssuance`.
+    std::map<uint32_t, CAmount> deposits;
+    for (const auto& [recipient, value] : params.GetActiveFundingStreamElements(nHeight, blockSubsidy)) {
+        if (const auto* lockbox = std::get_if<Consensus::Lockbox>(&recipient)) {
+            deposits[lockbox->Id()] += value;
+        }
+    }
+
+    V7CoinbaseIssuance issuance;
+    issuance.blockSubsidy = blockSubsidy;
+    for (const auto& deposit : deposits) {
+        // ZIP 248 elides a zero deposit.
+        if (deposit.second != 0) {
+            issuance.lockboxDeposits.push_back(deposit);
+        }
+    }
+    issuance.fees = fees;
+    issuance.nsmFeeContribution = fees - params.MinerFeeShare(nHeight, fees);
+    return issuance;
+}
+
+/**
+ * Whether a v7 coinbase transaction's `blockHeight`, an unsigned 32-bit field, is
+ * `nHeight`. It is never cast to int, so heights from 2^31 cannot wrap to a match.
+ */
+static bool V7CoinbaseHeightIs(const v7::V7Shape& shape, int nHeight)
+{
+    return nHeight >= 0 && shape.block_height == static_cast<uint32_t>(nHeight);
+}
+
+/**
+ * Checks a v7 coinbase transaction's coinbase bundle and value pool deltas against its
+ * block, in the order of Zakura's `v7_coinbase_is_valid`
+ * (zakura-consensus/src/block/check.rs). ZIP 248 "Cross-bundle and chain-context rules":
+ *
+ * > For a v7 coinbase transaction, its fee bundle value MUST equal this sum.
+ * > The `blockHeight` field [...] MUST equal the height of the block [...].
+ * > The `blockSubsidy` field [...] MUST equal the block subsidy for that block [...].
+ * > [mLockboxDeposits:] every entry MUST have a `lockboxId` that is assigned [...];
+ * > every entry MUST have `value` equal to LockboxDeposit(lockboxId, height) [...];
+ * > for every assigned lockbox identifier id for which LockboxDeposit(id, height) is
+ * > nonzero, an entry with `lockboxId` equal to id MUST be present.
+ * > The value of mValuePoolDeltas[CoinbaseBundleId] MUST equal the block subsidy less
+ * > the total of the lockbox deposits and NSMFeeContribution(height) [...].
+ *
+ * Comparing the whole deposit list also rejects an unassigned lockbox ID and an ID 1
+ * entry while no funding stream pays FDLDF_POOL. A v7 coinbase transaction cannot pay a
+ * ZIP 271 disbursement: ZIP 248's coinbase delta has no term for it, so the total output
+ * check then fails.
+ */
+static bool CheckV7CoinbaseBundle(
+    const CTransaction& coinbase,
+    int nHeight,
+    const V7CoinbaseIssuance& expected,
+    CValidationState& state)
+{
+    const v7::V7Shape& shape = coinbase.GetV7().GetShape();
+    // ContextualCheckBlock checks this first; it keeps this check whole for other callers.
+    if (!V7CoinbaseHeightIs(shape, nHeight)) {
+        return state.DoS(100, error("%s: v7 coinbase blockHeight %u is not the block height %d", __func__,
+                                    shape.block_height, nHeight),
+                         REJECT_INVALID, "bad-cb-v7-height-mismatch");
+    }
+    if (shape.block_subsidy != expected.blockSubsidy) {
+        return state.DoS(100, error("%s: v7 coinbase blockSubsidy %d is not the block subsidy %d at height %d", __func__,
+                                    shape.block_subsidy, expected.blockSubsidy, nHeight),
+                         REJECT_INVALID, "bad-cb-v7-subsidy-mismatch");
+    }
+    bool depositsMatch = shape.lockbox_deposits.size() == expected.lockboxDeposits.size();
+    for (size_t i = 0; depositsMatch && i < expected.lockboxDeposits.size(); i++) {
+        depositsMatch = shape.lockbox_deposits[i].lockbox_id == expected.lockboxDeposits[i].first &&
+                        shape.lockbox_deposits[i].value == expected.lockboxDeposits[i].second;
+    }
+    if (!depositsMatch) {
+        return state.DoS(100, error("%s: v7 coinbase lockbox deposits do not match the funding streams at height %d", __func__,
+                                    nHeight),
+                         REJECT_INVALID, "bad-cb-v7-lockbox-mismatch");
+    }
+    // Common's local rules tie the coinbase delta to the bundle's subsidy, deposits and fee
+    // delta, so the fee delta is checked first: a wrong fee then fails as a fee mismatch.
+    if (shape.fee_delta != expected.fees) {
+        return state.DoS(100, error("%s: v7 coinbase fee delta %d is not the block's fees %d at height %d", __func__,
+                                    shape.fee_delta, expected.fees, nHeight),
+                         REJECT_INVALID, "bad-cb-v7-fees-mismatch");
+    }
+    // ZIP 235 can make the coinbase delta negative.
+    if (shape.coinbase_delta != expected.CoinbaseDelta()) {
+        return state.DoS(100, error("%s: v7 coinbase delta %d is not %d at height %d", __func__,
+                                    shape.coinbase_delta, expected.CoinbaseDelta(), nHeight),
+                         REJECT_INVALID, "bad-cb-v7-delta-mismatch");
+    }
+    return true;
+}
+
+bool CheckCoinbaseClaim(
+    const CTransaction& coinbase,
+    int nHeight,
+    CAmount blockSubsidy,
+    CAmount fees,
+    CAmount lockboxValue,
+    const Consensus::Params& params,
+    CValidationState& state)
+{
+    if (coinbase.IsV7() &&
+        !CheckV7CoinbaseBundle(coinbase, nHeight, GetV7CoinbaseIssuance(params, nHeight, blockSubsidy, fees), state)) {
+        return false;
+    }
+
+    CAmount cbTotalOutputValue;
+    try {
+        cbTotalOutputValue = coinbase.GetValueOut();
+    } catch (const std::runtime_error& e) {
+        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+            REJECT_INVALID, "bad-cb-output-value-out-of-range");
+    }
+    cbTotalOutputValue += lockboxValue;
+    if (!MoneyRange(cbTotalOutputValue)) {
+        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+            REJECT_INVALID, "bad-cb-output-value-out-of-range");
+    }
+    // ZIP 233 adds the coinbase transaction's own `zip233_amount` to its total output
+    // value. It is the negated NSM delta of a v7 coinbase transaction, and 0 before v7,
+    // as in Zakura's `miner_fees_are_valid`. GetValueOut already counts PQ outputs.
+    if (coinbase.IsV7()) {
+        cbTotalOutputValue -= coinbase.GetV7().GetShape().nsm_delta;
+        if (!MoneyRange(cbTotalOutputValue)) {
+            return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+                REJECT_INVALID, "bad-cb-output-value-out-of-range");
+        }
+    }
+    // ZIP 235: from NU7 the coinbase claims only the miner's share of the block's fees.
+    CAmount cbTotalInputValue = blockSubsidy + params.MinerFeeShare(nHeight, fees);
+    if (!MoneyRange(cbTotalInputValue)) {
+        return state.DoS(100, error("%s: coinbase input value out of range at height %d", __func__, nHeight),
+            REJECT_INVALID, "bad-cb-input-value-out-of-range");
+    }
+    if (cbTotalOutputValue > cbTotalInputValue) {
+        return state.DoS(100,
+            error("%s: coinbase pays too much (actual=%d vs limit=%d)", __func__,
+                cbTotalOutputValue - lockboxValue, cbTotalInputValue - lockboxValue),
+                REJECT_INVALID, "bad-cb-amount");
+    } else if (
+        params.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6) &&
+        cbTotalOutputValue != cbTotalInputValue
+    ) {
+        return state.DoS(100,
+            error(
+                "%s: coinbase pays the wrong amount (actual=%d vs expected=%d; lockbox value is %d)", __func__,
+                cbTotalOutputValue - lockboxValue,
+                cbTotalInputValue - lockboxValue,
+                lockboxValue),
+            REJECT_INVALID, "bad-cb-not-exact");
+    }
+    return true;
+}
+
 static int64_t nTimeVerify = 0;
 static int64_t nTimeConnect = 0;
 static int64_t nTimeIndex = 0;
@@ -4083,6 +4351,15 @@ static std::optional<CAmount> NextNSMValueBalance(
     }
     return *parentBalance + consensusParams.GetBlockSubsidy(nHeight) - chainSupplyDelta;
 }
+
+static bool ComputeLockboxDeltas(
+    const CChainParams& chainparams,
+    int nHeight,
+    CAmount blockSubsidy,
+    const char* corruptionHint,
+    CAmount& lockboxValue,
+    CAmount& fdldfValue);
+static bool AccumulateChainPoolValues(CBlockIndex *pindex);
 
 static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, CBlockIndex* pindex,
                   CCoinsViewCache& view, const CChainParams& chainparams,
@@ -4190,6 +4467,54 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
         return true;
     }
 
+    // ZIP 237: once reissuance starts, the block subsidy also pays out part of the NSM
+    // value balance after the parent block.
+    const std::optional<CAmount> parentNSMValueBalance =
+        pindex->pprev ? pindex->pprev->nChainNSMValueBalance : std::optional<CAmount>(0);
+    CAmount additionalSubsidy = 0;
+    if (consensusParams.IsNSMReissuanceActive(pindex->nHeight)) {
+        if (!parentNSMValueBalance.has_value()) {
+            // Startup recomputes the balance from the persisted chain supply deltas.
+            return AbortNode(state,
+                strprintf("%s: the NSM value balance before height %d is unknown", __func__, pindex->nHeight),
+                _("The NSM value balance is missing. Please restart zcashd, and if this persists, restart with -reindex."));
+        }
+        if (!MoneyRange(parentNSMValueBalance.value())) {
+            return state.DoS(100, error("%s: NSM value balance out of range before height %d", __func__, pindex->nHeight),
+                REJECT_INVALID, "bad-nsm-value-balance-out-of-range");
+        }
+        additionalSubsidy = consensusParams.AdditionalBlockSubsidy(pindex->nHeight, parentNSMValueBalance.value());
+    }
+    const CAmount blockSubsidy = consensusParams.GetBlockSubsidy(pindex->nHeight) + additionalSubsidy;
+
+    // Once reissuance starts, the ZIP 207 funding streams take their shares of the block
+    // subsidy with the reissuance bonus, as in Zakura (`funding_stream_values` over
+    // `expected_block_subsidy`). ContextualCheckBlock and SetChainPoolValues ran without the
+    // parent's NSM value balance, so check the coinbase funding stream outputs and replace
+    // the lockbox deposits here.
+    if (consensusParams.IsNSMReissuanceActive(pindex->nHeight)) {
+        if (!ContextualCheckTransactionWithSubsidy(
+                block.vtx[0], state, chainparams, pindex->nHeight, true, IsInitialBlockDownload, blockSubsidy)) {
+            return false;
+        }
+        CAmount lockboxValue, fdldfValue;
+        if (!ComputeLockboxDeltas(chainparams, pindex->nHeight, blockSubsidy, "", lockboxValue, fdldfValue)) {
+            return state.DoS(100, false, REJECT_INVALID, "bad-lockbox-value-out-of-range");
+        }
+        if (lockboxValue != pindex->nLockboxValue || fdldfValue != pindex->nFdldfValue) {
+            pindex->nLockboxValue = lockboxValue;
+            pindex->nFdldfValue = fdldfValue;
+            if (!fJustCheck) {
+                setDirtyBlockIndex.insert(pindex);
+            }
+        }
+        // The chain values of this block, and of any ancestor whose deposits changed when it
+        // connected, were accumulated from the halving-subsidy deposits.
+        if (!AccumulateChainPoolValues(pindex)) {
+            return state.DoS(100, false, REJECT_INVALID, "bad-lockbox-value-out-of-range");
+        }
+    }
+
     // For range and consistency checks that are protocol-level invariants
     // ensured cryptographically (e.g. by the soundness of the proof systems and
     // the binding property of commitments), we call `error` and reject the
@@ -4201,7 +4526,7 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     // due to the impact of crashing the node.
 
     // `nChainSaplingValue`, `nChainOrchardValue`, `nChainIronwoodValue`,
-    // and `nChainLockboxValue` are
+    // `nChainLockboxValue`, and `nChainFdldfValue` are
     // always populated at this point:
     //
     // - For normal block connection via `ConnectTip`, the block index has been
@@ -4219,10 +4544,12 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     assert(pindex->nChainOrchardValue.has_value());
     assert(pindex->nChainIronwoodValue.has_value());
     assert(pindex->nChainLockboxValue.has_value());
+    assert(pindex->nChainFdldfValue.has_value());
     const CAmount sapling_supply = pindex->nChainSaplingValue.value();
     const CAmount orchard_supply = pindex->nChainOrchardValue.value();
     const CAmount ironwood_supply = pindex->nChainIronwoodValue.value();
     const CAmount lockbox_supply = pindex->nChainLockboxValue.value();
+    const CAmount fdldf_supply = pindex->nChainFdldfValue.value();
 
     // Shielded pool turnstile checks (ZIP 209)
     //
@@ -4304,6 +4631,17 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                   pindex->nChainSproutValue.has_value() ? strprintf("%d", pindex->nChainSproutValue.value()) : "nullopt",
                   sapling_supply, orchard_supply, ironwood_supply, lockbox_supply),
             REJECT_INVALID, "invalid-lockbox-disbursement-amount");
+    }
+
+    // ZIP 1018: the FDLDF lockbox balance joins the ZIP 209 pools, so it MUST be
+    // nonnegative and at most MAX_MONEY. No rule draws from it, so only a deposit total
+    // above MAX_MONEY could break this. Like the lockbox check above, it does not depend
+    // on `chainparams.ZIP209Enabled()`.
+    if (!MoneyRange(fdldf_supply)) {
+        return state.DoS(100,
+            error("%s: FDLDF lockbox value out of range at height %d (lockbox=%d, fdldf=%d)", __func__,
+                  pindex->nHeight, lockbox_supply, fdldf_supply),
+            REJECT_INVALID, "turnstile-violation-fdldf-lockbox");
     }
 
     // Do not allow blocks that contain transactions which 'overwrite' older transactions,
@@ -4418,9 +4756,10 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     // Grab the consensus branch ID for this block.
     auto consensusBranchId = CurrentEpochBranchId(pindex->nHeight, consensusParams);
 
-    // Initialize the chain supply delta to the value delta of the lockbox for the block,
-    // as previously computed using `SetChainPoolValues`.
-    CAmount chainSupplyDelta = pindex->nLockboxValue;
+    // Initialize the chain supply delta to the value delta of the lockboxes for the block,
+    // as previously computed using `SetChainPoolValues`. The FDLDF lockbox counts in the
+    // chain supply, not in the NSM value balance (ZIP 1018 "The balance").
+    CAmount chainSupplyDelta = pindex->nLockboxValue + pindex->nFdldfValue;
     if (!MoneyDeltaRange(chainSupplyDelta)) {
         return state.DoS(100, error("%s: chain supply delta out of range: %d at height %d", __func__, chainSupplyDelta, pindex->nHeight),
             REJECT_INVALID, "bad-chain-supply-delta-out-of-range");
@@ -4612,6 +4951,20 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
             if (!MoneyDeltaRange(chainSupplyDelta)) {
                 return state.DoS(100, error("%s: chain supply delta out of range: %d at height %d", __func__, chainSupplyDelta, pindex->nHeight),
                     REJECT_INVALID, "bad-chain-supply-delta-out-of-range");
+            }
+
+            // ZIP 233: the `zip233_amount` of a v7 transaction, its negated NSM delta, goes
+            // into no chain value pool, so it leaves the chain supply when the transaction
+            // is applied, and NextNSMValueBalance credits it to the NSM value balance. A
+            // coinbase transaction's amount already reduces its outputs, which the other
+            // branch adds. Zakura: `Block::nsm_value_balance_change`
+            // (zakura-chain/src/block.rs).
+            if (tx.IsV7()) {
+                chainSupplyDelta += tx.GetV7().GetShape().nsm_delta;
+                if (!MoneyDeltaRange(chainSupplyDelta)) {
+                    return state.DoS(100, error("%s: chain supply delta out of range: %d at height %d", __func__, chainSupplyDelta, pindex->nHeight),
+                        REJECT_INVALID, "bad-chain-supply-delta-out-of-range");
+                }
             }
         }
 
@@ -4847,6 +5200,7 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
             assert(MoneyRange(orchard_supply));
             assert(MoneyRange(ironwood_supply));
             assert(MoneyRange(lockbox_supply));
+            assert(MoneyRange(fdldf_supply));
 
             // `nChainTotalSupply` and `nChainTransparentValue` may be unpopulated
             // if a parent block index entry was written by a zcashd version older
@@ -4871,13 +5225,13 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                         REJECT_INVALID, "turnstile-violation-total");
                 }
 
-                static_assert(MAX_MONEY <= std::numeric_limits<CAmount>::max() / 6, "sum of six pool CAmounts must fit in CAmount");
-                const CAmount expected_total_supply = transparent_supply + sprout_supply + sapling_supply + orchard_supply + ironwood_supply + lockbox_supply;
+                static_assert(MAX_MONEY <= std::numeric_limits<CAmount>::max() / 7, "sum of seven pool CAmounts must fit in CAmount");
+                const CAmount expected_total_supply = transparent_supply + sprout_supply + sapling_supply + orchard_supply + ironwood_supply + lockbox_supply + fdldf_supply;
                 if (expected_total_supply != total_supply) {
                     return AbortNode(
                         state,
-                        strprintf("%s: chain total supply does not match sum of pool balances at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d, transparent=%d, total=%d)", __func__,
-                                  pindex->nHeight, sprout_supply, sapling_supply, orchard_supply, ironwood_supply, lockbox_supply, transparent_supply, total_supply),
+                        strprintf("%s: chain total supply does not match sum of pool balances at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d, fdldf=%d, transparent=%d, total=%d)", __func__,
+                                  pindex->nHeight, sprout_supply, sapling_supply, orchard_supply, ironwood_supply, lockbox_supply, fdldf_supply, transparent_supply, total_supply),
                         _("The chain total supply does not match the sum of the pool balances. This indicates a fatal problem with the node's pool accounting. "
                           "Please restart zcashd with -reindex."));
                 }
@@ -5010,60 +5364,10 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     int64_t nTime1 = GetTimeMicros(); nTimeConnect += nTime1 - nTimeStart;
     LogPrint("bench", "      - Connect %u transactions: %.2fms (%.3fms/tx, %.3fms/txin) [%.2fs]\n", (unsigned)block.vtx.size(), 0.001 * (nTime1 - nTimeStart), 0.001 * (nTime1 - nTimeStart) / block.vtx.size(), nInputs <= 1 ? 0 : 0.001 * (nTime1 - nTimeStart) / (nInputs-1), nTimeConnect * 0.000001);
 
-    CAmount cbTotalOutputValue;
-    try {
-        cbTotalOutputValue = block.vtx[0].GetValueOut();
-    } catch (const std::runtime_error& e) {
-        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, pindex->nHeight),
-            REJECT_INVALID, "bad-cb-output-value-out-of-range");
-    }
-    cbTotalOutputValue += pindex->nLockboxValue;
-    if (!MoneyRange(cbTotalOutputValue)) {
-        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, pindex->nHeight),
-            REJECT_INVALID, "bad-cb-output-value-out-of-range");
-    }
-    // ZIP 237: once reissuance starts, the block subsidy also pays out part of the NSM
-    // value balance after the parent block.
-    const std::optional<CAmount> parentNSMValueBalance =
-        pindex->pprev ? pindex->pprev->nChainNSMValueBalance : std::optional<CAmount>(0);
-    CAmount additionalSubsidy = 0;
-    if (consensusParams.IsNSMReissuanceActive(pindex->nHeight)) {
-        if (!parentNSMValueBalance.has_value()) {
-            // Startup recomputes the balance from the persisted chain supply deltas.
-            return AbortNode(state,
-                strprintf("%s: the NSM value balance before height %d is unknown", __func__, pindex->nHeight),
-                _("The NSM value balance is missing. Please restart zcashd, and if this persists, restart with -reindex."));
-        }
-        if (!MoneyRange(parentNSMValueBalance.value())) {
-            return state.DoS(100, error("%s: NSM value balance out of range before height %d", __func__, pindex->nHeight),
-                REJECT_INVALID, "bad-nsm-value-balance-out-of-range");
-        }
-        additionalSubsidy = consensusParams.AdditionalBlockSubsidy(pindex->nHeight, parentNSMValueBalance.value());
-    }
-    // ZIP 235: from NU7 the coinbase claims only the miner's share of the block's fees.
-    CAmount cbTotalInputValue =
-        consensusParams.GetBlockSubsidy(pindex->nHeight) + additionalSubsidy +
-        consensusParams.MinerFeeShare(pindex->nHeight, nFees);
-    if (!MoneyRange(cbTotalInputValue)) {
-        return state.DoS(100, error("%s: coinbase input value out of range at height %d", __func__, pindex->nHeight),
-            REJECT_INVALID, "bad-cb-input-value-out-of-range");
-    }
-    if (cbTotalOutputValue > cbTotalInputValue) {
-        return state.DoS(100,
-            error("%s: coinbase pays too much (actual=%d vs limit=%d)", __func__,
-                cbTotalOutputValue - pindex->nLockboxValue, cbTotalInputValue - pindex->nLockboxValue),
-                REJECT_INVALID, "bad-cb-amount");
-    } else if (
-        consensusParams.NetworkUpgradeActive(pindex->nHeight, Consensus::UPGRADE_NU6) &&
-        cbTotalOutputValue != cbTotalInputValue
-    ) {
-        return state.DoS(100,
-            error(
-                "%s: coinbase pays the wrong amount (actual=%d vs expected=%d; lockbox value is %d)", __func__,
-                cbTotalOutputValue - pindex->nLockboxValue,
-                cbTotalInputValue - pindex->nLockboxValue,
-                pindex->nLockboxValue),
-            REJECT_INVALID, "bad-cb-not-exact");
+    if (!CheckCoinbaseClaim(
+            block.vtx[0], pindex->nHeight, blockSubsidy,
+            nFees, pindex->nLockboxValue + pindex->nFdldfValue, consensusParams, state)) {
+        return false;
     }
 
     // ZIP 237: track the NSM value balance, which must never become negative.
@@ -6164,9 +6468,71 @@ static bool CheckBlockMerkleRoot(const CBlock& block, bool* mutated);
 // malformed block) or a hint telling the user to reindex (for the on-load
 // path where an overflow implies persisted-data corruption).
 //
-// On success, sets sproutValue, saplingValue, orchardValue, ironwoodValue, and lockboxValue
-// to the corresponding per-block deltas, and returns true. Returns false if
+// On success, sets lockboxValue and fdldfValue to the changes in the deferred and FDLDF
+// lockboxes at nHeight, where the funding streams take their shares of blockSubsidy, and
+// returns true. Returns false if either running sum goes out of MoneyDeltaRange.
+static bool ComputeLockboxDeltas(
+    const CChainParams& chainparams,
+    int nHeight,
+    CAmount blockSubsidy,
+    const char* corruptionHint,
+    CAmount& lockboxValue,
+    CAmount& fdldfValue)
+{
+    // Each lockbox disbursement produces a negative change to the deferred lockbox value
+    // (ZIP 271). Each lockbox funding stream produces a positive change to the value of its
+    // lockbox: the deferred lockbox (ID 0), or the FDLDF lockbox (ID 1, ZIP 1018), which no
+    // rule ever draws from.
+    lockboxValue = 0;
+    fdldfValue = 0;
+    for (auto disbursement : chainparams.GetConsensus().GetLockboxDisbursementsForHeight(nHeight)) {
+        lockboxValue -= disbursement.GetAmount();
+        if (!MoneyDeltaRange(lockboxValue)) {
+            return error("%s: lockbox value delta out of range: %d at height %d.%s", __func__,
+                lockboxValue, nHeight, corruptionHint);
+        }
+    }
+    for (auto elem : chainparams.GetConsensus().GetActiveFundingStreamElements(nHeight, blockSubsidy)) {
+        if (const auto* lockbox = std::get_if<Consensus::Lockbox>(&elem.first)) {
+            CAmount& value = lockbox->Id() == Consensus::Lockbox::FDLDF_POOL ? fdldfValue : lockboxValue;
+            value += elem.second;
+            if (!MoneyDeltaRange(value)) {
+                return error("%s: lockbox %d value delta out of range: %d at height %d.%s", __func__,
+                    lockbox->Id(), value, nHeight, corruptionHint);
+            }
+        }
+    }
+    return true;
+}
+
+// Whether the lockbox deposits at nHeight depend on the parent's NSM value balance: once
+// ZIP 234 reissuance is active, the funding streams take their shares of the block subsidy
+// with the reissuance bonus. ConnectBlock then corrects the deposits that
+// ComputePoolDeltas computed from the halving subsidy alone.
+static bool LockboxDepositsUseReissuanceBonus(const Consensus::Params& params, int nHeight)
+{
+    if (!params.IsNSMReissuanceActive(nHeight)) {
+        return false;
+    }
+    for (const auto& elem : params.GetActiveFundingStreamElements(nHeight)) {
+        if (std::holds_alternative<Consensus::Lockbox>(elem.first)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// On success, sets sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue,
+// and fdldfValue to the corresponding per-block deltas, and returns true. Returns false if
 // any running sum goes out of MoneyDeltaRange.
+//
+// The lockbox deltas take the funding streams over the halving subsidy. At heights where
+// LockboxDepositsUseReissuanceBonus holds, ConnectBlock replaces them.
+//
+// The Sapling, Orchard, and Ironwood deltas of a v7 transaction come from its bundle
+// wrappers, which carry its value pool deltas as their value balances (ZIP 248 "Chain value
+// pool balances"). Its transparent and PQ values are counted in ConnectBlock, which has
+// the spent coins.
 static bool ComputePoolDeltas(
     const CBlock& block,
     const CChainParams& chainparams,
@@ -6176,31 +6542,18 @@ static bool ComputePoolDeltas(
     CAmount& saplingValue,
     CAmount& orchardValue,
     CAmount& ironwoodValue,
-    CAmount& lockboxValue)
+    CAmount& lockboxValue,
+    CAmount& fdldfValue)
 {
     sproutValue = 0;
     saplingValue = 0;
     orchardValue = 0;
     ironwoodValue = 0;
 
-    // Each lockbox disbursement produces a negative change to the lockbox value.
-    // Each lockbox funding stream produces a positive change to the lockbox value.
-    lockboxValue = 0;
-    for (auto disbursement : chainparams.GetConsensus().GetLockboxDisbursementsForHeight(nHeight)) {
-        lockboxValue -= disbursement.GetAmount();
-        if (!MoneyDeltaRange(lockboxValue)) {
-            return error("%s: lockbox value delta out of range: %d at height %d.%s", __func__,
-                lockboxValue, nHeight, corruptionHint);
-        }
-    }
-    for (auto elem : chainparams.GetConsensus().GetActiveFundingStreamElements(nHeight)) {
-        if (std::holds_alternative<Consensus::Lockbox>(elem.first)) {
-            lockboxValue += elem.second;
-            if (!MoneyDeltaRange(lockboxValue)) {
-                return error("%s: lockbox value delta out of range: %d at height %d.%s", __func__,
-                    lockboxValue, nHeight, corruptionHint);
-            }
-        }
+    if (!ComputeLockboxDeltas(
+            chainparams, nHeight, chainparams.GetConsensus().GetBlockSubsidy(nHeight), corruptionHint,
+            lockboxValue, fdldfValue)) {
+        return false;
     }
 
     for (const auto& tx : block.vtx) {
@@ -6285,10 +6638,10 @@ static bool CheckRecomputedPoolDeltas(const CBlockIndex* pindex, const CChainPar
     // Recompute pool deltas from the block data. If an overflow is detected
     // here, it indicates persisted-deltas corruption (since the same block
     // was accepted at tip previously), so hint at reindexing.
-    CAmount sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue;
+    CAmount sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue, fdldfValue;
     if (!ComputePoolDeltas(block, chainparams, pindex->nHeight,
                            " This may indicate on-disk corruption; please restart with -reindex.",
-                           sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue)) {
+                           sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue, fdldfValue)) {
         return false;
     }
 
@@ -6312,11 +6665,17 @@ static bool CheckRecomputedPoolDeltas(const CBlockIndex* pindex, const CChainPar
             "This may indicate on-disk corruption; please restart with -reindex.", __func__,
             pindex->nHeight, chainparams.ChainSupplyCheckpointHeight());
     }
+    // Where the lockbox deposits take the reissuance bonus, the block alone does not
+    // determine them, and ConnectBlock has checked the persisted values (if it has
+    // connected the block).
+    const bool checkLockboxes =
+        !LockboxDepositsUseReissuanceBonus(chainparams.GetConsensus(), pindex->nHeight);
     return checkDelta("nSproutValue", pindex->nSproutValue.value(), sproutValue)
         && checkDelta("nSaplingValue", pindex->nSaplingValue, saplingValue)
         && checkDelta("nOrchardValue", pindex->nOrchardValue, orchardValue)
         && checkDelta("nIronwoodValue", pindex->nIronwoodValue, ironwoodValue)
-        && checkDelta("nLockboxValue", pindex->nLockboxValue, lockboxValue);
+        && (!checkLockboxes || checkDelta("nLockboxValue", pindex->nLockboxValue, lockboxValue))
+        && (!checkLockboxes || checkDelta("nFdldfValue", pindex->nFdldfValue, fdldfValue));
 }
 
 bool FallbackChainSupplyCheckpoint(CBlockIndex *pindex, const CChainParams& chainparams)
@@ -6380,13 +6739,16 @@ bool FallbackChainSupplyCheckpoint(CBlockIndex *pindex, const CChainParams& chai
                            chainparams.ChainSupplyCheckpointIronwoodValue())
         && applyCheckpoint("nChainLockboxValue",
                            pindex->nChainLockboxValue,
-                           chainparams.ChainSupplyCheckpointLockboxValue());
+                           chainparams.ChainSupplyCheckpointLockboxValue())
+        // The FDLDF lockbox starts at NU8 (ZIP 1018), after every chain supply checkpoint.
+        && applyCheckpoint("nChainFdldfValue", pindex->nChainFdldfValue, 0);
 }
 
 // Set `nChain<pool>Value` fields on `pindex` for Sprout, Sapling, Orchard,
-// Ironwood, and Lockbox pools by accumulating the per-block deltas into the parent's chain
-// totals. The per-block delta fields (`nSproutValue`, `nSaplingValue`,
-// `nOrchardValue`, `nIronwoodValue`, `nLockboxValue`) must already be populated on `pindex`.
+// Ironwood, Lockbox, and FDLDF lockbox pools by accumulating the per-block deltas into the
+// parent's chain totals. The per-block delta fields (`nSproutValue`, `nSaplingValue`,
+// `nOrchardValue`, `nIronwoodValue`, `nLockboxValue`, `nFdldfValue`) must already be
+// populated on `pindex`.
 //
 // For the genesis block (`pprev == nullptr`), the chain values are set equal
 // to the per-block deltas. We assert `nHeight == 0` to catch the mis-use where
@@ -6415,6 +6777,7 @@ static bool AccumulateChainPoolValues(CBlockIndex *pindex)
         pindex->nChainOrchardValue = pindex->nOrchardValue;
         pindex->nChainIronwoodValue = pindex->nIronwoodValue;
         pindex->nChainLockboxValue = pindex->nLockboxValue;
+        pindex->nChainFdldfValue = pindex->nFdldfValue;
         return true;
     }
 
@@ -6478,6 +6841,17 @@ static bool AccumulateChainPoolValues(CBlockIndex *pindex)
         pindex->nChainLockboxValue = std::nullopt;
     }
 
+    // FDLDF lockbox
+    if (pindex->pprev->nChainFdldfValue.has_value()) {
+        CAmount chainFdldfValue = pindex->pprev->nChainFdldfValue.value();
+        if (!MoneyRange(chainFdldfValue) || !MoneyDeltaRange(pindex->nFdldfValue)) {
+            return error("%s: FDLDF lockbox pool value out of range at height %d", __func__, pindex->nHeight);
+        }
+        pindex->nChainFdldfValue = chainFdldfValue + pindex->nFdldfValue;
+    } else {
+        pindex->nChainFdldfValue = std::nullopt;
+    }
+
     return true;
 }
 
@@ -6494,12 +6868,13 @@ bool SetChainPoolValues(
     // pindex->pprev is only permitted to be null for the genesis block
     assert (pindex->pprev || pindex->nHeight == 0);
 
-    CAmount sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue;
+    CAmount sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue, fdldfValue;
     if (!ComputePoolDeltas(block, chainparams, pindex->nHeight, "",
-                           sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue)) {
+                           sproutValue, saplingValue, orchardValue, ironwoodValue, lockboxValue, fdldfValue)) {
         return false;
     }
-    LogPrint("valuepool", "%s: Lockbox value is %d at height %d", __func__, lockboxValue, pindex->nHeight);
+    LogPrint("valuepool", "%s: Lockbox value is %d and FDLDF lockbox value is %d at height %d", __func__,
+             lockboxValue, fdldfValue, pindex->nHeight);
 
     // These values can only be computed here for the genesis block.
     // For all other blocks, we update them in ConnectBlock instead.
@@ -6532,8 +6907,10 @@ bool SetChainPoolValues(
     pindex->nOrchardValue = orchardValue;
     pindex->nIronwoodValue = ironwoodValue;
     pindex->nLockboxValue = lockboxValue;
+    pindex->nFdldfValue = fdldfValue;
     pindex->nChainIronwoodValue = std::nullopt;
     pindex->nChainLockboxValue = std::nullopt;
+    pindex->nChainFdldfValue = std::nullopt;
 
     // Accumulate per-pool chain values from pprev. This makes chain values
     // available to ConnectBlock in the TestNewBlockAtTipValidity path, where
@@ -7014,17 +7391,22 @@ static bool ContextualCheckBlockUnguarded(
     // section '6.8 Bitcoin Improvement Proposals').
     if (nHeight > 0)
     {
-        // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
-        // vin[0]; its coinbase bundle carries the block height.
+        // ZIP 248: a v7 coinbase transaction has no coinbase script. Its coinbase bundle's
+        // `blockHeight` MUST equal the block height, compared as an unsigned 32-bit value.
         if (block.vtx[0].IsV7()) {
-            return state.DoS(100, error("%s: v7 coinbase transactions are not supported yet", __func__),
-                             REJECT_INVALID, "bad-cb-v7-unsupported");
-        }
-        CScript expect = CScript() << nHeight;
-        if (block.vtx[0].vin[0].scriptSig.size() < expect.size() ||
-            !std::equal(expect.begin(), expect.end(), block.vtx[0].vin[0].scriptSig.begin())) {
-            return state.DoS(100, error("%s: block height mismatch in coinbase", __func__),
-                             REJECT_INVALID, "bad-cb-height");
+            const v7::V7Shape& shape = block.vtx[0].GetV7().GetShape();
+            if (!V7CoinbaseHeightIs(shape, nHeight)) {
+                return state.DoS(100, error("%s: v7 coinbase blockHeight %u is not the block height %d", __func__,
+                                            shape.block_height, nHeight),
+                                 REJECT_INVALID, "bad-cb-v7-height-mismatch");
+            }
+        } else {
+            CScript expect = CScript() << nHeight;
+            if (block.vtx[0].vin[0].scriptSig.size() < expect.size() ||
+                !std::equal(expect.begin(), expect.end(), block.vtx[0].vin[0].scriptSig.begin())) {
+                return state.DoS(100, error("%s: block height mismatch in coinbase", __func__),
+                                 REJECT_INVALID, "bad-cb-height");
+            }
         }
     }
 
@@ -7694,6 +8076,7 @@ bool static LoadBlockIndexDB(const CChainParams& chainparams)
                     pindex->nChainOrchardValue = std::nullopt;
                     pindex->nChainIronwoodValue = std::nullopt;
                     pindex->nChainLockboxValue = std::nullopt;
+                    pindex->nChainFdldfValue = std::nullopt;
                     mapBlocksUnlinked.insert(std::make_pair(pindex->pprev, pindex));
                 }
             } else {
