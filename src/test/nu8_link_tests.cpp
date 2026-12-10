@@ -17,7 +17,12 @@
 #include "util/time.h"
 #include "version.h"
 
+#include "script/sign.h"
+#include "script/standard.h"
+#include "test/nu8_chain_setup.h"
 #include "test/test_bitcoin.h"
+
+#include <rust/bridge.h>
 
 #include <algorithm>
 #include <memory>
@@ -283,6 +288,136 @@ struct MockTimeGuard {
 
     void Set(int64_t nTime) { FixedClock::Instance()->Set(std::chrono::seconds(nTime)); }
 };
+
+const CScript& OpTrue()
+{
+    static const CScript script = CScript() << OP_TRUE;
+    return script;
+}
+
+const CScript& P2shOpTrue()
+{
+    static const CScript script = GetScriptForDestination(CScriptID(OpTrue()));
+    return script;
+}
+
+/** Nu8ChainSetup with NU8 from height 2, a -connect that names the Zakura node, and no IBD. */
+struct Nu8LinkSetup : public Nu8ChainSetup {
+    bool previousIBD;
+
+    Nu8LinkSetup() : Nu8ChainSetup(2)
+    {
+        mapMultiArgs["-connect"] = {SIDECAR};
+        CNode::ClearBanned();
+        previousIBD = TestSetIBD(false);
+    }
+
+    ~Nu8LinkSetup()
+    {
+        TestSetIBD(previousIBD);
+        CNode::ClearBanned();
+        mapMultiArgs.erase("-connect");
+    }
+
+    /**
+     * Mines a v5 transaction that pays the coinbase output of height 1 to `outputs` equal
+     * P2SH(OP_TRUE) coins, and returns it. The tip must be at least height 100.
+     */
+    CTransaction FundOpTrueCoins(int outputs)
+    {
+        const auto& consensus = Params().GetConsensus();
+        const CTransaction& prev = coinbaseTxns.at(0);
+        const int nextHeight = chainActive.Height() + 1;
+        const uint32_t branch = CurrentEpochBranchId(nextHeight, consensus);
+
+        CMutableTransaction mtx;
+        mtx.fOverwintered = true;
+        mtx.nVersion = ZIP225_TX_VERSION;
+        mtx.nVersionGroupId = ZIP225_VERSION_GROUP_ID;
+        mtx.nConsensusBranchId = branch;
+        mtx.nExpiryHeight = 0;
+        mtx.vin.emplace_back(COutPoint(prev.GetHash(), 0));
+        // The last output takes the remainder, so the transaction pays no fee.
+        const CAmount value = prev.vout[0].nValue / outputs;
+        for (int i = 0; i < outputs; i++) {
+            mtx.vout.emplace_back(i + 1 == outputs ? prev.vout[0].nValue - value * i : value, P2shOpTrue());
+        }
+        const PrecomputedTransactionData txdata(mtx, {prev.vout[0]});
+        BOOST_REQUIRE(SignSignature(
+            keystore, prev.vout[0].scriptPubKey, mtx, txdata, 0, prev.vout[0].nValue, SIGHASH_ALL, branch));
+
+        auto tmpl = Template();
+        tmpl->block.vtx.resize(1);
+        tmpl->block.vtx.push_back(mtx);
+        unsigned int extraNonce = 0;
+        IncrementExtraNonce(tmpl.get(), chainActive.Tip(), extraNonce, consensus);
+        Solve(tmpl->block);
+        CValidationState state;
+        ProcessNewBlock(state, Params(), NULL, &tmpl->block, true, NULL);
+        BOOST_REQUIRE_MESSAGE(
+            chainActive.Tip()->GetBlockHash() == tmpl->block.GetHash(),
+            "funding block rejected: " + FormatStateMessage(state));
+        coinbaseTxns.push_back(tmpl->block.vtx[0]);
+        return CTransaction(mtx);
+    }
+
+    /** The next block with the coinbase from the block template and `txs`, solved but not processed. */
+    CBlock BlockWith(const std::vector<CTransaction>& txs)
+    {
+        auto tmpl = Template();
+        tmpl->block.vtx.resize(1);
+        tmpl->block.vtx.insert(tmpl->block.vtx.end(), txs.begin(), txs.end());
+        unsigned int extraNonce = 0;
+        IncrementExtraNonce(tmpl.get(), chainActive.Tip(), extraNonce, Params().GetConsensus());
+        Solve(tmpl->block);
+        return tmpl->block;
+    }
+};
+
+/**
+ * The bytes of a v7 transaction with the NU8 branch ID that spends the P2SH(OP_TRUE)
+ * coin `prevout` of value `value`, once for each entry of `inputs`, to one P2SH(OP_TRUE)
+ * output of value `value`.
+ */
+std::vector<uint8_t> V7Bytes(const COutPoint& prevout, CAmount value, size_t inputs = 1)
+{
+    const CScript scriptSig = CScript() << ToByteVector(OpTrue());
+    const std::vector<uint8_t> sig(scriptSig.begin(), scriptSig.end());
+    const std::vector<uint8_t> spk(P2shOpTrue().begin(), P2shOpTrue().end());
+    std::array<uint8_t, 32> hash;
+    std::copy(prevout.hash.begin(), prevout.hash.end(), hash.begin());
+
+    auto builder = v7_test::new_builder();
+    builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
+    for (size_t i = 0; i < inputs; i++) {
+        builder->add_legacy_input(hash, prevout.n, {sig.data(), sig.size()}, 0xffffffff, value);
+    }
+    builder->add_legacy_output(value, {spk.data(), spk.size()});
+    const auto bytes = builder->build();
+    return std::vector<uint8_t>(bytes.begin(), bytes.end());
+}
+
+CTransaction ParseTx(const std::vector<uint8_t>& bytes)
+{
+    CDataStream ss(
+        reinterpret_cast<const char*>(bytes.data()), reinterpret_cast<const char*>(bytes.data() + bytes.size()),
+        SER_NETWORK, PROTOCOL_VERSION);
+    CTransaction tx;
+    ss >> tx;
+    BOOST_REQUIRE(tx.IsV7());
+    return tx;
+}
+
+/** Sends `bytes` from `peer` in a `tx` message, followed by `extra` zero bytes. */
+void SendTxBytes(CNode& peer, const std::vector<uint8_t>& bytes, size_t extra = 0)
+{
+    CDataStream payload(
+        reinterpret_cast<const char*>(bytes.data()), reinterpret_cast<const char*>(bytes.data() + bytes.size()),
+        SER_NETWORK, PROTOCOL_VERSION);
+    payload.insert(payload.end(), extra, 0);
+    ReceiveRawMessage(peer, "tx", payload);
+    Process(peer);
+}
 #endif // ENABLE_MINING
 
 } // namespace
@@ -456,6 +591,73 @@ BOOST_AUTO_TEST_CASE(time_too_new_block_is_fetched_again)
     BOOST_CHECK_EQUAL(Rejects(*sidecar).size(), 2u);
     BOOST_CHECK_EQUAL(Misbehavior(*sidecar), 0);
     BOOST_CHECK(!sidecar->fDisconnect);
+}
+
+BOOST_FIXTURE_TEST_CASE(v7_rejections_never_punish_the_sidecar, Nu8LinkSetup)
+{
+    // case-143 for v7: a v7 transaction that CheckTransaction rejects with a 100-point DoS
+    // verdict never disconnects or bans the sidecar. Another peer is disconnected and banned.
+    MineTo(1);
+    auto sidecar = MakePeer(0xa0b0c001, SIDECAR);
+    auto other = MakePeer(0xa0b0c002, "other.test:18344");
+    for (auto [peer, value] : {std::make_pair(sidecar.get(), CAmount(1000)), std::make_pair(other.get(), CAmount(2000))}) {
+        SendTxBytes(*peer, V7Bytes(COutPoint(GetRandHash(), 0), value, 2));
+        const auto rejects = Rejects(*peer);
+        BOOST_REQUIRE_EQUAL(rejects.size(), 1u);
+        BOOST_CHECK_EQUAL(rejects[0].reason, "bad-txns-inputs-duplicate");
+        BOOST_CHECK_EQUAL(Misbehavior(*peer), 100);
+    }
+    BOOST_CHECK(!sidecar->fDisconnect);
+    BOOST_CHECK(!CNode::IsBanned(sidecar->addr));
+    BOOST_CHECK(other->fDisconnect);
+    BOOST_CHECK(CNode::IsBanned(other->addr));
+}
+
+BOOST_FIXTURE_TEST_CASE(v7_trailing_bytes_after_tx_and_block, Nu8LinkSetup)
+{
+    // case-142 (a), (b), (c) with v7: zcashd-compat ignores bytes after a v7 `tx` body and
+    // after a `block` whose last transaction is v7, as Zakura does. The IDs exclude them.
+    MineTo(100);
+    const CTransaction funding = FundOpTrueCoins(2);
+    auto sidecar = MakePeer(0xa0b0c001, SIDECAR);
+
+    // A v7 transaction that spends a coin nobody has becomes an orphan under its own txid.
+    for (size_t extra : {size_t(1), size_t(32)}) {
+        const auto bytes = V7Bytes(COutPoint(GetRandHash(), 0), 1000);
+        SendTxBytes(*sidecar, bytes, extra);
+        BOOST_CHECK(mapOrphanTransactions.count(ParseTx(bytes).GetHash()) == 1);
+    }
+
+    for (uint32_t n : {0u, 1u}) {
+        const size_t extra = n == 0 ? 1 : 32;
+        const CBlock block = BlockWith({ParseTx(V7Bytes(COutPoint(funding.GetHash(), n), funding.vout[n].nValue))});
+        SendBlock(*sidecar, block, extra);
+        BOOST_CHECK(chainActive.Tip()->GetBlockHash() == block.GetHash());
+    }
+    BOOST_CHECK(Rejects(*sidecar).empty());
+    BOOST_CHECK_EQUAL(Misbehavior(*sidecar), 0);
+    BOOST_CHECK(!sidecar->fDisconnect);
+    EraseOrphansFor(sidecar->GetId());
+}
+
+BOOST_FIXTURE_TEST_CASE(v7_decode_error_adds_no_score, Nu8LinkSetup)
+{
+    // F1: a v7 `tx` body that fails to decode stays a parse exception. It adds no DoS score
+    // and disconnects no peer, the sidecar or any other.
+    MineTo(1);
+    auto bytes = V7Bytes(COutPoint(GetRandHash(), 0), 1000);
+    bytes.pop_back();
+    auto sidecar = MakePeer(0xa0b0c001, SIDECAR);
+    auto other = MakePeer(0xa0b0c002, "other.test:18344");
+    for (CNode* peer : {sidecar.get(), other.get()}) {
+        SendTxBytes(*peer, bytes);
+        const auto rejects = Rejects(*peer);
+        BOOST_REQUIRE_EQUAL(rejects.size(), 1u);
+        BOOST_CHECK_EQUAL(rejects[0].code, REJECT_MALFORMED);
+        BOOST_CHECK_EQUAL(Misbehavior(*peer), 0);
+        BOOST_CHECK(!peer->fDisconnect);
+        BOOST_CHECK(!CNode::IsBanned(peer->addr));
+    }
 }
 #endif // ENABLE_MINING
 
