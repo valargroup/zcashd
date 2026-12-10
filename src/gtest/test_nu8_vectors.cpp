@@ -1456,3 +1456,75 @@ TEST_F(NU8Vectors, SaplingLayoutTable) {
         ExpectDecodes(w.Encode(), "(d)");
     }
 }
+
+// case-25 (tab:orchard-layout): Orchard and Ironwood v7 layouts.
+TEST_F(NU8Vectors, OrchardLayoutTable) {
+    const Bytes valid = ShieldedTx();
+    for (uint64_t type : {3, 4}) {
+        const std::string pool = type == 3 ? "Orchard" : "Ironwood";
+        auto flags = [&](uint8_t byte) {
+            Wire w = Wire::Decode(valid);
+            w.Get(EFFECTS, type).payload.back() = byte;
+            return w.Encode();
+        };
+        // (a) Reserved flag bits are a parse error ("invalid Orchard flags").
+        for (uint8_t bit : {0x08, 0x10, 0x80}) {
+            ExpectParseError(flags(0x03 | bit), "(a) " + pool + " bit " + std::to_string(bit), "invalid Orchard flags");
+        }
+        // (b) enableCrossAddress is a parse error in Orchard and decodes in Ironwood
+        // ([Zrej] `checks_orchard_flags_per…`, :260).
+        if (type == 3) {
+            ExpectParseError(flags(0x07), "(b) Orchard", "invalid Orchard flags");
+        } else {
+            ExpectDecodes(flags(0x07), "(b) Ironwood");
+        }
+        // (c) sizeProofsOrchard other than 2720 + 2272 n.
+        for (int change : {+1, -1}) {
+            Wire w = Wire::Decode(valid);
+            Bytes& auth = w.Get(AUTHS, type).payload;
+            Reader r(auth);
+            r.Take(32);
+            const uint64_t proofLen = r.Compact();
+            Bytes edited(auth.begin(), auth.begin() + 32);
+            PutCompact(edited, proofLen + change);
+            const size_t proofAt = 32 + CanonicalWidth(proofLen);
+            if (change > 0) {
+                edited.insert(edited.end(), auth.begin() + proofAt, auth.begin() + proofAt + proofLen);
+                edited.push_back(0x00);
+                edited.insert(edited.end(), auth.begin() + proofAt + proofLen, auth.end());
+            } else {
+                edited.insert(edited.end(), auth.begin() + proofAt, auth.begin() + proofAt + proofLen - 1);
+                edited.insert(edited.end(), auth.begin() + proofAt + proofLen, auth.end());
+            }
+            auth = edited;
+            ExpectParseError(w.Encode(), "(c) " + pool + " " + std::to_string(change));
+        }
+        // (e) An rk that is not a point, and the identity rk; (f) a cv that is not a point.
+        // Zakura's native decoder accepts a non-point rk and the spend-auth check fails;
+        // Common rejects it at decode (F1). The identity is a parse error in both.
+        const size_t action = 1; // after the one-byte nActions
+        for (const auto& [field, offset, bytes] : std::vector<std::tuple<std::string, size_t, Bytes>>{
+                 {"(e) rk not a point", 64, Bytes(32, 0xff)},
+                 {"(e) identity rk", 64, Bytes(32, 0x00)},
+                 {"(f) cv not a point", 0, Bytes(32, 0xff)},
+             }) {
+            Wire w = Wire::Decode(valid);
+            Bytes& p = w.Get(EFFECTS, type).payload;
+            std::copy(bytes.begin(), bytes.end(), p.begin() + action + offset);
+            ExpectParseError(w.Encode(), field + " " + pool);
+        }
+    }
+    // (d) A coinbase with enableSpends = 1 is rejected: Zakura's native decoder accepts
+    // it and consensus rejects it with CoinbaseSpends; Common rejects it at decode (F1).
+    {
+        Wire orchard = Wire::Decode(valid);
+        Wire w = Wire::Decode(CoinbaseTx());
+        w.Insert(EFFECTS, orchard.Get(EFFECTS, 3));
+        w.Insert(AUTHS, orchard.Get(AUTHS, 3));
+        w.Insert(DELTAS, orchard.Get(DELTAS, 3));
+        ExpectParseError(w.Encode(), "(d)", "a coinbase transaction spends from bundle type 3");
+    }
+    // (g), the bundle version of the other pool, has no v7 encoding: the decoder derives
+    // the version from the bundle type and the branch (Common
+    // `bundle_version_for_branch`).
+}
