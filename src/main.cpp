@@ -3917,6 +3917,16 @@ bool CheckCoinbaseClaim(
         return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
             REJECT_INVALID, "bad-cb-output-value-out-of-range");
     }
+    // ZIP 233 adds the coinbase transaction's own `zip233_amount` to its total output
+    // value. It is the negated NSM delta of a v7 coinbase transaction, and 0 before v7,
+    // as in Zakura's `miner_fees_are_valid`. GetValueOut already counts PQ outputs.
+    if (coinbase.IsV7()) {
+        cbTotalOutputValue -= coinbase.GetV7().GetShape().nsm_delta;
+        if (!MoneyRange(cbTotalOutputValue)) {
+            return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+                REJECT_INVALID, "bad-cb-output-value-out-of-range");
+        }
+    }
     // ZIP 235: from NU7 the coinbase claims only the miner's share of the block's fees.
     CAmount cbTotalInputValue = blockSubsidy + params.MinerFeeShare(nHeight, fees);
     if (!MoneyRange(cbTotalInputValue)) {
