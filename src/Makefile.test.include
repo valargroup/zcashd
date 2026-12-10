@@ -98,6 +98,7 @@ BITCOIN_TESTS =\
   test/nu8_link_tests.cpp \
   test/nu8_pools_tests.cpp \
   test/nu8_pq_spend.h \
+  test/nu8_rpc_tests.cpp \
   test/nu8_rules_tests.cpp \
   test/nu8_scripts_tests.cpp \
   test/nu8_upgrade_tests.cpp \

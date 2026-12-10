@@ -46,6 +46,7 @@ mod ffi_guard;
 mod history;
 mod incremental_merkle_tree;
 mod init;
+mod insight_ffi;
 mod merkle_frontier;
 mod note_encryption;
 mod orchard_bundle;
