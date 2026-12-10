@@ -44,14 +44,30 @@ static const CAmount MINIMUM_FEE = MARGINAL_FEE * GRACE_ACTIONS;
 /// <https://zips.z.cash/zip-0317#fee-calculation>.
 CAmount CalculateConventionalFee(size_t logicalActionCount);
 
+/// The bytes that ZIP 317 counts for a PQ input apart from its script: a 36-byte previous
+/// output, a 4-byte sequence number and the 2-byte `sighashInfo` of its authorizing record
+/// (ZIP 273 "Fees"; Zakura `PQ_INPUT_FIXED_SIZE`).
+static const size_t PQ_INPUT_FIXED_SIZE = 36 + 4 + 2;
+/// The bytes that ZIP 317 counts for a PQ output: its 8-byte value, format, scheme and
+/// 32-byte commitment (ZIP 273 "Fees"; Zakura `PQ_OUTPUT_BYTES`).
+static const size_t PQ_OUTPUT_SIZE = 8 + 1 + 1 + 32;
+
 /// Return the number of logical actions calculated according to
 /// <https://zips.z.cash/zip-0317#fee-calculation>.
+///
+/// `pqInputScriptSizes` holds the script length of each PQ input of a v7 transaction, and
+/// `pqOutputCount` its number of PQ outputs. ZIP 317 counts a PQ input of script length L
+/// as PQ_INPUT_FIXED_SIZE + CompactSizeLen(L) + L bytes of `tx_in_total_size`, and a PQ
+/// output as PQ_OUTPUT_SIZE bytes of `tx_out_total_size`, with no signature discount
+/// (ZIP 273 "Fees"; Zakura `zip317::conventional_actions`).
 size_t CalculateLogicalActionCount(
         const std::vector<CTxIn>& vin,
         const std::vector<CTxOut>& vout,
         unsigned int joinSplitCount,
         unsigned int saplingSpendCount,
         unsigned int saplingOutputCount,
-        unsigned int orchardActionCount);
+        unsigned int orchardActionCount,
+        const std::vector<size_t>& pqInputScriptSizes = {},
+        size_t pqOutputCount = 0);
 
 #endif // ZCASH_ZIP317_H

@@ -27,9 +27,14 @@ size_t CalculateLogicalActionCount(
         unsigned int joinSplitCount,
         unsigned int saplingSpendCount,
         unsigned int saplingOutputCount,
-        unsigned int orchardActionCount) {
-    const size_t tx_in_total_size = GetTxIOFieldSize(vin);
-    const size_t tx_out_total_size = GetTxIOFieldSize(vout);
+        unsigned int orchardActionCount,
+        const std::vector<size_t>& pqInputScriptSizes,
+        size_t pqOutputCount) {
+    size_t tx_in_total_size = GetTxIOFieldSize(vin);
+    for (size_t scriptSize : pqInputScriptSizes) {
+        tx_in_total_size += PQ_INPUT_FIXED_SIZE + GetSizeOfCompactSize(scriptSize) + scriptSize;
+    }
+    const size_t tx_out_total_size = GetTxIOFieldSize(vout) + PQ_OUTPUT_SIZE * pqOutputCount;
 
     return std::max(ceil_div(tx_in_total_size, P2PKH_STANDARD_INPUT_SIZE),
                     ceil_div(tx_out_total_size, P2PKH_STANDARD_OUTPUT_SIZE)) +

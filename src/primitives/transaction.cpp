@@ -501,6 +501,15 @@ CAmount CTransaction::GetConventionalFee() const {
 }
 
 size_t CTransaction::GetLogicalActionCount() const {
+    std::vector<size_t> pqInputScriptSizes;
+    size_t pqOutputCount = 0;
+    if (v7Data) {
+        const auto& shape = v7Data->GetShape();
+        for (const auto& input : shape.pq_inputs) {
+            pqInputScriptSizes.push_back(input.script_size);
+        }
+        pqOutputCount = shape.pq_outputs.size();
+    }
     return CalculateLogicalActionCount(
             vin,
             vout,
@@ -508,7 +517,9 @@ size_t CTransaction::GetLogicalActionCount() const {
             GetSaplingSpendsCount(),
             GetSaplingOutputsCount(),
             // Orchard and Ironwood actions share the same logical-action count.
-            orchardBundle.GetNumActions() + ironwoodBundle.GetNumActions());
+            orchardBundle.GetNumActions() + ironwoodBundle.GetNumActions(),
+            pqInputScriptSizes,
+            pqOutputCount);
 }
 
 std::string CTransaction::ToString() const
