@@ -102,7 +102,9 @@ const _: fn() = || {
     assert_send_sync::<Precomputed>();
 };
 
-/// Returns the error of an entry point that no lane has filled in yet.
+/// Returns the error of an entry point that no lane has filled in yet. Every entry point is
+/// filled in once the NU8 lanes merge, so only the panic-guard test still uses it.
+#[cfg(test)]
 fn stub<T>(entry: &'static str) -> Result<T, String> {
     guard_result(entry, || {
         Err(format!(
