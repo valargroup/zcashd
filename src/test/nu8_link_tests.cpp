@@ -279,11 +279,32 @@ size_t CountOutbound(CNode& node, const std::string& command)
     return count;
 }
 
+/** The blocks requested from `node` by its queued getdata messages, in send order. */
+std::vector<uint256> RequestedBlocks(CNode& node)
+{
+    std::vector<uint256> blocks;
+    LOCK(node.cs_vSend);
+    for (const CSerializeData& msg : node.vSendMsg) {
+        CDataStream ss(msg, SER_NETWORK, PROTOCOL_VERSION);
+        CMessageHeader hdr(Params().MessageStart());
+        ss >> hdr;
+        if (hdr.GetCommand() != "getdata") {
+            continue;
+        }
+        std::vector<CInv> invs;
+        ss >> invs;
+        for (const CInv& inv : invs) {
+            blocks.push_back(inv.hash);
+        }
+    }
+    return blocks;
+}
+
 /** How a liveness timeout left a peer: whether it was disconnected, and the requests sent. */
 struct TimeoutOutcome {
     bool disconnected;
     size_t getheaders;
-    size_t getdata;
+    std::vector<uint256> blocks;
 };
 
 /**
@@ -300,37 +321,44 @@ TimeoutOutcome HeadersTimeout(const std::string& dest)
         clock.Advance(HEADERS_RESPONSE_TIMEOUT + 1);
         SendMessages(Params().GetConsensus(), peer.get());
     }
-    return {peer->fDisconnect, CountOutbound(*peer, "getheaders"), CountOutbound(*peer, "getdata")};
+    return {peer->fDisconnect, CountOutbound(*peer, "getheaders"), RequestedBlocks(*peer)};
 }
 
 /**
- * A peer dialled as `dest` announces the header of the next block and never sends the
- * block. With `stall`, the peer is marked as stalling block download before the block
+ * A peer dialled as `dest` announces the headers of the next two blocks and never sends
+ * the blocks. With `stall`, the peer is marked as stalling block download before the block
  * download timeout; otherwise the block download timeout passes.
  */
 TimeoutOutcome BlockTimeout(const std::string& dest, bool stall)
 {
     MockTimeGuard clock;
-    const CBlock block = NextBlock();
+    const CBlock first = NextBlock();
+    CBlock second = first;
+    second.hashPrevBlock = first.GetHash();
+    second.nTime = first.nTime + 1;
+    Nu8ChainSetup::Solve(second);
     auto peer = MakePeer(0xa0b0c001, dest);
     CDataStream payload(SER_NETWORK, PROTOCOL_VERSION);
-    WriteCompactSize(payload, 1);
-    payload << block.GetBlockHeader();
-    WriteCompactSize(payload, 0);
+    WriteCompactSize(payload, 2);
+    for (const CBlock* block : {&first, static_cast<const CBlock*>(&second)}) {
+        payload << block->GetBlockHeader();
+        WriteCompactSize(payload, 0);
+    }
     ReceiveRawMessage(*peer, "headers", payload);
     Process(*peer);
-    BOOST_REQUIRE_EQUAL(CountOutbound(*peer, "getdata"), 1u);
+    BOOST_REQUIRE(RequestedBlocks(*peer) == std::vector<uint256>({first.GetHash(), second.GetHash()}));
 
     if (stall) {
         TestSetStallingSince(peer->GetId(), GetTimeMicros() - 1000000 * (BLOCK_STALLING_TIMEOUT + 1));
     } else {
-        // With nothing else in flight, `GetBlockTimeout` gives the block two target spacings.
+        // With nothing else in flight, `GetBlockTimeout` gives the first block two target
+        // spacings, and the second block more.
         clock.Advance(2 * Params().GetConsensus().PoWTargetSpacing(1) + 1);
     }
     SendMessages(Params().GetConsensus(), peer.get());
     // The re-request restarts the timers, so the next round sends nothing new.
     SendMessages(Params().GetConsensus(), peer.get());
-    return {peer->fDisconnect, CountOutbound(*peer, "getheaders"), CountOutbound(*peer, "getdata")};
+    return {peer->fDisconnect, CountOutbound(*peer, "getheaders"), RequestedBlocks(*peer)};
 }
 
 const CScript& OpTrue()
@@ -605,19 +633,22 @@ BOOST_AUTO_TEST_CASE(sidecar_survives_headers_timeout)
 BOOST_AUTO_TEST_CASE(sidecar_survives_block_download_timeout)
 {
     // After the block download timeout the sidecar peer stays connected, and zcashd-compat
-    // requests the block from it again.
+    // requests the oldest block in flight from it again. It does not re-request the newer
+    // block, which would queue a duplicate behind the one it waits for.
     const auto outcome = BlockTimeout(SIDECAR, false);
     BOOST_CHECK(!outcome.disconnected);
-    BOOST_CHECK_EQUAL(outcome.getdata, 2u);
+    BOOST_REQUIRE_EQUAL(outcome.blocks.size(), 3u);
+    BOOST_CHECK(outcome.blocks[2] == outcome.blocks[0]);
 }
 
 BOOST_AUTO_TEST_CASE(sidecar_survives_stalling)
 {
     // A sidecar peer that stalls block download stays connected, and zcashd-compat
-    // requests its blocks in flight from it again.
+    // requests the oldest block in flight from it again.
     const auto outcome = BlockTimeout(SIDECAR, true);
     BOOST_CHECK(!outcome.disconnected);
-    BOOST_CHECK_EQUAL(outcome.getdata, 2u);
+    BOOST_REQUIRE_EQUAL(outcome.blocks.size(), 3u);
+    BOOST_CHECK(outcome.blocks[2] == outcome.blocks[0]);
 }
 
 BOOST_AUTO_TEST_CASE(other_peers_are_still_dropped_on_timeouts)
@@ -631,7 +662,7 @@ BOOST_AUTO_TEST_CASE(other_peers_are_still_dropped_on_timeouts)
     for (bool stall : {false, true}) {
         const auto outcome = BlockTimeout(other, stall);
         BOOST_CHECK(outcome.disconnected);
-        BOOST_CHECK_EQUAL(outcome.getdata, 1u);
+        BOOST_CHECK_EQUAL(outcome.blocks.size(), 2u);
     }
 }
 

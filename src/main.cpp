@@ -587,8 +587,9 @@ void MarkBlockAsInFlight(NodeId nodeid, const uint256& hash, const Consensus::Pa
 }
 
 /**
- * The liveness timeouts that disconnect a peer. The sidecar peer is never disconnected for
- * one (D-11): with a single peer a reconnect gains nothing, so zcashd-compat asks again.
+ * The block-sync timeouts in SendMessages that disconnect a peer. The sidecar peer is
+ * never disconnected for one (D-11): with a single peer a reconnect gains nothing, so
+ * zcashd-compat asks again. The socket inactivity and ping timeouts in net.cpp still apply.
  */
 enum class SidecarTimeout { Headers = 1, Stall = 2, BlockDownload = 4 };
 
@@ -603,20 +604,22 @@ static void LogSidecarTimeoutOnce(const CNode* pto, CNodeState& state, SidecarTi
 }
 
 /**
- * Requests every block in flight from `pto` again, each in its own getdata, and restarts
- * their download timeouts and the stall timer. Requires cs_main.
+ * Requests the oldest block in flight from `pto` again and restarts its download timeout
+ * and the stall timer. Only that block holds up the download window, and re-requesting the
+ * others too would queue duplicates behind it. Requires cs_main.
  */
-static void ReRequestBlocksInFlight(CNode* pto, CNodeState& state, const Consensus::Params& params, int64_t nNow)
+static void ReRequestOldestBlockInFlight(CNode* pto, CNodeState& state, const Consensus::Params& params, int64_t nNow)
 {
-    const int64_t nTimeout = GetBlockTimeout(
+    state.nStallingSince = 0;
+    if (state.vBlocksInFlight.empty()) {
+        return;
+    }
+    QueuedBlock& queued = state.vBlocksInFlight.front();
+    pto->PushMessage("getdata", std::vector<CInv>{CInv(MSG_BLOCK, queued.hash)});
+    queued.nTime = nNow;
+    queued.nTimeDisconnect = GetBlockTimeout(
         nNow, nQueuedValidatedHeaders - state.nBlocksInFlightValidHeaders, params,
         pindexBestHeader != NULL ? pindexBestHeader->nHeight : chainActive.Height());
-    for (QueuedBlock& queued : state.vBlocksInFlight) {
-        pto->PushMessage("getdata", std::vector<CInv>{CInv(MSG_BLOCK, queued.hash)});
-        queued.nTime = nNow;
-        queued.nTimeDisconnect = nTimeout;
-    }
-    state.nStallingSince = 0;
 }
 
 /** Check whether the last unknown block a peer advertized is not yet known. */
@@ -10236,7 +10239,7 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
             // should only happen during initial block download.
             if (pto->fSidecarPeer) {
                 LogSidecarTimeoutOnce(pto, state, SidecarTimeout::Stall, "is stalling block download");
-                ReRequestBlocksInFlight(pto, state, params, nNow);
+                ReRequestOldestBlockInFlight(pto, state, params, nNow);
             } else {
                 LogPrintf("Peer=%d is stalling block download, disconnecting\n", pto->id);
                 pto->fDisconnect = true;
@@ -10263,7 +10266,7 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
                 if (pto->fSidecarPeer) {
                     LogSidecarTimeoutOnce(pto, state, SidecarTimeout::BlockDownload,
                                           strprintf("timed out downloading block %s", queuedBlock.hash.ToString()));
-                    ReRequestBlocksInFlight(pto, state, params, nNow);
+                    ReRequestOldestBlockInFlight(pto, state, params, nNow);
                 } else {
                     LogPrintf("Timeout downloading block %s from peer=%d, disconnecting\n", queuedBlock.hash.ToString(), pto->id);
                     pto->fDisconnect = true;
