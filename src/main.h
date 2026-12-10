@@ -627,6 +627,24 @@ bool ContextualCheckBlock(const CBlock& block, CValidationState& state,
                           bool fCheckTransactions);
 
 /**
+ * Checks that the coinbase transaction of the block at `nHeight` claims what the block
+ * issues: its total output value plus the lockbox change must equal `blockSubsidy` plus
+ * the miner's ZIP 235 share of `fees` from NU6, and must not exceed it before NU6.
+ *
+ * `blockSubsidy` includes the ZIP 237 reissuance bonus, `fees` is the total fee of the
+ * block's other transactions, and `lockboxValue` is the block's net change to the lockbox:
+ * the funding stream deposits less any ZIP 271 disbursement.
+ */
+bool CheckCoinbaseClaim(
+    const CTransaction& coinbase,
+    int nHeight,
+    CAmount blockSubsidy,
+    CAmount fees,
+    CAmount lockboxValue,
+    const Consensus::Params& params,
+    CValidationState& state);
+
+/**
  * How a given block should be checked.
  *
  * - `CheckAs::Block` applies all relevant block checks.

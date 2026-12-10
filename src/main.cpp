@@ -3782,6 +3782,53 @@ void ThreadScriptCheck() {
     scriptcheckqueue.Thread();
 }
 
+bool CheckCoinbaseClaim(
+    const CTransaction& coinbase,
+    int nHeight,
+    CAmount blockSubsidy,
+    CAmount fees,
+    CAmount lockboxValue,
+    const Consensus::Params& params,
+    CValidationState& state)
+{
+    CAmount cbTotalOutputValue;
+    try {
+        cbTotalOutputValue = coinbase.GetValueOut();
+    } catch (const std::runtime_error& e) {
+        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+            REJECT_INVALID, "bad-cb-output-value-out-of-range");
+    }
+    cbTotalOutputValue += lockboxValue;
+    if (!MoneyRange(cbTotalOutputValue)) {
+        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+            REJECT_INVALID, "bad-cb-output-value-out-of-range");
+    }
+    // ZIP 235: from NU7 the coinbase claims only the miner's share of the block's fees.
+    CAmount cbTotalInputValue = blockSubsidy + params.MinerFeeShare(nHeight, fees);
+    if (!MoneyRange(cbTotalInputValue)) {
+        return state.DoS(100, error("%s: coinbase input value out of range at height %d", __func__, nHeight),
+            REJECT_INVALID, "bad-cb-input-value-out-of-range");
+    }
+    if (cbTotalOutputValue > cbTotalInputValue) {
+        return state.DoS(100,
+            error("%s: coinbase pays too much (actual=%d vs limit=%d)", __func__,
+                cbTotalOutputValue - lockboxValue, cbTotalInputValue - lockboxValue),
+                REJECT_INVALID, "bad-cb-amount");
+    } else if (
+        params.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6) &&
+        cbTotalOutputValue != cbTotalInputValue
+    ) {
+        return state.DoS(100,
+            error(
+                "%s: coinbase pays the wrong amount (actual=%d vs expected=%d; lockbox value is %d)", __func__,
+                cbTotalOutputValue - lockboxValue,
+                cbTotalInputValue - lockboxValue,
+                lockboxValue),
+            REJECT_INVALID, "bad-cb-not-exact");
+    }
+    return true;
+}
+
 static int64_t nTimeVerify = 0;
 static int64_t nTimeConnect = 0;
 static int64_t nTimeIndex = 0;
@@ -4778,18 +4825,6 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     int64_t nTime1 = GetTimeMicros(); nTimeConnect += nTime1 - nTimeStart;
     LogPrint("bench", "      - Connect %u transactions: %.2fms (%.3fms/tx, %.3fms/txin) [%.2fs]\n", (unsigned)block.vtx.size(), 0.001 * (nTime1 - nTimeStart), 0.001 * (nTime1 - nTimeStart) / block.vtx.size(), nInputs <= 1 ? 0 : 0.001 * (nTime1 - nTimeStart) / (nInputs-1), nTimeConnect * 0.000001);
 
-    CAmount cbTotalOutputValue;
-    try {
-        cbTotalOutputValue = block.vtx[0].GetValueOut();
-    } catch (const std::runtime_error& e) {
-        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, pindex->nHeight),
-            REJECT_INVALID, "bad-cb-output-value-out-of-range");
-    }
-    cbTotalOutputValue += pindex->nLockboxValue;
-    if (!MoneyRange(cbTotalOutputValue)) {
-        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, pindex->nHeight),
-            REJECT_INVALID, "bad-cb-output-value-out-of-range");
-    }
     // ZIP 237: once reissuance starts, the block subsidy also pays out part of the NSM
     // value balance after the parent block.
     const std::optional<CAmount> parentNSMValueBalance =
@@ -4808,30 +4843,11 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
         }
         additionalSubsidy = consensusParams.AdditionalBlockSubsidy(pindex->nHeight, parentNSMValueBalance.value());
     }
-    // ZIP 235: from NU7 the coinbase claims only the miner's share of the block's fees.
-    CAmount cbTotalInputValue =
-        consensusParams.GetBlockSubsidy(pindex->nHeight) + additionalSubsidy +
-        consensusParams.MinerFeeShare(pindex->nHeight, nFees);
-    if (!MoneyRange(cbTotalInputValue)) {
-        return state.DoS(100, error("%s: coinbase input value out of range at height %d", __func__, pindex->nHeight),
-            REJECT_INVALID, "bad-cb-input-value-out-of-range");
-    }
-    if (cbTotalOutputValue > cbTotalInputValue) {
-        return state.DoS(100,
-            error("%s: coinbase pays too much (actual=%d vs limit=%d)", __func__,
-                cbTotalOutputValue - pindex->nLockboxValue, cbTotalInputValue - pindex->nLockboxValue),
-                REJECT_INVALID, "bad-cb-amount");
-    } else if (
-        consensusParams.NetworkUpgradeActive(pindex->nHeight, Consensus::UPGRADE_NU6) &&
-        cbTotalOutputValue != cbTotalInputValue
-    ) {
-        return state.DoS(100,
-            error(
-                "%s: coinbase pays the wrong amount (actual=%d vs expected=%d; lockbox value is %d)", __func__,
-                cbTotalOutputValue - pindex->nLockboxValue,
-                cbTotalInputValue - pindex->nLockboxValue,
-                pindex->nLockboxValue),
-            REJECT_INVALID, "bad-cb-not-exact");
+    if (!CheckCoinbaseClaim(
+            block.vtx[0], pindex->nHeight,
+            consensusParams.GetBlockSubsidy(pindex->nHeight) + additionalSubsidy,
+            nFees, pindex->nLockboxValue, consensusParams, state)) {
+        return false;
     }
 
     // ZIP 237: track the NSM value balance, which must never become negative.
