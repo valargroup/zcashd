@@ -97,25 +97,36 @@ struct NetworkUpgrade {
 };
 
 /**
- * Type for the development funding lockbox(es). At present there is only one; this is
- * not implemented as a singleton because it needs to be copyable so long as the
- * `FundingStream` type is so.
+ * A development funding lockbox that a funding stream pays into, named by its ZIP 248
+ * `lockboxId` (ZIP 248 "Lockbox Identifier Registry"). A lockbox stream pays no coinbase
+ * output; its value goes into the lockbox's own chain value pool.
  */
 class Lockbox
 {
 public:
-    Lockbox() {}
+    /** DEFERRED_POOL (ZIP 2001), which ZIP 271 disburses from. */
+    static constexpr uint32_t DEFERRED_POOL = 0;
+    /** FDLDF_POOL, the Future Dev and Legal Defense Fund lockbox (ZIP 1018). */
+    static constexpr uint32_t FDLDF_POOL = 1;
 
-    // At present there is only a single lockbox.
+    Lockbox() : id(DEFERRED_POOL) {}
+    explicit Lockbox(uint32_t id) : id(id) {}
+
+    /** The ZIP 248 `lockboxId`. */
+    uint32_t Id() const { return id; }
+
     friend bool operator==(const Lockbox& lhs, const Lockbox& rhs)
     {
-        return true;
+        return lhs.id == rhs.id;
     }
 
     friend bool operator<(const Lockbox& lhs, const Lockbox& rhs)
     {
-        return false;
+        return lhs.id < rhs.id;
     }
+
+private:
+    uint32_t id;
 };
 
 typedef std::variant<libzcash::SaplingPaymentAddress, CScript, Lockbox> FundingStreamRecipient;
@@ -516,7 +527,8 @@ struct Params {
         const KeyConstants& keyConstants,
         FundingStreamIndex idx,
         int startHeight,
-        int endHeight);
+        int endHeight,
+        uint32_t lockboxId = Lockbox::DEFERRED_POOL);
 
     std::optional<OnetimeLockboxDisbursement> vOnetimeLockboxDisbursements[MAX_ONETIME_LOCKBOX_DISBURSEMENTS];
 

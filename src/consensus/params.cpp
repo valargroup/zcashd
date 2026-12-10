@@ -322,7 +322,11 @@ namespace Consensus {
         std::vector<FundingStreamRecipient> recipients;
         for (const auto& strAddr : strAddresses) {
             if (allowDeferredPool && strAddr == "DEFERRED_POOL") {
-                recipients.push_back(Lockbox());
+                recipients.push_back(Lockbox(Lockbox::DEFERRED_POOL));
+                continue;
+            }
+            if (allowDeferredPool && strAddr == "FDLDF_POOL") {
+                recipients.push_back(Lockbox(Lockbox::FDLDF_POOL));
                 continue;
             }
 
@@ -402,10 +406,11 @@ namespace Consensus {
         const KeyConstants& keyConstants,
         FundingStreamIndex idx,
         int startHeight,
-        int endHeight)
+        int endHeight,
+        uint32_t lockboxId)
     {
         auto intervalCount = FundingPeriodIndex(startHeight, endHeight - 1) + 1;
-        std::vector<FundingStreamRecipient> recipients(intervalCount, Lockbox());
+        std::vector<FundingStreamRecipient> recipients(intervalCount, Lockbox(lockboxId));
         auto validationResult = FundingStream::ValidateFundingStream(
                 *this,
                 startHeight,

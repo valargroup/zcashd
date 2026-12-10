@@ -1256,11 +1256,14 @@ bool ContextualCheckTransaction(
                 }
             }
 
+            // A lockbox stream pays no coinbase output. From NU8 two lockboxes can receive
+            // deposits at one height (ZIP 1018), so drop every lockbox element.
             if (nu6Active) {
-                for (auto it = fundingStreamElements.begin(); it != fundingStreamElements.end(); ++it) {
+                for (auto it = fundingStreamElements.begin(); it != fundingStreamElements.end();) {
                     if (std::holds_alternative<Consensus::Lockbox>(it->first)) {
-                        fundingStreamElements.erase(it);
-                        break;
+                        it = fundingStreamElements.erase(it);
+                    } else {
+                        ++it;
                     }
                 }
             }
@@ -3870,14 +3873,12 @@ CAmount V7CoinbaseIssuance::CoinbaseDelta() const
 V7CoinbaseIssuance GetV7CoinbaseIssuance(
     const Consensus::Params& params, int nHeight, CAmount blockSubsidy, CAmount fees)
 {
-    // ZIP 248 Lockbox Identifier Registry: DEFERRED_POOL is lockbox 0. zcashd has one
-    // lockbox, so every lockbox funding stream deposits into it, as in ComputePoolDeltas.
-    // No stream pays FDLDF_POOL (lockbox 1) before pools-1 adds it.
-    static constexpr uint32_t DEFERRED_POOL = 0;
+    // ZIP 248 Lockbox Identifier Registry: each lockbox funding stream deposits into the
+    // lockbox it names, DEFERRED_POOL (0) or FDLDF_POOL (1), as in ComputePoolDeltas.
     std::map<uint32_t, CAmount> deposits;
     for (const auto& [recipient, value] : params.GetActiveFundingStreamElements(nHeight)) {
-        if (std::holds_alternative<Consensus::Lockbox>(recipient)) {
-            deposits[DEFERRED_POOL] += value;
+        if (const auto* lockbox = std::get_if<Consensus::Lockbox>(&recipient)) {
+            deposits[lockbox->Id()] += value;
         }
     }
 
