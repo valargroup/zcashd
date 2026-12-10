@@ -512,6 +512,46 @@ pub(crate) mod ffi {
         lockbox_deposits: Vec<LockboxDeposit>,
     }
 
+    /// One `mValuePoolDeltas` entry of a v7 transaction: a bundle's nonzero change to the
+    /// transparent transaction value pool.
+    #[namespace = "v7"]
+    struct ValuePoolDeltaEntry {
+        bundle_type: u32,
+        bundle_variant: u32,
+        value: i64,
+    }
+
+    /// One signal of a miner's poll response in a v7 coinbase bundle.
+    #[namespace = "v7"]
+    struct MinerSignal {
+        signal_code: u8,
+        level_of_support: u8,
+    }
+
+    /// The `scriptSig` of one PQ input.
+    #[namespace = "v7"]
+    struct PqInputScript {
+        script: Vec<u8>,
+    }
+
+    /// The fields of a v7 transaction that the verbose transaction RPCs show beyond
+    /// `V7Shape`, as Zakura shows them (zakura #2921, #2814, #2910).
+    ///
+    /// `pq_input_scripts` and `pq_output_parameter_sets` follow the order of
+    /// `V7Shape::pq_inputs` and `V7Shape::pq_outputs`. `value_pool_deltas` holds the
+    /// `mValuePoolDeltas` entries in encoding order. The coinbase fields are empty for a
+    /// transaction that is not a coinbase, and `poll_digest` is zero without a poll.
+    #[namespace = "v7"]
+    struct V7RpcFields {
+        pq_input_scripts: Vec<PqInputScript>,
+        pq_output_parameter_sets: Vec<String>,
+        value_pool_deltas: Vec<ValuePoolDeltaEntry>,
+        coinbase_data: Vec<u8>,
+        has_miner_poll: bool,
+        poll_digest: [u8; 16],
+        miner_signals: Vec<MinerSignal>,
+    }
+
     // The v7 transaction surface, implemented in `v7_ffi.rs`. Each function is a stub
     // that returns an error until its owning lane fills it in.
     #[namespace = "v7"]
@@ -524,6 +564,7 @@ pub(crate) mod ffi {
         fn write(self: &Tx, stream: &mut CppStream<'_>) -> Result<()>;
         fn box_clone(self: &Tx) -> Result<Box<Tx>>;
         fn shape(self: &Tx) -> Result<V7Shape>;
+        fn rpc_fields(self: &Tx) -> Result<V7RpcFields>;
         fn legacy_transparent(self: &Tx) -> Result<Vec<u8>>;
         fn sapling_bundle(self: &Tx) -> Result<Box<SaplingBundle>>;
         fn orchard_bundle(self: &Tx) -> Result<Box<Bundle>>;
