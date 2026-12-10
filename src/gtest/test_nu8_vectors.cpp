@@ -1172,3 +1172,31 @@ TEST_F(NU8Vectors, TrailingTable) {
     CBlock parsed;
     EXPECT_THROW(damaged >> parsed, std::ios_base::failure) << "(b)";
 }
+
+// case-20 (tab:bundle-len): nBundleDataLen (a) one past the bytes that follow and (b) one
+// short of the payload are parse errors. (c) 2,097,152 and 2,097,153 with nothing after
+// them fail without allocating either length ([Zcodec]:238-249; Common `PayloadTooLong`,
+// envelope.rs:341). MAX_COMPACT_SIZE + 1 is not a compactSize at all.
+TEST_F(NU8Vectors, BundleLenTable) {
+    const Bytes valid = PqTx();
+    const size_t nAuths = Wire::Decode(valid).maps[AUTHS].size();
+    for (int map : {EFFECTS, AUTHS}) {
+        for (size_t i = 0; i < Wire::Decode(valid).maps[map].size(); i++) {
+            for (int change : {+1, -1}) {
+                Wire w = Wire::Decode(valid);
+                auto& e = w.maps[map][i];
+                e.declaredLen = e.payload.size() + change;
+                ExpectParseError(w.Encode(), "(a/b) map " + std::to_string(map) + " entry " +
+                    std::to_string(i) + " " + std::to_string(change));
+            }
+        }
+    }
+    for (uint64_t len : {uint64_t(2097152), uint64_t(2097153), MAX_COMPACT_SIZE, MAX_COMPACT_SIZE + 1}) {
+        Wire w = Wire::Decode(valid);
+        auto& e = w.maps[AUTHS][nAuths - 1];
+        e.declaredLen = len;
+        Bytes bytes = w.Encode();
+        bytes.resize(bytes.size() - e.payload.size());
+        ExpectParseError(bytes, "(c) " + std::to_string(len));
+    }
+}
