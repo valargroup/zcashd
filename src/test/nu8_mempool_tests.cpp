@@ -774,11 +774,12 @@ BOOST_AUTO_TEST_CASE(standard_sigops_count_pq_checks)
 }
 
 // case-148 (nu8-186, nu8-334): a package holds at most three transactions, counting
-// parents, children and siblings. A legacy input cannot spend an unmined PQ output, and a
-// child leaves the mempool with its parent.
+// parents, children, siblings and the other parents of a child (Zakura's dependency
+// group). A legacy input cannot spend an unmined PQ output, and a child leaves the mempool
+// with its parent.
 BOOST_AUTO_TEST_CASE(package_limit_of_three)
 {
-    Fund(4);
+    Fund(5);
     MineEmptyTo(NU8_HEIGHT);
     const Seed seedA = KeySeed(61), seedB = KeySeed(62), seedC = KeySeed(63);
     const CScript bodyA = SingleKeyBody(KeyOf(seedA));
@@ -809,6 +810,23 @@ BOOST_AUTO_TEST_CASE(package_limit_of_three)
     BOOST_CHECK_EQUAL(Submit(children[0].tx).value_or("accepted"), "accepted");
     BOOST_CHECK_EQUAL(Submit(children[1].tx).value_or("accepted"), "accepted");
     BOOST_CHECK_EQUAL(Submit(children[2].tx).value_or("accepted"), "too-long-mempool-chain");
+
+    // A child of two parents joins their packages: a second child of one parent would make
+    // a package of four, though it has one ancestor and that parent two descendants.
+    const Spend a = PayToPqSpend(FundInput(3), {bodyA, bodyA}, value);
+    const Spend b = PayToPqSpend(FundInput(4), {bodyA}, value);
+    BOOST_REQUIRE_EQUAL(Submit(a.tx).value_or("accepted"), "accepted");
+    BOOST_REQUIRE_EQUAL(Submit(b.tx).value_or("accepted"), "accepted");
+    Spend both;
+    both.pq = {PqChild(a, 0, value, bodyA), PqChild(b, 0, value, bodyA)};
+    both.outputs = {LegacyOutput(2 * value - 2 * FEE, P2shOpTrue())};
+    both.fee = 2 * FEE;
+    both.Build();
+    both.SignSingleKey(0, seedA);
+    both.SignSingleKey(1, seedA);
+    BOOST_CHECK_EQUAL(Submit(both.tx).value_or("accepted"), "accepted");
+    const Spend cousin = SignedPqSpend(PqChild(a, 1, value, bodyA), seedA, {LegacyOutput(value - FEE, P2shOpTrue())}, FEE);
+    BOOST_CHECK_EQUAL(Submit(cousin.tx).value_or("accepted"), "too-long-mempool-chain");
 
     // A child leaves with its parent: a block spends the parent's funding coin elsewhere.
     Spend conflict;
