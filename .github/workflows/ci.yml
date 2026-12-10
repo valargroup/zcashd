@@ -457,12 +457,15 @@ jobs:
             https://github.com/zakura-core/zakura/releases/download/v1.9.0-rc2/zakurad-v1.9.0-rc2-linux-x86_64.tar.gz
           curl --fail --location --retry 3 --max-time 180 -o previous-zcashd \
             https://github.com/valargroup/zcashd/releases/download/v1.3.1/zcashd-zebra-compat-v1.3.1-linux-x86_64
+          curl --fail --location --retry 3 --max-time 180 -o release-zcashd \
+            https://github.com/valargroup/zcashd/releases/download/v1.3.6/zcashd-zakura-compat-v1.3.6-linux-x86_64
           sha256sum --check <<'SUMS'
           74b4fb9a4aab7aa51ac5fd3a1c44616b8b6e7843a372b152ce537c14b7bfadca  zakura.tar.gz
           a7deec605c7e531dc1d1d5e3cdfd15587977a464004b10ac7c9647389a1bdb6b  previous-zcashd
+          45ed2664c07128eec3377317c7208bd065151cb7ca5613837eda2cbb28681633  release-zcashd
           SUMS
           tar -xzf zakura.tar.gz ./bin/zakurad
-          chmod +x previous-zcashd
+          chmod +x previous-zcashd release-zcashd
       - name: Shield rewards, restore the wallet, and confirm pool payouts
         timeout-minutes: 30
         run: |
@@ -480,9 +483,19 @@ jobs:
         run: |
           python3 qa/rpc-tests/wallet_nu8_sends.py \
             --zcashd ./src/zcashd --workdir "$RUNNER_TEMP/nu8-sends"
+      - name: Test the RPC compatibility comparer
+        run: python3 qa/zcash/rpc-compat/test_rpc_compat.py
+      # No Zakura release has NU8, so both runs stay on NU7 past the NU8 height. See
+      # qa/zcash/rpc-compat/README.md for the local run with NU8 and PQ transactions.
+      - name: Compare RPC responses with the v1.3.6 release
+        timeout-minutes: 20
+        run: |
+          ./qa/zcash/rpc-compat/run.sh --baseline "$RUNNER_TEMP/release-zcashd" \
+            --zcashd ./src/zcashd --zakurad "$RUNNER_TEMP/bin/zakurad" --workdir "$RUNNER_TEMP/rpc-compat"
       - name: Show regtest diagnostics on failure
         if: failure()
         run: |
+          tail -n 60 "$RUNNER_TEMP"/rpc-compat/{baseline,candidate}/{wallet.log,wallet/regtest/debug.log,zakura.log} || true
           tail -n 60 "$RUNNER_TEMP"/payouts/{wallet.log,wallet/regtest/debug.log,zakura.log} || true
           tail -n 60 "$RUNNER_TEMP"/birthday-restart/{wallet.log,wallet/regtest/debug.log,funder.log,zakura.log} || true
           tail -n 60 "$RUNNER_TEMP"/nu8-sends/{wallet.log,wallet/regtest/debug.log} || true
