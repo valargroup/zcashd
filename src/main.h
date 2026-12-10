@@ -643,6 +643,13 @@ bool GetAddressIndex(const uint160& addressHash, int type,
         int start = 0, int end = 0);
 bool GetAddressUnspent(const uint160& addressHash, int type,
         std::vector<CAddressUnspentDbEntry>& unspentOutputs);
+/** Reads the PQ address index rows of a PQ lookup key (nu8-338). */
+bool GetPqAddressIndex(const CPqLookupKey& key,
+        std::vector<CPqAddressIndexDbEntry>& addressIndex,
+        int start = 0, int end = 0);
+/** Reads the unspent PQ coins of a PQ lookup key (nu8-338). */
+bool GetPqAddressUnspent(const CPqLookupKey& key,
+        std::vector<CPqAddressUnspentDbEntry>& unspentOutputs);
 bool GetTimestampIndex(unsigned int high, unsigned int low, bool fActiveOnly,
     std::vector<std::pair<uint256, unsigned int> > &hashes);
 
