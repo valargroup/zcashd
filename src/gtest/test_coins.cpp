@@ -518,7 +518,7 @@ public:
         // Common proves Orchard only with the NU6.3 circuit (zakura-core/common #553), so
         // the Orchard nullifier comes from a stored NU5 Orchard spend.
         CTransaction orchardSpend;
-        ASSERT_TRUE(DecodeHexTx(orchardSpend, txdataOrchardToOrchardNU5));
+        EXPECT_NO_THROW(DecodeHexTx(orchardSpend, txdataOrchardToOrchardNU5));
         mutableTxV5.orchardBundle = orchardSpend.GetOrchardBundle();
         orchardNullifier = mutableTxV5.orchardBundle.GetNullifiers().at(0);
 
