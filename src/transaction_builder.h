@@ -76,6 +76,9 @@ public:
 
     inline libzcash::OrchardRawAddress FromAddress() const { return from; };
     inline uint64_t Value() const { return noteValue; };
+
+    /** Gives up the Rust spend info, for a builder that takes ownership of it. */
+    OrchardSpendInfoPtr* Release() { return inner.release(); }
 };
 
 /// A builder that constructs an `UnauthorizedBundle` from a set of notes to be spent,

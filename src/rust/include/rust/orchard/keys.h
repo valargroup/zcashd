@@ -249,6 +249,13 @@ OrchardSpendingKeyPtr* orchard_spending_key_clone(
         const OrchardSpendingKeyPtr* ptr);
 
 /**
+ * Writes the 32-byte encoding of the given Orchard spending key to `out`.
+ */
+void orchard_spending_key_to_bytes(
+    const OrchardSpendingKeyPtr* key,
+    unsigned char* out);
+
+/**
  * Free the memory allocated for the given Orchard spending key
  */
 void orchard_spending_key_free(OrchardSpendingKeyPtr* ptr);
