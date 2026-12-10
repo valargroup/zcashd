@@ -11,6 +11,7 @@ use crate::{
     builder_ffi::shielded_signature_digest,
     bundlecache::init as bundlecache_init,
     ffi_guard::{test_only_arm_panic, test_only_disarm_panic, test_only_panic_in_guard},
+    insight_ffi::{encode_pq_lookup, parse_pq_lookup},
     merkle_frontier::{new_orchard, orchard_empty_root, parse_orchard, Orchard, OrchardWallet},
     note_encryption::{
         try_sapling_note_decryption, try_sapling_output_recovery, DecryptedSaplingOutput,
@@ -586,6 +587,21 @@ pub(crate) mod ffi {
         fn verify_pq_input(self: &Precomputed, index: u32) -> Result<u32>;
         #[cxx_name = "pq_sigops"]
         fn v7_pq_sigops(tx: &Tx, pq_spent: &[u8]) -> Result<u32>;
+    }
+
+    /// The 34-byte lookup key of a PQ address, `format || scheme || commitment`, which is
+    /// the script of the PQ coins it names (`insight_ffi.rs`, nu8-338).
+    #[namespace = "insight"]
+    struct PqLookupKey {
+        is_pq_address: bool,
+        has_lock: bool,
+        key: [u8; 34],
+    }
+
+    #[namespace = "insight"]
+    extern "Rust" {
+        fn parse_pq_lookup(network: &str, s: &str) -> Result<PqLookupKey>;
+        fn encode_pq_lookup(network: &str, key: &[u8; 34]) -> Result<String>;
     }
 
     // Test-only v7 transaction builder (`test_harness_ffi.rs`).
