@@ -44,10 +44,10 @@ use crate::{
         test_only_v7_signature_digests, v7_parse, v7_pq_sigops, v7_precompute, Precomputed, Tx,
     },
     wallet_pq_keys::{derive_pq_key, pq_single_key_commitment},
+    wallet_scanner::{init_batch_scanner, BatchResult, BatchScanner},
     wallet_v7_builder::{
         build_v7_wallet_tx, new_v7_wallet_builder, pq_single_key_script_size, V7Builder,
     },
-    wallet_scanner::{init_batch_scanner, BatchResult, BatchScanner},
 };
 
 #[allow(clippy::needless_lifetimes)]
@@ -821,8 +821,12 @@ pub(crate) mod ffi {
             spend_info: *mut OrchardSpendInfoPtr,
             spending_key: &[u8],
         ) -> Result<()>;
-        fn add_legacy_output(self: &mut V7Builder, kind: u8, hash: [u8; 20], value: u64)
-            -> Result<()>;
+        fn add_legacy_output(
+            self: &mut V7Builder,
+            kind: u8,
+            hash: [u8; 20],
+            value: u64,
+        ) -> Result<()>;
         fn add_pq_output(
             self: &mut V7Builder,
             scheme: u8,
@@ -846,7 +850,11 @@ pub(crate) mod ffi {
         /// Builds, signs and encodes the transaction. An empty `rng_seed` uses system
         /// randomness; 32 bytes make the build deterministic.
         #[cxx_name = "build"]
-        fn build_v7_wallet_tx(builder: Box<V7Builder>, fee: u64, rng_seed: &[u8]) -> Result<Vec<u8>>;
+        fn build_v7_wallet_tx(
+            builder: Box<V7Builder>,
+            fee: u64,
+            rng_seed: &[u8],
+        ) -> Result<Vec<u8>>;
     }
 
     /// A ZIP 333 post-quantum key: its Bonsai public key and its single-key body. The

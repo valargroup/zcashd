@@ -147,7 +147,11 @@ pub(crate) fn pq_single_key_script_size(scheme: u8) -> Result<u64, String> {
 /// `rng_seed` draws randomness from the system. A 32-byte seed makes the build
 /// deterministic, for the fuzz entry point (decision wd-20).
 #[allow(clippy::boxed_local)]
-pub(crate) fn build_v7_wallet_tx(builder: Box<V7Builder>, fee: u64, rng_seed: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn build_v7_wallet_tx(
+    builder: Box<V7Builder>,
+    fee: u64,
+    rng_seed: &[u8],
+) -> Result<Vec<u8>, String> {
     guard_result("wallet_v7::build", || builder.build(fee, rng_seed))
 }
 
@@ -208,7 +212,10 @@ impl V7Builder {
                 mode,
             )
             .map_err(|e| e.to_string())?;
-            let key = SigningKey::from_seed(wallet_pq_keys::key_mode(mode).map_err(|e| e.to_string())?, &material);
+            let key = SigningKey::from_seed(
+                wallet_pq_keys::key_mode(mode).map_err(|e| e.to_string())?,
+                &material,
+            );
             let coin = PqTxOut::new(zatoshis(value)?, parameters, commitment);
             self.builder
                 .add_transparent_pq_input::<Infallible>(key, OutPoint::new(txid, n), coin)
@@ -560,7 +567,18 @@ mod tests {
     fn refusals() {
         let mut b = new_v7_wallet_builder(&regtest(), 10, &[], &[]).unwrap();
         assert!(b
-            .add_pq_input("regtest", &seed(), 0, 0, 0, [1; 32], 0, 1_000, 1, commitment(1))
+            .add_pq_input(
+                "regtest",
+                &seed(),
+                0,
+                0,
+                0,
+                [1; 32],
+                0,
+                1_000,
+                1,
+                commitment(1)
+            )
             .is_err());
         assert!(b.add_pq_output(7, commitment(0), 1_000).is_err());
         add_pq(&mut b, 0, 0, 100_000);
