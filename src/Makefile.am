@@ -872,7 +872,8 @@ NU8DIFF_ARCHIVES = \
 
 # Under coverage the C++ calls the __sanitizer_cov_* hooks, which the fuzz binary
 # exports to the library (-Wl,--export-dynamic), so they stay undefined here. The
-# executables cannot link without a sanitizer runtime, so only `nu8diff` builds.
+# executables cannot link without a sanitizer runtime, so only `nu8diff` builds. Under
+# --with-sanitizers the sanitizer runtime likewise comes from the executable.
 if ENABLE_NU8DIFF_COVERAGE
 NU8DIFF_NO_UNDEFINED =
 else
@@ -881,8 +882,8 @@ all-local: $(NU8DIFF_SO)
 endif
 
 $(NU8DIFF_SO): $(LIBNU8DIFF) $(NU8DIFF_LINK_DEPS) $(NU8DIFF_MAP)
-	$(AM_V_CXXLD)$(CXX) -shared -o $@ $(PTHREAD_CFLAGS) $(LDFLAGS) \
-	  -Wl,--version-script=$(NU8DIFF_MAP) $(NU8DIFF_NO_UNDEFINED) \
+	$(AM_V_CXXLD)$(CXX) -shared -o $@ $(PTHREAD_CFLAGS) $(SANITIZER_LDFLAGS) $(LDFLAGS) \
+	  -Wl,--version-script=$(NU8DIFF_MAP) $(if $(SANITIZER_CXXFLAGS),,$(NU8DIFF_NO_UNDEFINED)) \
 	  -Wl,--whole-archive $(LIBNU8DIFF) -Wl,--no-whole-archive \
 	  -Wl,--start-group $(NU8DIFF_ARCHIVES) -Wl,--end-group \
 	  $(BOOST_LIBS) $(BDB_LIBS) $(EVENT_PTHREADS_LIBS) $(EVENT_LIBS) $(ZMQ_LIBS) \
