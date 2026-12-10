@@ -855,6 +855,7 @@ BOOST_AUTO_TEST_CASE(package_limit_of_three)
     BOOST_CHECK_EQUAL(Submit(wrongKind.tx, &dos).value_or("accepted"), "bad-txns-legacy-input-spends-pq-coin");
     BOOST_CHECK_EQUAL(dos, 100);
     UpdateRegtestRequireStandardForTesting(true);
+    Evict(p3.tx);
 }
 
 // case-149 (nu8-153): of two spends of one PQ coin, the mempool keeps the first; the
@@ -950,6 +951,10 @@ BOOST_AUTO_TEST_CASE(expiry_removes_without_expiring_soon)
         for (size_t i = 0; i < txs.size(); i++) {
             BOOST_CHECK_MESSAGE(InPool(txs[i]) == expected[step][i],
                 "tip + " << step + 1 << ", transaction " << i);
+        }
+        // An expired transaction is not served from the relay map either.
+        if (step == 0) {
+            BOOST_CHECK(!Serves(*peer, WtxInv(txs[0])));
         }
     }
 }

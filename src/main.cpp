@@ -9323,8 +9323,11 @@ void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParam
                 // Send stream from relay memory
                 bool push = false;
                 auto mi = mapRelay.find(inv.hash);
+                // Serve only what the next block can include: a transaction for its
+                // branch that has not expired. The mempool drops the others too.
                 if (mi != mapRelay.end() &&
-                    mi->second.branchId == nextBranchId) {
+                    mi->second.branchId == nextBranchId &&
+                    !IsExpiredTx(*mi->second.tx, currentHeight + 1)) {
                     const CTransaction& relayedTx = *mi->second.tx;
                     // ZIP 239: MSG_TX should be used if and only if the tx is v4 or earlier.
                     if ((relayedTx.nVersion <= 4) != (inv.type == MSG_TX)) {
