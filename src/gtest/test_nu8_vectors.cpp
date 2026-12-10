@@ -1582,3 +1582,34 @@ TEST_F(NU8Vectors, SighashInfoTable) {
         }
     }
 }
+
+// case-27 (tab:input-caps): tx_in_count and pq_in_count of 50,000, 50,001, 65,536 and
+// 65,537, and pq_out_count of 47,619 and 47,620, followed by nothing. Zakura's native
+// decoder caps the lists at 50,000 inputs and 47,619 PQ outputs ([Zcodec]:503-513); Common
+// caps each input list at 65,536 (v7/mod.rs:39). No valid transaction reaches either cap
+// within 2,000,000 bytes, so every row is a parse error, and Common refuses 65,537 before
+// reading any entry.
+TEST_F(NU8Vectors, InputCapsTable) {
+    const Wire base = Wire::Decode(PqTx());
+    auto truncated = [&](int list, uint64_t count) {
+        Bytes payload;
+        if (list >= 1) PutCompact(payload, 0); // tx_in_count
+        if (list >= 2) PutCompact(payload, 0); // tx_out_count
+        if (list >= 3) PutCompact(payload, 0); // pq_in_count
+        PutCompact(payload, count);
+        Wire w = base;
+        w.Get(EFFECTS, 0).payload = payload;
+        w.maps[AUTHS].clear();
+        return w.Encode();
+    };
+    // List 0 is tx_in_count, 2 is pq_in_count and 3 is pq_out_count.
+    for (int list : {0, 2}) {
+        for (uint64_t count : {50000, 50001, 65536}) {
+            ExpectParseError(truncated(list, count), "list " + std::to_string(list) + " " + std::to_string(count));
+        }
+        ExpectParseError(truncated(list, 65537), "list " + std::to_string(list) + " 65537", "more than 65,536 entries");
+    }
+    for (uint64_t count : {47619, 47620}) {
+        ExpectParseError(truncated(3, count), "pq_out_count " + std::to_string(count));
+    }
+}
