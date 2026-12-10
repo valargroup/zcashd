@@ -173,7 +173,7 @@ impl V7Builder {
             let secret: [u8; 32] = secret_key
                 .try_into()
                 .map_err(|_| "a secp256k1 secret key has 32 bytes".to_string())?;
-            let secret = secp256k1_033::SecretKey::from_secret_bytes(secret)
+            let secret = secp256k1::SecretKey::from_secret_bytes(secret)
                 .map_err(|e| format!("invalid secp256k1 secret key: {e}"))?;
             let public_key = self.legacy_keys.add_key(secret);
             let coin = TxOut::new(
@@ -453,8 +453,8 @@ mod tests {
 
     fn legacy_key() -> (Vec<u8>, TxOut) {
         let secret = [7u8; 32];
-        let sk = secp256k1_033::SecretKey::from_secret_bytes(secret).unwrap();
-        let pk = secp256k1_033::PublicKey::from_secret_key(&sk);
+        let sk = secp256k1::SecretKey::from_secret_bytes(secret).unwrap();
+        let pk = secp256k1::PublicKey::from_secret_key(&sk);
         let script = TransparentAddress::from_pubkey(&pk).script();
         (
             secret.to_vec(),

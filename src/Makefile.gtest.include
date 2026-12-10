@@ -34,6 +34,7 @@ zcash_gtest_SOURCES = \
 	gtest/test_libzcash_utils.cpp \
 	gtest/test_noteencryption.cpp \
 	gtest/test_nu7_diff_dump.cpp \
+	gtest/test_nu8_diff_dump.cpp \
 	gtest/test_nu7_nsm.cpp \
 	gtest/test_nu7_subsidy.cpp \
 	gtest/test_nu7_transactions.cpp \
@@ -41,6 +42,8 @@ zcash_gtest_SOURCES = \
 	gtest/test_nu8_codec.cpp \
 	gtest/test_nu8_coins.cpp \
 	gtest/test_nu8_digests.cpp \
+	gtest/test_nu8_pools.cpp \
+	gtest/test_nu8_rules.cpp \
 	gtest/test_nu8_scripts.cpp \
 	gtest/test_nu8_upgrades.cpp \
 	gtest/test_mempool.cpp \

@@ -54,9 +54,7 @@ nonempty = "0.11"
 orchard = { version = "=7.0.0-alpha.5", package = "zakura-orchard", default-features = false, features = ["backend-halo2", "circuit", "multicore", "std", "zip32-addresses"] }
 pasta_curves = { version = "=7.0.0-alpha.5", package = "zakura-pasta-curves" }
 sapling = { package = "zakura-sapling-crypto", version = "=7.0.0-alpha.5", features = ["temporary-zcashd"] }
-secp256k1 = "0.29"
-# The secp256k1 that Common signs legacy inputs with, for the wallet's v7 builder.
-secp256k1_033 = { package = "secp256k1", version = "0.33", default-features = false, features = ["alloc"] }
+secp256k1 = "0.33"
 subtle = "2.2"
 rand_core = "0.6"
 rand_core_10 = { package = "rand_core", version = "0.10" }

@@ -500,6 +500,35 @@ jobs:
       - name: Compare zcashd's NU7 values with Zakura's
         run: ./qa/zcash/nu7-diff/run.sh --fail-on-diff
 
+  nu8-differential:
+    name: NU8 differential check against Zakura
+    needs: [setup, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6.0.3
+
+      - name: Download src artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: zcashd-ubuntu-22.04
+          path: ./src
+
+      - name: Make artifact executable
+        run: chmod +x ./src/zcash-gtest
+
+      - name: Install the Rust toolchain that Zakura requires
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      # No Zakura release has NU8, so run.sh builds Zakura's dump (`nu8x_dump` in
+      # valargroup/pq-fuzz) at the commits it records. --window compares the NU8 activation
+      # height A +- 10 and the structural rows; the full scan runs on the campaign node.
+      - name: Compare zcashd-compat's NU8 values with Zakura's (case-132)
+        timeout-minutes: 60
+        env:
+          RUSTUP_TOOLCHAIN: 1.97.1
+          NU8_DIFF_WORK: ${{ runner.temp }}/nu8-diff
+        run: ./qa/zcash/nu8-diff/run.sh --window --fail-on-diff
+
   test-rust:
     name: Rust test tier ${{ matrix.tier }} platform ${{ matrix.platform }}
     needs: [setup, build]
