@@ -1675,7 +1675,6 @@ TEST_F(NU8Vectors, PqCountsTable) {
             ASSERT_TRUE(Wire::Decode(ToBytes(bytes)).Find(EFFECTS, 0) == nullptr) << row;
             continue;
         }
-        if (spent < created) continue; // Common refuses a negative fee delta at build time.
         Wire w = Wire::Decode(ToBytes(bytes));
         const auto t = TransparentEffects::Decode(w.Get(EFFECTS, 0).payload);
         EXPECT_EQ(t.lockTime.has_value(), txIn || pqIn) << row;
