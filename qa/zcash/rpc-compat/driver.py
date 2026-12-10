@@ -19,6 +19,7 @@ from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 import json
 from pathlib import Path
+import random
 import socket
 import subprocess
 import sys
@@ -100,11 +101,25 @@ def node_process(command, log):
 
 
 def free_ports(count):
-    with ExitStack() as stack:
-        sockets = [stack.enter_context(socket.socket()) for _ in range(count)]
-        for sock in sockets:
-            sock.bind(("127.0.0.1", 0))
-        return [sock.getsockname()[1] for sock in sockets]
+    """Returns `count` distinct ports that are free now.
+
+    The ports come from below Linux's ephemeral range (32768 and up), so no outbound
+    connection takes one before the node binds it. Picking at random keeps two drivers
+    that run at once, as run.sh does, from choosing the same ports.
+    """
+    ports = []
+    rng = random.SystemRandom()
+    while len(ports) < count:
+        port = rng.randrange(20000, 32000)
+        if port in ports:
+            continue
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        ports.append(port)
+    return ports
 
 
 class Recorder:
