@@ -396,6 +396,14 @@ public:
         actions(actions), limit(limit), ironwood(ironwood) { }
 };
 
+/// Error when a transaction from NU8 would have a Sapling output, change included, and an
+/// input from outside the Sapling pool. ZIP 219 "Requirements for wallets and node
+/// software" forbids it even when the Sapling pool balance stays nonnegative.
+class Zip219SaplingOutputError {
+public:
+    Zip219SaplingOutputError() { }
+};
+
 typedef std::variant<
     AddressResolutionError,
     InvalidFundsError,
@@ -406,7 +414,8 @@ typedef std::variant<
     ExcessOrchardActionsError,
     IronwoodUnsupportedError,
     SproutUnsupportedError,
-    ExcessShieldedActionsError> InputSelectionError;
+    ExcessShieldedActionsError,
+    Zip219SaplingOutputError> InputSelectionError;
 
 class InputSelection {
 private:
@@ -444,7 +453,8 @@ private:
             const Payments& resolvedPayments,
             const TransactionStrategy& strategy,
             bool afterNU5,
-            bool allowOrchard) const;
+            bool allowOrchard,
+            uint32_t consensusBranchId) const;
 
     tl::expected<
         std::tuple<SpendableInputs, CAmount, std::optional<ChangeAddress>>,

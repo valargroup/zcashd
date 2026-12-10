@@ -117,6 +117,53 @@ BOOST_AUTO_TEST_CASE(DoS_bantime)
     SystemClock::SetGlobal();
 }
 
+/**
+ * Sets `-connect` to `connect`, gives a 100-point DoS verdict to an outbound peer dialled
+ * as `dest`, and returns whether SendMessages disconnected it and banned its address.
+ */
+std::pair<bool, bool> DisconnectedAndBannedFor100(const std::vector<std::string>& connect, const std::string& dest)
+{
+    const Consensus::Params& params = Params().GetConsensus();
+    CNode::ClearBanned();
+    mapMultiArgs.erase("-connect");
+    if (!connect.empty()) {
+        mapMultiArgs["-connect"] = connect;
+    }
+
+    CAddress addr(ip(0xa0b0c001));
+    CNode node(INVALID_SOCKET, addr, dest, false);
+    node.nVersion = 1;
+    MarkSidecarPeer(node, dest);
+    Misbehaving(node.GetId(), 100);
+    SendMessages(params, &node);
+    const std::pair<bool, bool> result{node.fDisconnect, CNode::IsBanned(addr)};
+
+    mapMultiArgs.erase("-connect");
+    CNode::ClearBanned();
+    return result;
+}
+
+BOOST_AUTO_TEST_CASE(DoS_sidecar_peer_is_never_punished)
+{
+    // D-11: the single -connect peer is the Zakura node on the sidecar link.
+    const std::string zakura = "zakura.test:18233";
+    BOOST_CHECK(DisconnectedAndBannedFor100({zakura}, zakura) == std::make_pair(false, false));
+}
+
+BOOST_AUTO_TEST_CASE(DoS_other_peers_are_still_punished)
+{
+    const std::string zakura = "zakura.test:18233";
+    const auto punished = std::make_pair(true, true);
+    // -connect is absent.
+    BOOST_CHECK(DisconnectedAndBannedFor100({}, zakura) == punished);
+    // -connect names two peers.
+    BOOST_CHECK(DisconnectedAndBannedFor100({zakura, "other.test:18233"}, zakura) == punished);
+    // -connect names a different peer.
+    BOOST_CHECK(DisconnectedAndBannedFor100({"other.test:18233"}, zakura) == punished);
+    // -connect=0 disables automatic connections.
+    BOOST_CHECK(DisconnectedAndBannedFor100({"0"}, "0") == punished);
+}
+
 CTransaction RandomOrphan()
 {
     std::map<uint256, COrphanTx>::iterator it;

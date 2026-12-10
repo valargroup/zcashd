@@ -36,9 +36,13 @@ use crate::{
     test_harness_ffi::{
         test_only_invalid_sapling_bundle, test_only_replace_sapling_nullifier,
         test_only_replace_sapling_output_parts, test_only_v7_builder, test_only_v7_mutate,
-        test_only_v7_pq_commitment, V7TestBuilder,
+        test_only_v7_pq_commitment, test_only_v7_pq_commitment_to, test_only_v7_pq_public_key,
+        test_only_v7_pq_seed, test_only_v7_pq_sign, test_only_v7_pq_signing_context,
+        test_only_v7_pq_verify, test_only_v7_set_script_sig, V7TestBuilder,
     },
-    v7_ffi::{v7_parse, v7_pq_sigops, v7_precompute, Precomputed, Tx},
+    v7_ffi::{
+        test_only_v7_signature_digests, v7_parse, v7_pq_sigops, v7_precompute, Precomputed, Tx,
+    },
     wallet_pq_keys::{derive_pq_key, pq_single_key_commitment},
     wallet_scanner::{init_batch_scanner, BatchResult, BatchScanner},
 };
@@ -456,6 +460,37 @@ pub(crate) mod ffi {
         value: i64,
     }
 
+    /// The rule of Common's `check_v7_transaction_rules` that a v7 transaction breaks, as
+    /// `Tx::check_rules` returns it. `Valid` means that every rule holds. Each other value
+    /// names one `TransactionRuleError` variant, and `Other` stands for a variant that a
+    /// later Common adds. C++ maps each value to a reject reason (`src/main.cpp`).
+    #[namespace = "v7"]
+    #[repr(u32)]
+    enum RuleCode {
+        Valid = 0,
+        CoinbaseFeeNegative = 1,
+        FeePositive = 2,
+        CoinbaseDeltaMismatch = 3,
+        UnassignedLockbox = 4,
+        CoinbaseExpiryMismatch = 5,
+        CoinbaseOrchardActions = 6,
+        CoinbaseSaplingOutputs = 7,
+        NoSpendsOrOutputs = 8,
+        OrchardBalanceNegative = 9,
+        SaplingBalanceNegative = 10,
+        NsmDeltaPositive = 11,
+        TooManyInputs = 12,
+        PqInputScriptTooLarge = 13,
+        NullPrevout = 14,
+        DuplicatePrevout = 15,
+        TransparentOutputTotalTooLarge = 16,
+        TransparentDeltaMismatch = 17,
+        NoInputs = 18,
+        NoOutputs = 19,
+        Unbalanced = 20,
+        Other = 21,
+    }
+
     /// The fields of a v7 transaction that C++ copies into `V7Data`, beyond the legacy
     /// inputs and outputs that it copies into `vin` and `vout`.
     ///
@@ -498,6 +533,7 @@ pub(crate) mod ffi {
         fn sapling_bundle(self: &Tx) -> Result<Box<SaplingBundle>>;
         fn orchard_bundle(self: &Tx) -> Result<Box<Bundle>>;
         fn ironwood_bundle(self: &Tx) -> Result<Box<Bundle>>;
+        /// Returns a `RuleCode` value.
         fn check_rules(self: &Tx) -> Result<u32>;
 
         #[cxx_name = "precompute"]
@@ -516,10 +552,21 @@ pub(crate) mod ffi {
         fn v7_pq_sigops(tx: &Tx, pq_spent: &[u8]) -> Result<u32>;
     }
 
+    /// One signature digest of a v7 transaction, with a label that names the signature
+    /// (`v7_ffi.rs`, `test_only_v7_signature_digests`). Test-only.
+    #[namespace = "v7_test"]
+    struct V7TestDigest {
+        label: String,
+        digest: [u8; 32],
+    }
+
     // Test-only v7 transaction builder (`test_harness_ffi.rs`).
     #[namespace = "v7_test"]
     extern "Rust" {
         type V7TestBuilder;
+
+        #[cxx_name = "signature_digests"]
+        fn test_only_v7_signature_digests(precomputed: &Precomputed) -> Result<Vec<V7TestDigest>>;
 
         #[cxx_name = "new_builder"]
         fn test_only_v7_builder() -> Box<V7TestBuilder>;
@@ -527,6 +574,37 @@ pub(crate) mod ffi {
         fn test_only_v7_pq_commitment(index: u32) -> [u8; 32];
         #[cxx_name = "mutate"]
         fn test_only_v7_mutate(tx: &[u8], from: &[u8], to: &[u8]) -> Result<Vec<u8>>;
+        #[cxx_name = "set_script_sig"]
+        fn test_only_v7_set_script_sig(
+            tx: &[u8],
+            pq: bool,
+            index: u32,
+            script_sig: &[u8],
+        ) -> Result<Vec<u8>>;
+
+        // Bonsai test keys and PQ scripts.
+        #[cxx_name = "pq_seed"]
+        fn test_only_v7_pq_seed(index: u32) -> [u8; 60];
+        #[cxx_name = "pq_public_key"]
+        fn test_only_v7_pq_public_key(seed: &[u8], custody: bool) -> Result<[u8; 40]>;
+        #[cxx_name = "pq_sign"]
+        fn test_only_v7_pq_sign(
+            seed: &[u8],
+            custody: bool,
+            message: &[u8],
+            context: &[u8],
+        ) -> Result<Vec<u8>>;
+        #[cxx_name = "pq_verify"]
+        fn test_only_v7_pq_verify(
+            public_key: &[u8],
+            message: &[u8],
+            context: &[u8],
+            signature: &[u8],
+        ) -> bool;
+        #[cxx_name = "pq_signing_context"]
+        fn test_only_v7_pq_signing_context() -> Vec<u8>;
+        #[cxx_name = "pq_commitment_to"]
+        fn test_only_v7_pq_commitment_to(body: &[u8]) -> [u8; 32];
 
         fn set_header(self: &mut V7TestBuilder, consensus_branch_id: u32, expiry_height: u32);
         fn set_lock_time(self: &mut V7TestBuilder, lock_time: u32);
@@ -553,6 +631,14 @@ pub(crate) mod ffi {
         fn set_sapling(self: &mut V7TestBuilder, spends: usize, outputs: usize, value_balance: i64);
         fn set_orchard(self: &mut V7TestBuilder, actions: usize, value_balance: i64);
         fn set_ironwood(self: &mut V7TestBuilder, actions: usize, value_balance: i64);
+        fn set_ironwood_outputs(self: &mut V7TestBuilder, values: &[u64], recoverable: bool);
+        fn set_signed_sapling_outputs(
+            self: &mut V7TestBuilder,
+            outputs: usize,
+            value: u64,
+            legacy_spent: &[u8],
+            pq_spent: &[u8],
+        );
         fn set_coinbase(
             self: &mut V7TestBuilder,
             block_height: u32,
@@ -563,6 +649,7 @@ pub(crate) mod ffi {
             coinbase_data: &[u8],
         );
         fn set_delta(self: &mut V7TestBuilder, bundle_type: u32, value: i64);
+        fn copy_shielded_bundles(self: &mut V7TestBuilder, tx: &[u8]) -> Result<()>;
         fn build(self: &V7TestBuilder) -> Result<Vec<u8>>;
     }
 

@@ -141,6 +141,7 @@ TEST(WalletTests, SetupDatadirLocationRunAsFirstTest) {
     fs::path pathTemp = fs::temp_directory_path() / fs::unique_path();
     fs::create_directories(pathTemp);
     mapArgs["-datadir"] = pathTemp.string();
+    ClearDatadirCache();
 }
 
 TEST(WalletTests, WalletNetworkSerialization) {
@@ -152,6 +153,7 @@ TEST(WalletTests, WalletNetworkSerialization) {
     fs::path pathTemp = fs::temp_directory_path() / fs::unique_path();
     fs::create_directories(pathTemp);
     mapArgs["-datadir"] = pathTemp.string();
+    ClearDatadirCache();
 
     // create a new testnet wallet and generate a seed
     CWallet wallet(Params(), "wallet.dat");
