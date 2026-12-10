@@ -942,6 +942,14 @@ public:
     {
         consensus.fCoinbaseMustBeShielded = fMustBeShielded;
     }
+
+    void UpdateNetworkUpgradeParametersForTesting(Consensus::UpgradeIndex idx, int nActivationHeight)
+    {
+        // Only NU8 has no constructor-derived state in CTestNetParams (funding streams,
+        // future timestamp soft fork height, etc.).
+        assert(idx == Consensus::UPGRADE_NU8);
+        consensus.vUpgrades[idx].nActivationHeight = nActivationHeight;
+    }
 };
 static CTestNetParams testNetParams;
 
@@ -1418,6 +1426,11 @@ std::optional<std::string> ConfigureTestnetFromArgs()
     params.SetCoinbaseMustBeShielded(!GetBoolArg("-allowunshieldedcoinbase", false));
     testNetParams = params;
     return std::nullopt;
+}
+
+void UpdateTestnetNetworkUpgradeParametersForTesting(Consensus::UpgradeIndex idx, int nActivationHeight)
+{
+    testNetParams.UpdateNetworkUpgradeParametersForTesting(idx, nActivationHeight);
 }
 
 void UpdateFundingStreamParameters(Consensus::FundingStreamIndex idx, std::optional<Consensus::FundingStream> fs)
