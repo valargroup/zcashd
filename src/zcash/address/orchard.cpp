@@ -69,5 +69,11 @@ OrchardFullViewingKey OrchardSpendingKey::ToFullViewingKey() const {
     return OrchardFullViewingKey(orchard_spending_key_to_full_viewing_key(inner.get()));
 }
 
+std::array<uint8_t, 32> OrchardSpendingKey::ToBytes() const {
+    std::array<uint8_t, 32> bytes;
+    orchard_spending_key_to_bytes(inner.get(), bytes.data());
+    return bytes;
+}
+
 } //namespace libzcash
 

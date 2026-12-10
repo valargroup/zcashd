@@ -292,8 +292,8 @@ void ThrowInputSelectionError(
                 case PqSendError::UnsupportedPool:
                     throw JSONRPCError(
                         RPC_INVALID_PARAMETER,
-                        "A transaction with a PQ input or a PQ output cannot spend Orchard or "
-                        "Ironwood notes or pay an Orchard receiver yet.");
+                        "A transaction with a PQ input or a PQ output cannot spend Sprout notes "
+                        "or Orchard notes from before NU6.3.");
             }
         },
         [](const TransactionTooLargeError& err) {

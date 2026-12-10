@@ -341,6 +341,14 @@ pub extern "C" fn orchard_spending_key_clone(key: *const SpendingKey) -> *mut Sp
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Writes the 32 bytes of the spending key `key` to `out`, for a builder that signs in Rust.
+#[no_mangle]
+pub extern "C" fn orchard_spending_key_to_bytes(key: *const SpendingKey, out: *mut [u8; 32]) {
+    let key = unsafe { key.as_ref() }.expect("Orchard spending key may not be null.");
+    let out = unsafe { out.as_mut() }.expect("Output pointer may not be null.");
+    *out = *key.to_bytes();
+}
+
 #[no_mangle]
 pub extern "C" fn orchard_spending_key_free(key: *mut SpendingKey) {
     if !key.is_null() {

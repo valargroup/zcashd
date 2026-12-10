@@ -496,6 +496,42 @@ jobs:
         run: |
           python3 qa/rpc-tests/nu8_nuparams.py \
             --zcashd ./src/zcashd --workdir "$RUNNER_TEMP/nu8-nuparams"
+      # No Zakura release has NU8, so the PQ send scripts pair with zakurad built at the
+      # commit that qa/zcash/nu8-diff/run.sh pins (ZAKURA_REV).
+      - name: Restore zakurad with NU8
+        id: zakurad-nu8
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zakura-nu8/bin
+          key: zakurad-b613f680f920c3d5eea331705962a2d79ad4859a-ubuntu-24.04
+      - name: Build zakurad with NU8
+        if: steps.zakurad-nu8.outputs.cache-hit != 'true'
+        timeout-minutes: 90
+        working-directory: ${{ runner.temp }}
+        env:
+          RUSTUP_TOOLCHAIN: 1.97.1
+        run: |
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          rustup toolchain install 1.97.1 --profile minimal
+          git init -q zakura-src
+          git -C zakura-src fetch -q --depth 1 https://github.com/zakura-core/zakura.git \
+            b613f680f920c3d5eea331705962a2d79ad4859a
+          git -C zakura-src checkout -q FETCH_HEAD
+          cargo build --release --locked --manifest-path zakura-src/Cargo.toml -p zakurad --bin zakurad
+          mkdir -p zakura-nu8/bin
+          cp zakura-src/target/release/zakurad zakura-nu8/bin/
+      - name: Build PQ sends from every pool and check them in zakurad (case-184 to case-189, case-192)
+        timeout-minutes: 20
+        run: |
+          python3 qa/rpc-tests/wallet_pq_spend.py \
+            --zcashd ./src/zcashd --zakurad "$RUNNER_TEMP/zakura-nu8/bin/zakurad" \
+            --workdir "$RUNNER_TEMP/pq-spend"
+      - name: Check PQ send fees and chained spends in zakurad (case-195, case-196)
+        timeout-minutes: 20
+        run: |
+          python3 qa/rpc-tests/wallet_nu8_fees.py \
+            --zcashd ./src/zcashd --zakurad "$RUNNER_TEMP/zakura-nu8/bin/zakurad" \
+            --workdir "$RUNNER_TEMP/nu8-fees"
       - name: Show regtest diagnostics on failure
         if: failure()
         run: |
@@ -505,6 +541,8 @@ jobs:
           tail -n 60 "$RUNNER_TEMP"/pq-rpc/{wallet.log,wallet/regtest/debug.log} || true
           tail -n 60 "$RUNNER_TEMP"/nu8-sends/{wallet.log,wallet/regtest/debug.log} || true
           tail -n 30 "$RUNNER_TEMP"/nu8-nuparams/*.log || true
+          tail -n 60 "$RUNNER_TEMP"/pq-spend/{wallet.log,wallet/regtest/debug.log,zakura.log} || true
+          tail -n 60 "$RUNNER_TEMP"/nu8-fees/{wallet.log,wallet/regtest/debug.log,zakura.log} || true
 
       - name: Test the NU7 dump comparer
         run: python3 qa/zcash/nu7-diff/test_compare.py
