@@ -16,8 +16,10 @@
 #include "version.h"
 
 #include <rust/bridge.h>
+#include <rust/ffi_guard.h>
 
 #include <array>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -173,6 +175,27 @@ bool SaplingValid(
     auto batch = sapling::init_batch_validator(cacheStore);
     return tx.GetSaplingBundle().QueueAuthValidationV7(*batch, *txdata.v7Precomputed.value()) &&
         batch->validate();
+}
+
+/** Arms a panic at a Rust entry point for the lifetime of the object. */
+class ArmedPanic
+{
+public:
+    explicit ArmedPanic(const char* entry) { ffi_guard::test_only_arm_panic(entry); }
+    ~ArmedPanic() { ffi_guard::test_only_disarm_panic(); }
+};
+
+/** Runs `call` with a panic armed at `entry`, and expects a Rust panic error. */
+void ExpectPanicError(const char* entry, const std::function<void()>& call)
+{
+    ArmedPanic armed(entry);
+    try {
+        call();
+        ADD_FAILURE() << entry << " returned without an error";
+    } catch (const std::exception& e) {
+        const std::string what = e.what();
+        EXPECT_NE(what.find(std::string(RUST_PANIC_PREFIX) + entry), std::string::npos) << what;
+    }
 }
 
 // The ZIP 248 PQ test vectors (zcash-test-vectors `zip_0248_pq.py`). Each row gives the
@@ -482,4 +505,50 @@ TEST(NU8Digests, ContextualCheckShieldedInputsUsesTheV7Digests)
         std::make_pair(false, true));
     EXPECT_EQ(check(PrecomputedTransactionData(tx, LEGACY_COINS), false),
         std::make_pair(true, false));
+}
+
+// D-16: each bridge entry that this lane adds returns a panic as an error, and
+// ContextualCheckShieldedInputs reports it as a local error.
+TEST(NU8Digests, EntriesRunUnderTheGuard)
+{
+    SelectParams(CBaseChainParams::REGTEST);
+    auto builder = Spender(2000);
+    builder->set_sapling(1, 1, 0);
+    builder->set_orchard(2, 0);
+    const CTransaction tx = Build(builder);
+    const PrecomputedTransactionData txdata(tx, LEGACY_COINS, PQ_COINS);
+    const v7::Precomputed& precomputed = *txdata.v7Precomputed.value();
+
+    ExpectPanicError("v7::precompute", [&] {
+        PrecomputedTransactionData(tx, LEGACY_COINS, PQ_COINS);
+    });
+    ExpectPanicError("v7_test::signature_digests", [&] {
+        v7_test::signature_digests(precomputed);
+    });
+    ExpectPanicError("sapling::BatchValidator::check_bundle_digests", [&] {
+        auto batch = sapling::init_batch_validator(false);
+        tx.GetSaplingBundle().QueueAuthValidationV7(*batch, precomputed);
+    });
+    ExpectPanicError("orchard::BatchValidator::add_bundle_digests", [&] {
+        auto batch = orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
+        tx.GetOrchardBundle().QueueAuthValidationV7(
+            *batch, precomputed, orchard::OrchardValuePool::Orchard);
+    });
+
+    // Sapling outputs only, which need no anchor or nullifier in the view.
+    auto outputsBuilder = Spender(2000);
+    outputsBuilder->set_sapling(0, 2, 0);
+    const CTransaction outputs = Build(outputsBuilder);
+    const PrecomputedTransactionData outputsData(outputs, LEGACY_COINS, PQ_COINS);
+    CCoinsViewDummy dummy;
+    CCoinsViewCache view(&dummy);
+    std::optional<rust::Box<sapling::BatchValidator>> saplingAuth = sapling::init_batch_validator(false);
+    std::optional<rust::Box<orchard::BatchValidator>> orchardAuth =
+        orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
+    CValidationState state;
+    ArmedPanic armed("sapling::BatchValidator::check_bundle_digests");
+    EXPECT_FALSE(ContextualCheckShieldedInputs(
+        outputs, outputsData, state, view, saplingAuth, orchardAuth, Params().GetConsensus(),
+        NU8_BRANCH_ID, true, true));
+    EXPECT_TRUE(state.IsError());
 }
