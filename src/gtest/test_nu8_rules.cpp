@@ -4,6 +4,7 @@
 #include "chainparams.h"
 #include "consensus/upgrades.h"
 #include "consensus/validation.h"
+#include "gtest/utils.h"
 #include "main.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
@@ -15,6 +16,8 @@
 #include "uint256.h"
 #include "util/test.h"
 #include "version.h"
+#include "zcash/Address.hpp"
+#include "zcash/Note.hpp"
 
 #include <rust/bridge.h>
 
@@ -537,6 +540,54 @@ TEST(NU8Rules, SaplingBalanceNonNegativeFromNU8) {
             EXPECT_EQ(ContextualReject(tx, H, true), std::nullopt);
         }
     }
+}
+
+// case-115 (nu8-122, nu8-262, nu8-321): from NU8 a coinbase transaction has no Sapling
+// outputs, even of value 0. Before NU8 a v5 or v6 coinbase may pay a Sapling output that
+// the all-zero outgoing viewing key recovers (ZIP 213). Zakura: CoinbaseHasSaplingOutputs;
+// Common CoinbaseSaplingOutputs for v7.
+TEST(NU8Rules, CoinbaseSaplingOutputsRejectFromNU8) {
+    LoadProofParameters();
+    ActivateNu8 nu8(H);
+    const auto& chainparams = Params();
+
+    for (CAmount value : {CAmount(0), CAmount(123456)}) {
+        auto saplingAnchor = SaplingMerkleTree::empty_root().GetRawBytes();
+        auto builder = sapling::new_builder(*chainparams.RustNetwork(), H, saplingAnchor, true);
+        builder->add_recipient(
+            uint256().GetRawBytes(),
+            libzcash::SaplingSpendingKey::random().default_address().GetRawBytes(),
+            value,
+            libzcash::Memo::ToBytes(std::nullopt));
+        const SaplingBundle bundle(
+            sapling::apply_bundle_signatures(sapling::build_bundle(std::move(builder)), {}));
+
+        for (bool v6 : {false, true}) {
+            for (int height : {H - 1, H, H + 1}) {
+                SCOPED_TRACE(strprintf("value %d v%d height %d", value, v6 ? 6 : 5, height));
+                CMutableTransaction mtx = Coinbase(v6, height);
+                mtx.saplingBundle = bundle;
+                const CTransaction tx(mtx);
+                ASSERT_TRUE(tx.IsCoinBase());
+                for (bool isMined : {true, false}) {
+                    int dos = 0;
+                    const auto reason = ContextualReject(tx, height, isMined, &dos);
+                    if (height >= H) {
+                        EXPECT_EQ(reason, std::string("bad-cb-has-output-description"));
+                        EXPECT_EQ(dos, isMined ? 100 : 10);
+                    } else {
+                        EXPECT_EQ(reason, std::nullopt);
+                    }
+                }
+            }
+        }
+    }
+
+    auto v7 = V7Coinbase(H, 1000, 0, 500);
+    v7->set_sapling(0, 1, -500);
+    const CTransaction tx = Build(v7);
+    ExpectRuleReject(tx, v7::RuleCode::CoinbaseSaplingOutputs);
+    EXPECT_EQ(ContextualReject(tx, H, true), std::string("bad-cb-has-output-description"));
 }
 
 // case-216 (nu8-382, Common #870): a PQ input script of 174,081 bytes is rejected in

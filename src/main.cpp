@@ -1139,6 +1139,18 @@ bool ContextualCheckTransaction(
 
     // Rules that apply to Heartwood and later:
     if (heartwoodActive) {
+        // [NU8 onward] A coinbase transaction MUST NOT contain any Sapling Output
+        // descriptions (ZIP 219). This brings back the pre-Heartwood rule below, for every
+        // transaction version and for outputs of value 0; Common's
+        // `check_v7_transaction_rules` also checks it for v7 (`CoinbaseSaplingOutputs`).
+        // Zakura: `check::coinbase_has_no_sapling_outputs`.
+        if (nu8Active && tx.IsCoinBase() && tx.GetSaplingOutputsCount() > 0) {
+            return state.DoS(
+                dosLevelConstricting,
+                error("ContextualCheckTransaction(): NU8 coinbase has Sapling output descriptions"),
+                REJECT_INVALID, "bad-cb-has-output-description");
+        }
+
         if (tx.IsCoinBase()) {
             // All Sapling outputs in coinbase transactions MUST have valid note commitments
             // when recovered using a 32-byte array of zeroes as the outgoing viewing key.
