@@ -1017,3 +1017,46 @@ TEST_F(NU8Vectors, VariantTable) {
         ExpectParseError(w.Encode(), "(b)", "has no effecting bundle");
     }
 }
+
+// case-17 (tab:auth-effect): authorizing data is present exactly when the bundle needs it,
+// and its length follows from the effect's counts ([Zcodec]:245, :374, :464, :469).
+TEST_F(NU8Vectors, AuthEffectTable) {
+    // (a) A transparent effect with inputs and no auth entry.
+    {
+        Wire w = Wire::Decode(LegacyTx());
+        w.Remove(AUTHS, 0);
+        ExpectParseError(w.Encode(), "(a)", "needs authorizing data");
+    }
+    // (b) A transparent effect with outputs only and an auth entry.
+    {
+        Wire w = Wire::Decode(CoinbaseTx());
+        Entry auth;
+        auth.type = 0;
+        auth.payload = {};
+        w.Insert(AUTHS, auth);
+        ExpectParseError(w.Encode(), "(b)", "without inputs has no authorizing data");
+    }
+    // (c) A Sapling, Orchard or Ironwood effect without auth.
+    for (uint64_t type : {2, 3, 4}) {
+        Wire w = Wire::Decode(ShieldedTx());
+        w.Remove(AUTHS, type);
+        ExpectParseError(w.Encode(), "(c) type " + std::to_string(type), "needs authorizing data");
+    }
+    // (d) Auth with one more, or one fewer, input auth than tx_in_count or pq_in_count.
+    const Bytes pq = PqTx();
+    for (bool legacy : {true, false}) {
+        for (int change : {+1, -1}) {
+            Wire w = Wire::Decode(pq);
+            auto effects = TransparentEffects::Decode(w.Get(EFFECTS, 0).payload);
+            auto auth = TransparentAuth::Decode(w.Get(AUTHS, 0).payload, effects.inputs.size(), effects.pqInputs.size());
+            auto& list = legacy ? auth.legacy : auth.pq;
+            if (change > 0) {
+                list.push_back(list.back());
+            } else {
+                list.pop_back();
+            }
+            w.Get(AUTHS, 0).payload = auth.Encode();
+            ExpectParseError(w.Encode(), std::string("(d) ") + (legacy ? "legacy " : "pq ") + std::to_string(change));
+        }
+    }
+}
