@@ -625,9 +625,15 @@ public:
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nActivationHeight =
             Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;
         for (const auto& [idx, height] : upgradeOverrides) {
-            consensus.vUpgrades[idx].nActivationHeight = height;
-            // The public Testnet activation block hash does not apply at another height.
-            consensus.vUpgrades[idx].hashActivationBlock = std::nullopt;
+            if (consensus.vUpgrades[idx].nActivationHeight != height) {
+                consensus.vUpgrades[idx].nActivationHeight = height;
+                // Changing an upgrade's activation height diverges the chain from public
+                // Testnet, so public Testnet activation block hashes no longer apply to
+                // this upgrade or any subsequent upgrade.
+                for (int j = idx; j < Consensus::MAX_NETWORK_UPGRADES; ++j) {
+                    consensus.vUpgrades[j].hashActivationBlock = std::nullopt;
+                }
+            }
         }
         // A test height need not be a multiple of 3, as on Zakura's configured testnets.
         ValidateUpgradeTable(
@@ -917,6 +923,12 @@ public:
     void SetMessageStart(const CMessageHeader::MessageStartChars& messageStart)
     {
         memcpy(pchMessageStart, messageStart, CMessageHeader::MESSAGE_START_SIZE);
+    }
+
+    void ClearSeeds()
+    {
+        vSeeds.clear();
+        vFixedSeeds.clear();
     }
 
     void SetCoinbaseMustBeShielded(bool fMustBeShielded)
@@ -1285,6 +1297,8 @@ std::optional<std::string> ParseNetworkUpgradeParam(
 
 std::optional<std::string> ConfigureTestnetFromArgs()
 {
+    assert(pCurrentParams == &testNetParams);
+
     const bool fMagic = mapArgs.count("-testnetmagic") > 0;
     const std::vector<std::string>& nuparams = mapMultiArgs["-nuparams"];
     const bool fAllowUnshieldedCoinbase = mapArgs.count("-allowunshieldedcoinbase") > 0;
@@ -1336,7 +1350,9 @@ std::optional<std::string> ConfigureTestnetFromArgs()
             return strprintf("Invalid nActivationHeight (%d) for %s on Testnet: must be positive.",
                 nActivationHeight, NetworkUpgradeInfo[idx].strName);
         }
-        overrides[idx] = nActivationHeight;
+        if (!overrides.emplace(idx, nActivationHeight).second) {
+            return strprintf("Duplicate -nuparams entry for %s.", NetworkUpgradeInfo[idx].strName);
+        }
     }
 
     // Zakura rejects upgrades out of order, and an overlay that gives two upgrades the
@@ -1370,6 +1386,7 @@ std::optional<std::string> ConfigureTestnetFromArgs()
     }
     CTestNetParams& params = *configured;
     params.SetMessageStart(magic);
+    params.ClearSeeds();
     // Zakura's allow_unshielded_coinbase_spends (Transaction::coinbase_spend_restriction).
     params.SetCoinbaseMustBeShielded(!GetBoolArg("-allowunshieldedcoinbase", false));
     testNetParams = params;

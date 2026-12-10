@@ -264,7 +264,7 @@ namespace Consensus {
             return FundingStreamError::CANOPY_NOT_ACTIVE;
         }
 
-        if (endHeight < startHeight) {
+        if (endHeight <= startHeight) {
             return FundingStreamError::ILLEGAL_RANGE;
         }
 
@@ -403,6 +403,9 @@ namespace Consensus {
         int startHeight,
         int endHeight)
     {
+        if (endHeight <= startHeight) {
+            GetFundingStreamOrThrow()(FundingStreamError::ILLEGAL_RANGE);
+        }
         auto intervalCount = FundingPeriodIndex(startHeight, endHeight - 1) + 1;
         std::vector<FundingStreamRecipient> recipients(intervalCount, Lockbox());
         auto validationResult = FundingStream::ValidateFundingStream(

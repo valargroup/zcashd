@@ -1006,6 +1006,47 @@ bool ValidateZcashdSidecarPeerLock(std::string* error)
     return true;
 }
 
+bool ValidateNetworkForkOptions(std::string* error)
+{
+    if (error != nullptr) {
+        error->clear();
+    }
+
+    const std::string networkId = Params().NetworkIDString();
+    if (networkId == "test") {
+        // -testnetmagic, Testnet -nuparams and -allowunshieldedcoinbase configure a
+        // private fork of Testnet, as Zakura's configured Testnet does.
+        if (auto configError = ConfigureTestnetFromArgs()) {
+            if (error != nullptr) {
+                *error = *configError;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    if (mapArgs.count("-testnetmagic")) {
+        if (error != nullptr) {
+            *error = "-testnetmagic may only be used on testnet.";
+        }
+        return false;
+    }
+    if (mapArgs.count("-allowunshieldedcoinbase")) {
+        if (error != nullptr) {
+            *error = "-allowunshieldedcoinbase may only be used on testnet with -testnetmagic.";
+        }
+        return false;
+    }
+    const auto nuparamsIt = mapMultiArgs.find("-nuparams");
+    if (nuparamsIt != mapMultiArgs.end() && !nuparamsIt->second.empty() && networkId != "regtest") {
+        if (error != nullptr) {
+            *error = "Network upgrade parameters may only be overridden on regtest, or on testnet with -testnetmagic.";
+        }
+        return false;
+    }
+    return true;
+}
+
 void InitLogging()
 {
     fPrintToConsole = GetBoolArg("-printtoconsole", false);
@@ -1326,33 +1367,24 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
         return InitError("-regtestacceptunvalidatedpow may only be used on regtest.");
     }
 
-    if (chainparams.NetworkIDString() == "test") {
-        // -testnetmagic, Testnet -nuparams and -allowunshieldedcoinbase configure a
-        // private fork of Testnet, as Zakura's configured Testnet does.
-        if (auto error = ConfigureTestnetFromArgs()) {
-            return InitError(*error);
+    std::string networkForkError;
+    if (!ValidateNetworkForkOptions(&networkForkError)) {
+        return InitError(networkForkError);
+    }
+
+    if (chainparams.NetworkIDString() == "test" && mapArgs.count("-testnetmagic")) {
+        const auto& magic = chainparams.MessageStart();
+        LogPrintf("Configured Testnet: network magic %s, coinbase must be shielded: %d\n",
+            HexStr(magic, magic + CMessageHeader::MESSAGE_START_SIZE),
+            chainparams.GetConsensus().fCoinbaseMustBeShielded);
+        for (const auto& value : mapMultiArgs["-nuparams"]) {
+            LogPrintf("Setting network upgrade activation parameters for %s\n", value);
         }
-        if (mapArgs.count("-testnetmagic")) {
-            const auto& magic = chainparams.MessageStart();
-            LogPrintf("Configured Testnet: network magic %s, coinbase must be shielded: %d\n",
-                HexStr(magic, magic + CMessageHeader::MESSAGE_START_SIZE),
-                chainparams.GetConsensus().fCoinbaseMustBeShielded);
-            for (const auto& value : mapMultiArgs["-nuparams"]) {
-                LogPrintf("Setting network upgrade activation parameters for %s\n", value);
-            }
-        }
-    } else if (mapArgs.count("-testnetmagic")) {
-        return InitError("-testnetmagic may only be used on testnet.");
-    } else if (mapArgs.count("-allowunshieldedcoinbase")) {
-        return InitError("-allowunshieldedcoinbase may only be used on testnet with -testnetmagic.");
     }
 
     auto maxUpgradeHeight = Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;
-    if (!mapMultiArgs["-nuparams"].empty() && chainparams.NetworkIDString() != "test") {
+    if (!mapMultiArgs["-nuparams"].empty() && chainparams.NetworkIDString() == "regtest") {
         // Allow overriding network upgrade parameters for testing
-        if (chainparams.NetworkIDString() != "regtest") {
-            return InitError("Network upgrade parameters may only be overridden on regtest, or on testnet with -testnetmagic.");
-        }
         const std::vector<std::string>& deployments = mapMultiArgs["-nuparams"];
         for (const auto& value : deployments) {
             Consensus::UpgradeIndex idx;
@@ -1362,7 +1394,8 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
             }
             UpdateNetworkUpgradeParameters(idx, nActivationHeight);
             maxUpgradeHeight = std::max(maxUpgradeHeight, nActivationHeight);
-            LogPrintf("Setting network upgrade activation parameters for %s to height=%d\n", value, nActivationHeight);
+            LogPrintf("Setting network upgrade activation parameters for %s to height=%d\n",
+                HexInt(NetworkUpgradeInfo[idx].nBranchId), nActivationHeight);
         }
 
         // To make testing easier (this code path is active only for regtest), activate missing network versions,
