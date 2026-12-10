@@ -255,6 +255,13 @@ CTransaction::CTransaction() : nVersion(CTransaction::SPROUT_MIN_CURRENT_VERSION
                                ironwoodBundle(),
                                vJoinSplit(), joinSplitPubKey(), joinSplitSig() { }
 
+static bool HasV7Header(const CMutableTransaction& tx)
+{
+    return tx.fOverwintered &&
+        tx.nVersion == V7_TX_VERSION &&
+        tx.nVersionGroupId == V7_VERSION_GROUP_ID;
+}
+
 CTransaction::CTransaction(const CMutableTransaction &tx) : nVersion(tx.nVersion), fOverwintered(tx.fOverwintered), nVersionGroupId(tx.nVersionGroupId), nExpiryHeight(tx.nExpiryHeight),
                                                             nConsensusBranchId(tx.nConsensusBranchId),
                                                             vin(tx.vin), vout(tx.vout), nLockTime(tx.nLockTime),
@@ -262,7 +269,7 @@ CTransaction::CTransaction(const CMutableTransaction &tx) : nVersion(tx.nVersion
                                                             orchardBundle(tx.orchardBundle),
                                                             ironwoodBundle(tx.ironwoodBundle),
                                                             vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig),
-                                                            v7Data(tx.v7Data)
+                                                            v7Data(HasV7Header(tx) ? tx.v7Data : std::nullopt)
 {
     UpdateHash();
 }
@@ -278,7 +285,7 @@ CTransaction::CTransaction(
                               orchardBundle(tx.orchardBundle),
                               ironwoodBundle(tx.ironwoodBundle),
                               vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig),
-                              v7Data(tx.v7Data)
+                              v7Data(HasV7Header(tx) ? tx.v7Data : std::nullopt)
 {
     assert(evilDeveloperFlag);
 }
@@ -293,7 +300,7 @@ CTransaction::CTransaction(CMutableTransaction &&tx) : nVersion(tx.nVersion),
                                                        ironwoodBundle(std::move(tx.ironwoodBundle)),
                                                        vJoinSplit(std::move(tx.vJoinSplit)),
                                                        joinSplitPubKey(std::move(tx.joinSplitPubKey)), joinSplitSig(std::move(tx.joinSplitSig)),
-                                                       v7Data(std::move(tx.v7Data))
+                                                       v7Data(HasV7Header(tx) ? std::move(tx.v7Data) : std::nullopt)
 {
     UpdateHash();
 }
