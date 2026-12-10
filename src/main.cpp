@@ -5895,8 +5895,10 @@ bool static ConnectTip(CValidationState& state, const CChainParams& chainparams,
     std::list<CTransaction> txConflicted;
     mempool.removeForBlock(pblock->vtx, pindexNew->nHeight, txConflicted);
 
-    // Remove transactions that expire at new block height from mempool
-    auto ids = mempool.removeExpired(pindexNew->nHeight);
+    // Remove the transactions that the next block cannot include: those whose expiry
+    // height is at most the new tip's. Zakura removes them at the same tip
+    // (`expired_transaction_ids`).
+    auto ids = mempool.removeExpired(pindexNew->nHeight + 1);
 
     for (auto id : ids) {
         uiInterface.NotifyTxExpiration(id);
