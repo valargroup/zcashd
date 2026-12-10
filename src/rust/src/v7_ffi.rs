@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use zcash_encoding::Vector;
 use zcash_primitives::transaction::{
-    v7::{BundleId, PQ_FORMAT_0},
+    v7::{BundleId, TransactionRuleError, PQ_FORMAT_0},
     Transaction, TxVersion,
 };
 use zcash_protocol::{
@@ -33,7 +33,9 @@ use zcash_protocol::{
 };
 
 use crate::{
-    bridge::ffi::{LockboxDeposit, PqInput, PqOutput, V7Shape, ValuePool as OrchardValuePool},
+    bridge::ffi::{
+        LockboxDeposit, PqInput, PqOutput, RuleCode, V7Shape, ValuePool as OrchardValuePool,
+    },
     ffi_guard::guard_result,
     orchard_bundle::Bundle as OrchardBundle,
     orchard_ffi::BatchValidator as OrchardBatchValidator,
@@ -241,9 +243,50 @@ impl Tx {
         })
     }
 
-    /// Runs Common's local v7 rules and returns a rule code, 0 when every rule holds.
+    /// Runs Common's local v7 rules and returns the `RuleCode` of the first rule that the
+    /// transaction breaks, or `RuleCode::Valid`.
+    ///
+    /// The rules run on the `Authorized` transaction that `Transaction::read` returned, so
+    /// they include Common #870's PQ input script size, which other authorization states
+    /// skip. They need neither the block nor the spent coins.
     pub(crate) fn check_rules(&self) -> Result<u32, String> {
-        stub("v7::Tx::check_rules")
+        guard_result("v7::Tx::check_rules", || {
+            let code = match self.inner().check_v7_transaction_rules() {
+                Ok(()) => RuleCode::Valid,
+                Err(error) => rule_code(error),
+            };
+            Ok::<_, String>(code.repr)
+        })
+    }
+}
+
+/// Returns the code of the rule that `error` reports.
+fn rule_code(error: TransactionRuleError) -> RuleCode {
+    use TransactionRuleError as E;
+    match error {
+        E::CoinbaseFeeNegative => RuleCode::CoinbaseFeeNegative,
+        E::FeePositive => RuleCode::FeePositive,
+        E::CoinbaseDeltaMismatch => RuleCode::CoinbaseDeltaMismatch,
+        E::UnassignedLockbox(_) => RuleCode::UnassignedLockbox,
+        E::CoinbaseExpiryMismatch => RuleCode::CoinbaseExpiryMismatch,
+        E::CoinbaseOrchardActions => RuleCode::CoinbaseOrchardActions,
+        E::CoinbaseSaplingOutputs => RuleCode::CoinbaseSaplingOutputs,
+        E::NoSpendsOrOutputs(_) => RuleCode::NoSpendsOrOutputs,
+        E::OrchardBalanceNegative => RuleCode::OrchardBalanceNegative,
+        E::SaplingBalanceNegative => RuleCode::SaplingBalanceNegative,
+        E::NsmDeltaPositive => RuleCode::NsmDeltaPositive,
+        E::TooManyInputs => RuleCode::TooManyInputs,
+        E::PqInputScriptTooLarge(_) => RuleCode::PqInputScriptTooLarge,
+        E::NullPrevout => RuleCode::NullPrevout,
+        E::DuplicatePrevout => RuleCode::DuplicatePrevout,
+        E::TransparentOutputTotalTooLarge => RuleCode::TransparentOutputTotalTooLarge,
+        E::TransparentDeltaMismatch => RuleCode::TransparentDeltaMismatch,
+        E::NoInputs => RuleCode::NoInputs,
+        E::NoOutputs => RuleCode::NoOutputs,
+        E::Unbalanced => RuleCode::Unbalanced,
+        // A rule that a later Common adds. Moving the Common pin enforces it, as in
+        // Zakura (`zakura-consensus/src/transaction/zip248.rs` `rule_error`).
+        _ => RuleCode::Other,
     }
 }
 
@@ -331,8 +374,12 @@ mod tests {
         value::{ZatBalance, Zatoshis},
     };
 
-    use super::{parse_after_header, stub, Precomputed, Tx, V7_HEADER};
-    use crate::ffi_guard::{test_only_arm_panic, test_only_disarm_panic, PANIC_PREFIX};
+    use super::{parse_after_header, rule_code, stub, Precomputed, Tx, V7_HEADER};
+    use crate::{
+        bridge::ffi::RuleCode,
+        ffi_guard::{test_only_arm_panic, test_only_disarm_panic, PANIC_PREFIX},
+        test_harness_ffi::test_only_v7_builder,
+    };
 
     /// A v7 transaction with one legacy input and one legacy output, and its encoding.
     fn legacy_v7() -> (Tx, Vec<u8>) {
@@ -411,12 +458,77 @@ mod tests {
     }
 
     #[test]
+    fn check_rules_accepts_a_valid_transaction() {
+        let (tx, _) = legacy_v7();
+        assert_eq!(tx.check_rules().unwrap(), RuleCode::Valid.repr);
+    }
+
+    /// Each rule of `check_v7_transaction_rules` maps to its own code, so C++ can give
+    /// each its own reject reason.
+    #[test]
+    fn every_rule_has_its_own_code() {
+        use std::collections::BTreeSet;
+        use zcash_primitives::transaction::v7::{BundleType, LockboxId, TransactionRuleError as E};
+
+        let errors = [
+            E::CoinbaseFeeNegative,
+            E::FeePositive,
+            E::CoinbaseDeltaMismatch,
+            E::UnassignedLockbox(LockboxId::new(7).unwrap()),
+            E::CoinbaseExpiryMismatch,
+            E::CoinbaseOrchardActions,
+            E::CoinbaseSaplingOutputs,
+            E::NoSpendsOrOutputs(BundleType::ORCHARD),
+            E::OrchardBalanceNegative,
+            E::SaplingBalanceNegative,
+            E::NsmDeltaPositive,
+            E::TooManyInputs,
+            E::PqInputScriptTooLarge(0),
+            E::NullPrevout,
+            E::DuplicatePrevout,
+            E::TransparentOutputTotalTooLarge,
+            E::TransparentDeltaMismatch,
+            E::NoInputs,
+            E::NoOutputs,
+            E::Unbalanced,
+        ];
+        let codes: BTreeSet<u32> = errors.iter().map(|e| rule_code(*e).repr).collect();
+        assert_eq!(codes.len(), errors.len());
+        assert!(!codes.contains(&RuleCode::Valid.repr));
+        assert!(!codes.contains(&RuleCode::Other.repr));
+        // Both payloads of a variant share its code.
+        assert_eq!(
+            rule_code(E::NoSpendsOrOutputs(BundleType::IRONWOOD)).repr,
+            RuleCode::NoSpendsOrOutputs.repr
+        );
+    }
+
+    /// nu8-382 (Common #870): the rules check the PQ input script size of a parsed
+    /// transaction, whose authorization is `Authorized`, without the spent coins.
+    #[test]
+    fn check_rules_limits_the_pq_input_script_size() {
+        const MAX_INPUT_SCRIPT_BYTES: usize = 174_080;
+        let code = |script_len: usize| {
+            let mut builder = test_only_v7_builder();
+            builder.add_legacy_input([1; 32], 0, &[0x51], 0xffff_ffff, 2000);
+            builder.add_pq_input([2; 32], 0, &vec![0x51; script_len], 0xffff_ffff, 1000);
+            builder.add_legacy_output(3000, &[0x51]);
+            let bytes = builder.build().unwrap();
+            parse_after_header(V7_HEADER, &bytes[8..])
+                .unwrap()
+                .check_rules()
+                .unwrap()
+        };
+        assert_eq!(code(MAX_INPUT_SCRIPT_BYTES), RuleCode::Valid.repr);
+        assert_eq!(
+            code(MAX_INPUT_SCRIPT_BYTES + 1),
+            RuleCode::PqInputScriptTooLarge.repr
+        );
+    }
+
+    #[test]
     fn stubs_return_errors() {
         let (tx, _) = legacy_v7();
-        assert!(tx
-            .check_rules()
-            .unwrap_err()
-            .contains("v7::Tx::check_rules"));
         assert!(super::v7_precompute(&tx, &[], &[]).is_err());
         assert!(Precomputed(()).verify_pq_input(0).is_err());
     }
