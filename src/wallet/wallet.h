@@ -1061,6 +1061,13 @@ public:
     bool HasTransparentCoinbase() const;
 
     /**
+     * Returns true if any input comes from outside the Sapling pool (ZIP 219).
+     */
+    bool HasNonSaplingInputs() const {
+        return !utxos.empty() || !sproutNoteEntries.empty() || !orchardNoteMetadata.empty();
+    }
+
+    /**
      * List spendable inputs in zrpcunsafe log entries.
      */
     void LogInputs(const AsyncRPCOperationId& id) const;

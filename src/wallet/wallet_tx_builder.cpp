@@ -297,6 +297,17 @@ ResolveNetPayment(
         });
 }
 
+/** Returns true if `consensusBranchId` is the branch of NU8 or of a later upgrade. */
+static bool BranchFromNU8(uint32_t consensusBranchId)
+{
+    for (int idx = Consensus::UPGRADE_NU8; idx < Consensus::MAX_NETWORK_UPGRADES; idx++) {
+        if (NetworkUpgradeInfo[idx].nBranchId == consensusBranchId) {
+            return true;
+        }
+    }
+    return false;
+}
+
 tl::expected<ChangeAddress, AddressResolutionError>
 WalletTxBuilder::GetChangeAddress(
         CWallet& wallet,
@@ -305,10 +316,17 @@ WalletTxBuilder::GetChangeAddress(
         const Payments& resolvedPayments,
         const TransactionStrategy& strategy,
         bool afterNU5,
-        bool allowOrchard) const
+        bool allowOrchard,
+        uint32_t consensusBranchId) const
 {
     // Determine the account we're sending from.
     auto sendFromAccount = wallet.FindAccountForSelector(selector).value_or(ZCASH_LEGACY_ACCOUNT);
+
+    // ZIP 219: from NU8, change goes to Sapling only when every input is a Sapling note.
+    // Without another change pool, Sapling change stays, and PrepareTransaction refuses
+    // the transaction with Zip219SaplingOutputError.
+    bool dropSaplingChange =
+        BranchFromNU8(consensusBranchId) && spendable.HasNonSaplingInputs();
 
     auto getAllowedChangePools = [&](const std::set<ReceiverType>& receiverTypes) {
         std::set<OutputPool> result{resolvedPayments.GetRecipientPools()};
@@ -336,6 +354,9 @@ WalletTxBuilder::GetChangeAddress(
                     }
                     break;
             }
+        }
+        if (dropSaplingChange) {
+            result.erase(OutputPool::Sapling);
         }
         return result;
     };
@@ -370,13 +391,18 @@ WalletTxBuilder::GetChangeAddress(
 
     auto changeAddressForZUFVK = [&](
             const ZcashdUnifiedFullViewingKey& zufvk,
-            const std::set<ReceiverType>& receiverTypes) {
+            const std::set<ReceiverType>& receiverTypes)
+        -> tl::expected<ChangeAddress, AddressResolutionError> {
         auto addr = zufvk.GetChangeAddress(getAllowedChangePools(receiverTypes));
-        assert(addr.has_value());
+        if (!addr.has_value()) {
+            // Only without Sapling change, which the caller then restores.
+            assert(dropSaplingChange);
+            return tl::make_unexpected(AddressResolutionError::CouldNotResolveReceiver);
+        }
         return addr.value();
     };
 
-    return examine(selector.GetPattern(), match {
+    auto resolve = [&]() { return examine(selector.GetPattern(), match {
         [&](const CKeyID&) {
             return changeAddressForTransparentSelector({ReceiverType::P2PKH});
         },
@@ -429,7 +455,14 @@ WalletTxBuilder::GetChangeAddress(
                 });
 
         }
-    });
+    }); };
+
+    auto result = resolve();
+    if (!result.has_value() && dropSaplingChange) {
+        dropSaplingChange = false;
+        result = resolve();
+    }
+    return result;
 }
 
 tl::expected<TransactionEffects, InputSelectionError>
@@ -570,6 +603,16 @@ WalletTxBuilder::PrepareTransaction(
         {
             return tl::make_unexpected(IronwoodUnsupportedError::UnsupportedReceiver);
         }
+    }
+
+    // ZIP 219: from NU8 a wallet MUST NOT create a transaction with Sapling outputs and any
+    // input from outside the Sapling pool. Change is among the resolved payments. The
+    // builder's padding outputs carry no value, so they do not count.
+    if (consensus.NetworkUpgradeActive(chain.Height() + 1, Consensus::UPGRADE_NU8)
+        && resolvedSelection.GetPayments().HasSaplingRecipient()
+        && resolvedSelection.GetInputs().HasNonSaplingInputs())
+    {
+        return tl::make_unexpected(Zip219SaplingOutputError());
     }
 
     // ZIP 218: from NU7 a block holds at most SAPLING_BLOCK_IO_LIMIT Sapling spends and
@@ -794,7 +837,8 @@ WalletTxBuilder::IterateLimit(
                         resolved,
                         strategy,
                         afterNU5,
-                        allowOrchard);
+                        allowOrchard,
+                        consensusBranchId);
 
                 if (maybeChangeAddr.has_value()) {
                     changeAddr = maybeChangeAddr.value();
@@ -936,7 +980,8 @@ WalletTxBuilder::ResolveInputsAndPayments(
                     resolved,
                     strategy,
                     afterNU5,
-                    allowOrchard);
+                    allowOrchard,
+                    consensusBranchId);
 
             if (maybeChangeAddr.has_value()) {
                 changeAddr = maybeChangeAddr.value();
