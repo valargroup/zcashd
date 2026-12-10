@@ -1000,3 +1000,20 @@ TEST_F(NU8Vectors, MapOrderTable) {
         }
     }
 }
+
+// case-16 (tab:variant): (a) (0,0) in mEffectBundles with (0,1) in mAuthBundles is
+// rejected: Zakura finds it unregistered ([Zcodec]:208) and Common reports
+// InconsistentVariant; the verdict is the same and the class differs. (b) (0,0) in
+// mAuthBundles without an effect fails AuthWithoutEffect ([Zcodec]:196).
+TEST_F(NU8Vectors, VariantTable) {
+    {
+        Wire w = Wire::Decode(LegacyTx());
+        w.Get(AUTHS, 0).variant = 1;
+        ExpectParseError(w.Encode(), "(a)", "uses different variants across maps");
+    }
+    {
+        Wire w = Wire::Decode(LegacyTx());
+        w.Remove(EFFECTS, 0);
+        ExpectParseError(w.Encode(), "(b)", "has no effecting bundle");
+    }
+}
