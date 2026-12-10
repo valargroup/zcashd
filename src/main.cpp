@@ -6916,17 +6916,22 @@ static bool ContextualCheckBlockUnguarded(
     // section '6.8 Bitcoin Improvement Proposals').
     if (nHeight > 0)
     {
-        // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
-        // vin[0]; its coinbase bundle carries the block height.
+        // ZIP 248: a v7 coinbase transaction has no coinbase script. Its coinbase bundle's
+        // `blockHeight` MUST equal the block height, compared as an unsigned 32-bit value.
         if (block.vtx[0].IsV7()) {
-            return state.DoS(100, error("%s: v7 coinbase transactions are not supported yet", __func__),
-                             REJECT_INVALID, "bad-cb-v7-unsupported");
-        }
-        CScript expect = CScript() << nHeight;
-        if (block.vtx[0].vin[0].scriptSig.size() < expect.size() ||
-            !std::equal(expect.begin(), expect.end(), block.vtx[0].vin[0].scriptSig.begin())) {
-            return state.DoS(100, error("%s: block height mismatch in coinbase", __func__),
-                             REJECT_INVALID, "bad-cb-height");
+            const v7::V7Shape& shape = block.vtx[0].GetV7().GetShape();
+            if (!V7CoinbaseHeightIs(shape, nHeight)) {
+                return state.DoS(100, error("%s: v7 coinbase blockHeight %u is not the block height %d", __func__,
+                                            shape.block_height, nHeight),
+                                 REJECT_INVALID, "bad-cb-v7-height-mismatch");
+            }
+        } else {
+            CScript expect = CScript() << nHeight;
+            if (block.vtx[0].vin[0].scriptSig.size() < expect.size() ||
+                !std::equal(expect.begin(), expect.end(), block.vtx[0].vin[0].scriptSig.begin())) {
+                return state.DoS(100, error("%s: block height mismatch in coinbase", __func__),
+                                 REJECT_INVALID, "bad-cb-height");
+            }
         }
     }
 
