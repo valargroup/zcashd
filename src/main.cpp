@@ -888,7 +888,7 @@ unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans) EXCLUSIVE_LOCKS_REQUIRE
 bool IsFinalTx(const CTransaction &tx, int nBlockHeight, int64_t nBlockTime)
 {
     // The lock time of a v7 transaction is its transparent bundle's, and 0 without legacy
-    // or PQ inputs (ZIP 248 "Transaction lock time"). V7Data sets nLockTime to it.
+    // or PQ inputs (ZIP 248 "Transparent Bundle"). V7Data sets nLockTime to it.
     if (tx.nLockTime == 0)
         return true;
     if ((int64_t)tx.nLockTime < ((int64_t)tx.nLockTime < LOCKTIME_THRESHOLD ? (int64_t)nBlockHeight : nBlockTime))
@@ -3242,7 +3242,7 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
                 }
 
                 // Ensure that coinbases cannot be spent to transparent outputs, legacy or
-                // PQ (ZIP 248 "PQ transparent coinbase outputs"). Zakura counts PQ outputs
+                // PQ (ZIP 273 "Consensus rules"). Zakura counts PQ outputs
                 // as transparent outputs in `coinbase_spend_restriction`
                 // (zakura-chain/src/transaction.rs:648-662).
                 // Disabled on regtest, as Zakura's Regtest disables it too
