@@ -1052,7 +1052,7 @@ public:
         consensus.vUpgrades[idx].nActivationHeight = nActivationHeight;
     }
 
-    void UpdateFundingStreamParameters(Consensus::FundingStreamIndex idx, Consensus::FundingStream fs)
+    void UpdateFundingStreamParameters(Consensus::FundingStreamIndex idx, std::optional<Consensus::FundingStream> fs)
     {
         assert(idx >= Consensus::FIRST_FUNDING_STREAM && idx < Consensus::MAX_FUNDING_STREAMS);
         consensus.vFundingStreams[idx] = fs;
@@ -1060,7 +1060,7 @@ public:
 
     void UpdateOnetimeLockboxDisbursementParameters(
         Consensus::OnetimeLockboxDisbursementIndex idx,
-        Consensus::OnetimeLockboxDisbursement ld)
+        std::optional<Consensus::OnetimeLockboxDisbursement> ld)
     {
         assert(idx >= Consensus::FIRST_ONETIME_LOCKBOX_DISBURSEMENT && idx < Consensus::MAX_ONETIME_LOCKBOX_DISBURSEMENTS);
         consensus.vOnetimeLockboxDisbursements[idx] = ld;
@@ -1233,14 +1233,14 @@ void UpdateNetworkUpgradeParameters(Consensus::UpgradeIndex idx, int nActivation
     regTestParams.UpdateNetworkUpgradeParameters(idx, nActivationHeight);
 }
 
-void UpdateFundingStreamParameters(Consensus::FundingStreamIndex idx, Consensus::FundingStream fs)
+void UpdateFundingStreamParameters(Consensus::FundingStreamIndex idx, std::optional<Consensus::FundingStream> fs)
 {
     regTestParams.UpdateFundingStreamParameters(idx, fs);
 }
 
 void UpdateOnetimeLockboxDisbursementParameters(
     Consensus::OnetimeLockboxDisbursementIndex idx,
-    Consensus::OnetimeLockboxDisbursement ld)
+    std::optional<Consensus::OnetimeLockboxDisbursement> ld)
 {
     regTestParams.UpdateOnetimeLockboxDisbursementParameters(idx, ld);
 }
