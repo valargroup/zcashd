@@ -1622,6 +1622,55 @@ bool ContextualCheckTransaction(
     return true;
 }
 
+/**
+ * Queues the shielded bundles of the v7 transaction `tx` for batch validation. Each
+ * signature is checked against its own ZIP 248 digest, which `txdata` holds.
+ *
+ * Missing digests are a local failure (`CValidationState::Error`), as in Zakura
+ * (`V7ShieldedSighashesUnavailable`): `CheckTxInputs` has already rejected every
+ * transaction whose coins leave them undefined.
+ */
+static bool QueueV7ShieldedAuthValidation(
+        const CTransaction& tx,
+        const PrecomputedTransactionData& txdata,
+        CValidationState &state,
+        std::optional<rust::Box<sapling::BatchValidator>>& saplingAuth,
+        std::optional<rust::Box<orchard::BatchValidator>>& orchardAuth,
+        int dosLevelPotentiallyRelaxing)
+{
+    const bool checkSapling = saplingAuth.has_value() && tx.GetSaplingBundle().IsPresent();
+    const bool checkOrchard = orchardAuth.has_value() &&
+        (tx.GetOrchardBundle().IsPresent() || tx.GetIronwoodBundle().IsPresent());
+    // ConnectBlock passes no batch validators below the last checkpoint.
+    if (!checkSapling && !checkOrchard) {
+        return true;
+    }
+    if (!txdata.v7Precomputed.has_value()) {
+        return state.Error("ContextualCheckShieldedInputs(): no v7 signature digests");
+    }
+    const v7::Precomputed& precomputed = *txdata.v7Precomputed.value();
+
+    try {
+        if (checkSapling &&
+            !tx.GetSaplingBundle().QueueAuthValidationV7(*saplingAuth.value(), precomputed))
+        {
+            return state.DoS(
+                dosLevelPotentiallyRelaxing,
+                error("ContextualCheckShieldedInputs(): Sapling bundle invalid"),
+                REJECT_INVALID, "bad-txns-sapling-bundle-invalid");
+        }
+        if (checkOrchard) {
+            tx.GetOrchardBundle().QueueAuthValidationV7(
+                *orchardAuth.value(), precomputed, orchard::OrchardValuePool::Orchard);
+            tx.GetIronwoodBundle().QueueAuthValidationV7(
+                *orchardAuth.value(), precomputed, orchard::OrchardValuePool::Ironwood);
+        }
+    } catch (const rust::Error& e) {
+        return state.Error(strprintf("ContextualCheckShieldedInputs(): %s", e.what()));
+    }
+    return true;
+}
+
 bool ContextualCheckShieldedInputs(
         const CTransaction& tx,
         const PrecomputedTransactionData& txdata,
@@ -1649,6 +1698,12 @@ bool ContextualCheckShieldedInputs(
     // network upgrade is implemented), we need to account for IBD mode.
     auto dosLevelPotentiallyRelaxing = isMined ? DOS_LEVEL_BLOCK : (
         isInitBlockDownload(consensus) ? 0 : DOS_LEVEL_MEMPOOL);
+
+    // A v7 transaction has no JoinSplits, and no digest that its shielded signatures share.
+    if (tx.IsV7()) {
+        return QueueV7ShieldedAuthValidation(
+            tx, txdata, state, saplingAuth, orchardAuth, dosLevelPotentiallyRelaxing);
+    }
 
     auto prevConsensusBranchId = PrevEpochBranchId(consensusBranchId, consensus);
     uint256 dataToBeSigned;
