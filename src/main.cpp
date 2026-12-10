@@ -1299,16 +1299,6 @@ bool ContextualCheckTransaction(
             REJECT_INVALID, "bad-tx-v7-before-nu8");
     }
 
-    // TEMPORARY (lane pools-1 removes this): zcashd does not yet count a v7 transaction's
-    // ZIP 233 amount, so it would miscount an NSM removal. Reject these v7 transactions
-    // instead. No public network activates NU8 before pools-1 lands.
-    if (tx.IsV7() && tx.GetV7().GetShape().nsm_delta != 0) {
-        return state.DoS(
-            dosLevelPotentiallyRelaxing,
-            error("ContextualCheckTransaction(): v7 NSM removals are not supported yet"),
-            REJECT_INVALID, "bad-tx-v7-unsupported");
-    }
-
     // Rules that apply to NU5 or later:
     if (nu5Active) {
         // Reject transactions with invalid version group id
@@ -2505,7 +2495,10 @@ static bool AcceptToMemoryPoolUnguarded(
         } catch (const std::runtime_error& e) {
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-output-value-out-of-range");
         }
-        CAmount nFees = nValueIn-nValueOut;
+        // The fee of a v7 transaction is its negated fee delta, which leaves out a ZIP 233
+        // removal (ZIP 248 "ValuePoolDelta"); ContextualCheckInputs below checks that it
+        // equals the value in less the value out and the removal.
+        CAmount nFees = tx.IsV7() ? -tx.GetV7().GetShape().fee_delta : nValueIn - nValueOut;
         // nModifiedFees includes any fee deltas from PrioritiseTransaction
         CAmount nModifiedFees = nFees;
         pool.ApplyDelta(hash, nModifiedFees);
@@ -4642,6 +4635,20 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
             if (!MoneyDeltaRange(chainSupplyDelta)) {
                 return state.DoS(100, error("%s: chain supply delta out of range: %d at height %d", __func__, chainSupplyDelta, pindex->nHeight),
                     REJECT_INVALID, "bad-chain-supply-delta-out-of-range");
+            }
+
+            // ZIP 233: the `zip233_amount` of a v7 transaction, its negated NSM delta, goes
+            // into no chain value pool, so it leaves the chain supply when the transaction
+            // is applied, and NextNSMValueBalance credits it to the NSM value balance. A
+            // coinbase transaction's amount already reduces its outputs, which the other
+            // branch adds. Zakura: `Block::nsm_value_balance_change`
+            // (zakura-chain/src/block.rs).
+            if (tx.IsV7()) {
+                chainSupplyDelta += tx.GetV7().GetShape().nsm_delta;
+                if (!MoneyDeltaRange(chainSupplyDelta)) {
+                    return state.DoS(100, error("%s: chain supply delta out of range: %d at height %d", __func__, chainSupplyDelta, pindex->nHeight),
+                        REJECT_INVALID, "bad-chain-supply-delta-out-of-range");
+                }
             }
         }
 
