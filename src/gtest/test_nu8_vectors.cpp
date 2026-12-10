@@ -925,3 +925,53 @@ TEST_F(NU8Vectors, EmptyBundlesTable) {
         ExpectParseError(w.Encode(), "(c) type " + std::to_string(type), "empty v7 Orchard-protocol bundle");
     }
 }
+
+// case-13, case-14 (tab:pairs-registry): every (t, v) with t, v <= 8, plus t = 0x02000000
+// and v = 0xFFFF, in each map of B2. An unregistered pair is a parse error ("the v7 bundle
+// is not registered", [Zcodec]:208), and so is a registered pair in a map that the
+// registry forbids: fee (5) and NSM (6) in mEffectBundles or mAuthBundles, and coinbase
+// (1) in mAuthBundles ([Zcodec]:210; Common registry.rs `registration`). Other rows may
+// fail for other rules, but never for the registry.
+TEST_F(NU8Vectors, PairsRegistryTable) {
+    const Bytes valid = LegacyTx();
+    std::vector<std::pair<uint64_t, uint64_t>> pairs;
+    for (uint64_t t = 0; t <= 8; t++) {
+        for (uint64_t v = 0; v <= 8; v++) pairs.emplace_back(t, v);
+    }
+    for (uint64_t t = 0; t <= 6; t++) pairs.emplace_back(t, 0xffff);
+    pairs.emplace_back(MAX_COMPACT_SIZE, 0);
+
+    auto permitted = [](int map, uint64_t t) {
+        switch (map) {
+        case DELTAS: return t <= 6;
+        case EFFECTS: return t <= 4;
+        default: return t == 0 || (t >= 2 && t <= 4);
+        }
+    };
+    for (int map = DELTAS; map <= AUTHS; map++) {
+        for (const auto& [t, v] : pairs) {
+            Wire w = Wire::Decode(valid);
+            if (Entry* existing = w.Find(map, t)) {
+                if (existing->variant == v) continue;
+                existing->variant = v;
+            } else {
+                Entry e;
+                e.type = t;
+                e.variant = v;
+                e.delta = 1;
+                w.Insert(map, e);
+            }
+            const std::string row =
+                "map " + std::to_string(map) + " (" + std::to_string(t) + ", " + std::to_string(v) + ")";
+            auto parsed = ParseTx(w.Encode());
+            const bool registered = v == 0 && t <= 6;
+            if (!registered || !permitted(map, t)) {
+                EXPECT_FALSE(parsed.tx.has_value()) << row;
+            }
+            if (registered && permitted(map, t)) {
+                EXPECT_EQ(parsed.error.find("not registered"), std::string::npos) << row << ": " << parsed.error;
+                EXPECT_EQ(parsed.error.find("does not permit"), std::string::npos) << row << ": " << parsed.error;
+            }
+        }
+    }
+}
