@@ -5425,11 +5425,19 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
 
     // Only the dedicated sweep address opts into Ironwood. Mixed addresses keep
     // their usual funding and privacy rules even after this account receives Ironwood.
+    // From NU8 a payout may also pay PQ receivers, through the v7 builder (case-185).
     std::optional<TransactionStrategy> ironwoodPayoutStrategy;
     const auto* ua = sender ? std::get_if<UnifiedAddress>(&*sender) : nullptr;
+    const bool nu8Active = chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU8);
     if (ua && ua->GetReceiversAsParsed().size() == 1 && ua->GetOrchardReceiver() &&
-        std::all_of(recipientAddrs.begin(), recipientAddrs.end(), [](const PaymentAddress& addr) {
-            return std::holds_alternative<CKeyID>(addr) || std::holds_alternative<CScriptID>(addr);
+        std::all_of(recipientAddrs.begin(), recipientAddrs.end(), [&](const PaymentAddress& addr) {
+            if (std::holds_alternative<CKeyID>(addr) || std::holds_alternative<CScriptID>(addr)) {
+                return true;
+            }
+            // A Unified Address that resolves to its PQ receiver: it has no shielded one.
+            const auto* to = std::get_if<UnifiedAddress>(&addr);
+            return nu8Active && to != nullptr && to->GetPqReceiver().has_value()
+                && !to->GetSaplingReceiver().has_value() && !to->GetOrchardReceiver().has_value();
         })) {
         ironwoodPayoutStrategy = params.size() < 5
             ? TransactionStrategy(PrivacyPolicy::AllowRevealedRecipients)
@@ -6179,6 +6187,14 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
                     RPC_INVALID_PARAMETER,
                     "PQ coins merge only to an issued PQ address of the same account.");
         }
+        // A merge keeps the coins in the PQ pool: it pays the destination's PQ receiver,
+        // although a payment to the same address prefers its Orchard receiver (case-192,
+        // case-189; iw6-2).
+        libzcash::UnifiedAddress pqOnly;
+        if (!pqOnly.AddReceiver(destUa->GetPqReceiver().value())) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "Could not form the destination's PQ receiver.");
+        }
+        recipient.first = pqOnly;
         // A PQ merge pays a transparent receiver, so it leaves PQ coinbase coins out where
         // coinbase must be shielded.
         pqSelector = pwalletMain->ZTXOSelectorForAccount(
