@@ -93,6 +93,7 @@ BITCOIN_TESTS =\
   test/nu8_chain_setup.h \
   test/nu8_chain_tests.cpp \
   test/nu8_gate_tests.cpp \
+  test/nu8_rules_tests.cpp \
   test/pmt_tests.cpp \
   test/pow_tests.cpp \
   test/prevector_tests.cpp \
