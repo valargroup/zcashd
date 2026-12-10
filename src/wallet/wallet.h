@@ -926,8 +926,7 @@ public:
 
     /**
      * PQ coins are selected only when the pattern names `ReceiverType::PQ`: an account
-     * send selects them only from a PQ address. `SpendableInputs::Total` leaves them out
-     * until the builder can spend them.
+     * send selects them only from a PQ address.
      */
     bool IncludesPq() const {
         return receiverTypes.count(libzcash::ReceiverType::PQ) > 0;
@@ -1033,6 +1032,7 @@ public:
     std::vector<SaplingNoteEntry> saplingNoteEntries;
     std::vector<OrchardNoteMetadata> orchardNoteMetadata;
     //! Filled only for a selector that names `ReceiverType::PQ` (see `ZTXOSelector::SelectsPq`).
+    //! `LimitToAmount` never keeps them together with notes (wd-10).
     std::vector<PqCoin> pqCoins;
 
     /**
@@ -1068,8 +1068,7 @@ public:
         result += GetSproutTotal();
         result += GetSaplingTotal();
         result += GetOrchardTotal();
-        // PQ coins stay out of the total until the builder can spend them (im-wallet-4),
-        // so a send from a PQ address never counts funds it cannot use.
+        result += GetPqTotal();
         return result;
     }
 
@@ -1123,7 +1122,26 @@ public:
      * Returns true if any input comes from outside the Sapling pool (ZIP 219).
      */
     bool HasNonSaplingInputs() const {
-        return !utxos.empty() || !sproutNoteEntries.empty() || !orchardNoteMetadata.empty();
+        return !utxos.empty() || !sproutNoteEntries.empty() || !orchardNoteMetadata.empty() ||
+            !pqCoins.empty();
+    }
+
+    /** Returns true if a PQ coin is among the inputs. */
+    bool HasPqInputs() const {
+        return !pqCoins.empty();
+    }
+
+    /** Returns true if a PQ coinbase coin is among the inputs. */
+    bool HasPqCoinbase() const {
+        for (const auto& coin : pqCoins) {
+            if (coin.isCoinbase) return true;
+        }
+        return false;
+    }
+
+    /** Returns true if any Sprout, Sapling or Orchard note is among the inputs. */
+    bool HasNotes() const {
+        return !sproutNoteEntries.empty() || !saplingNoteEntries.empty() || !orchardNoteMetadata.empty();
     }
 
     /**
@@ -1540,6 +1558,8 @@ public:
     //! Set when an unlock derived queued keys: the height from which `RescanForPqWatchKeys`
     //! scans for the payments that the locked wallet could not see.
     std::optional<int> nPqRescanHeight;
+    //! The signatures that each PQ key has published (wd-13; `pqsigcount` records).
+    std::map<PqKeyOrigin, uint64_t> mapPqSigCounts;
 
     typedef std::map<unsigned int, CMasterKey> MasterKeyMap;
     MasterKeyMap mapMasterKeys;
@@ -1975,6 +1995,22 @@ public:
         const PqAccount& pqAccount);
     bool LoadPqKey(const PqKeyRecord& record);
     bool LoadPqIssued(const PqKeyOrigin& origin, const PqIssuance& issuance);
+    void LoadPqSigCount(const PqKeyOrigin& origin, uint64_t count);
+
+    //! The signatures that the key at `origin` has published.
+    uint64_t GetPqSigCount(const PqKeyOrigin& origin) const;
+
+    //! The key mode of the derived key at `origin`, if the wallet derived it.
+    std::optional<PqKeyMode> GetPqKeyMode(const PqKeyOrigin& origin) const;
+
+    //! Refuses, with the reason, if signing one input for each coin in `coins` would take
+    //! a key past its ZIP 274 budget (wd-13).
+    std::optional<std::string> CheckPqSignatureBudget(const std::vector<PqCoin>& coins) const;
+
+    //! Counts one signature for each PQ input of `tx` that spends a coin of this wallet,
+    //! then writes and flushes the new counts. Returns false if a count would pass its
+    //! budget or a write fails. `CommitTransaction` calls it before relay.
+    bool RecordPqSignatures(const CTransaction& tx);
 
     //! The wallet's PQ commit path (case-164). Commits to `key` only if its body is the
     //! single-key body of its public key and `check_body` accepts it; then raises
