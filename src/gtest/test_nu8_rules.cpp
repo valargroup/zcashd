@@ -291,6 +291,37 @@ TEST(NU8Rules, PresenceMatrix) {
     ExpectRuleReject(Build(deposit), v7::RuleCode::OrchardBalanceNegative);
 }
 
+// case-35 (nu8-267): a previous output repeated across or within the legacy and PQ input
+// lists is rejected in CheckTransaction, before any coin lookup (Common DuplicatePrevout,
+// common#827; Zakura check::spend_conflicts).
+TEST(NU8Rules, DuplicatePrevoutAcrossLists) {
+    struct Row {
+        const char* name;
+        bool firstPq;
+        bool secondPq;
+    };
+    for (const auto& row : {Row{"legacy and PQ", false, true}, Row{"PQ twice", true, true},
+                            Row{"legacy twice", false, false}}) {
+        SCOPED_TRACE(row.name);
+        for (bool repeat : {false, true}) {
+            auto builder = NewBuilder();
+            const auto add = [&](bool pq, uint32_t n) {
+                pq ? AddPqInput(builder, 1, n, 5000) : AddLegacyInput(builder, 1, n, 5000);
+            };
+            add(row.firstPq, 0);
+            add(row.secondPq, repeat ? 0 : 1);
+            AddLegacyOutput(builder, 9000);
+            builder->set_fee(1000);
+            const CTransaction tx = Build(builder);
+            if (repeat) {
+                ExpectRuleReject(tx, v7::RuleCode::DuplicatePrevout);
+            } else {
+                ExpectRulesHold(tx);
+            }
+        }
+    }
+}
+
 // case-37 (nu8-266): legacy and PQ outputs together are worth at most MAX_MONEY
 // (TransparentOutputTotalTooLarge, common#825). (a) Two PQ outputs of MAX_MONEY, (b) a
 // legacy and a PQ output summing to MAX_MONEY + 1, (c) a sum of exactly MAX_MONEY.
@@ -332,6 +363,32 @@ TEST(NU8Rules, NullPrevoutRejects) {
     ExpectRuleReject(tx, v7::RuleCode::NullPrevout);
 }
 
+// case-39 (nu8-268, nu8-47, nu8-48): PQ inputs and outputs meet ZIP 248's input and output
+// conditions, so a transaction without legacy entries is valid. Before this lane, the C++
+// source and sink checks rejected it.
+TEST(NU8Rules, PqEntriesMeetInputAndOutputConditions) {
+    auto pqOnly = NewBuilder();
+    AddPqInput(pqOnly, 3, 0, 70000);
+    pqOnly->add_pq_output(60000, v7_test::pq_commitment(1));
+    pqOnly->set_fee(10000);
+    const CTransaction tx = Build(pqOnly);
+    EXPECT_TRUE(tx.vin.empty());
+    EXPECT_TRUE(tx.vout.empty());
+    ExpectRulesHold(tx);
+
+    auto pqIn = NewBuilder();
+    AddPqInput(pqIn, 3, 0, 70000);
+    AddLegacyOutput(pqIn, 60000);
+    pqIn->set_fee(10000);
+    ExpectRulesHold(Build(pqIn));
+
+    auto pqOut = NewBuilder();
+    AddLegacyInput(pqOut, 3, 0, 70000);
+    pqOut->add_pq_output(60000, v7_test::pq_commitment(1));
+    pqOut->set_fee(10000);
+    ExpectRulesHold(Build(pqOut));
+}
+
 // case-87 (a) (nu8-37, nu8-102, nu8-104): a fee of zero has no fee delta and is valid; a
 // positive fee delta is not (FeePositive; Zakura V7FeeAddsValue).
 TEST(NU8Rules, ZeroFee) {
@@ -368,6 +425,35 @@ TEST(NU8Rules, ExplicitFeeMustBalanceTheDeltas) {
         moved->set_delta(5, -1000 - shift);
         ExpectRulesHold(Build(moved));
     }
+}
+
+// case-96 (nu8-263, nu8-268): (a) a ZIP 233 removal counts as an output, (b) a transaction
+// with no input of any kind and (c) one with no output and no removal are invalid.
+TEST(NU8Rules, NsmRemovalCountsAsOutput) {
+    auto removalOnly = NewBuilder();
+    AddLegacyInput(removalOnly, 1, 0, 5000);
+    removalOnly->set_zip233_amount(4000);
+    removalOnly->set_fee(1000);
+    const CTransaction removal = Build(removalOnly);
+    EXPECT_TRUE(removal.vout.empty());
+    EXPECT_EQ(removal.GetV7().GetShape().nsm_delta, -4000);
+    ExpectRulesHold(removal);
+
+    auto noInputs = NewBuilder();
+    AddLegacyOutput(noInputs, 1000);
+    ExpectRuleReject(Build(noInputs), v7::RuleCode::NoInputs);
+
+    auto noOutputs = NewBuilder();
+    AddLegacyInput(noOutputs, 1, 0, 5000);
+    noOutputs->set_fee(5000);
+    ExpectRuleReject(Build(noOutputs), v7::RuleCode::NoOutputs);
+
+    // The removal itself must take value out: a positive NSM delta is invalid (nu8-114,
+    // nu8-322; Zakura V7NsmAddsValue).
+    auto adds = LegacyBuilder(10000, 1000);
+    adds->set_delta(6, 1);
+    adds->set_delta(0, 999);
+    ExpectRuleReject(Build(adds), v7::RuleCode::NsmDeltaPositive);
 }
 
 // case-105 (nu8-111; the local halves of nu8-45 and nu8-260): a coinbase delta may be

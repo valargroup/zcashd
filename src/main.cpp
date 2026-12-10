@@ -1877,7 +1877,11 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
     // joinsplits or Orchard actions may be present.
     // Note that orchard_bundle.SpendsEnabled() is false when no
     // Orchard bundle is present, i.e. when nActionsOrchard == 0.
-    if (tx.vin.empty() &&
+    // A v7 transaction met ZIP 248's input and output conditions above (Common's
+    // `NoInputs` and `NoOutputs`), which also count PQ inputs and outputs, the coinbase
+    // bundle, and ZIP 233 removals.
+    if (!tx.IsV7() &&
+        tx.vin.empty() &&
         tx.vJoinSplit.empty() &&
         tx.GetSaplingSpendsCount() == 0 &&
         !orchard_bundle.SpendsEnabled() &&
@@ -1893,7 +1897,8 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
     // Sprout joinsplits or Orchard actions may be present.
     // Note that orchard_bundle.OutputsEnabled() is false when no
     // Orchard bundle is present, i.e. when nActionsOrchard == 0.
-    if (tx.vout.empty() &&
+    if (!tx.IsV7() &&
+        tx.vout.empty() &&
         tx.vJoinSplit.empty() &&
         tx.GetSaplingOutputsCount() == 0 &&
         !orchard_bundle.OutputsEnabled() &&
