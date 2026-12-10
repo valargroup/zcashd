@@ -862,23 +862,38 @@ int32_t nu8diff_check_inputs(
             ThrowState(NU8DIFF_STAGE_INPUTS, state, v);
         }
         std::vector<CTxOut> allPrevOutputs;
+        std::vector<CTxOut> pqPrevOutputs;
         try {
             for (const auto& input : parsed.vin) {
                 allPrevOutputs.push_back(view.GetOutputFor(input));
+            }
+            for (const auto& pqPrevout : parsed.GetPqPrevouts()) {
+                pqPrevOutputs.push_back(view.GetOutputFor(pqPrevout));
             }
         } catch (const std::runtime_error&) {
             // AcceptToMemoryPool rejects the same way (src/main.cpp).
             state.DoS(100, false, REJECT_INVALID, "bad-txns-input-value-out-of-range");
             ThrowState(NU8DIFF_STAGE_INPUTS, state, v);
         }
-        PrecomputedTransactionData txdata(parsed, allPrevOutputs);
+        // AcceptToMemoryPool and ConnectBlock precompute the v7 signature digests from
+        // the legacy and PQ coins; a failure there is a local error, not a verdict.
+        std::optional<PrecomputedTransactionData> txdataOpt;
+        try {
+            txdataOpt.emplace(parsed, allPrevOutputs, pqPrevOutputs);
+        } catch (const rust::Error& e) {
+            state.Error(strprintf("v7 signature digests: %s", e.what()));
+            ThrowState(NU8DIFF_STAGE_SCRIPTS, state, v);
+        }
+        PrecomputedTransactionData& txdata = txdataOpt.value();
         const Consensus::Params& consensus = Params().GetConsensus();
         uint32_t branchId = CurrentEpochBranchId(height, consensus);
 
         if (!Consensus::CheckTxInputs(parsed, state, view, height, consensus)) {
             ThrowState(NU8DIFF_STAGE_INPUTS, state, v);
         }
-        v.fee = view.GetValueIn(parsed) - parsed.GetValueOut();
+        // A v7 transaction states its fee as a value pool delta (ZIP 2002).
+        v.fee = parsed.IsV7() ? -parsed.GetV7().GetShape().fee_delta
+                              : view.GetValueIn(parsed) - parsed.GetValueOut();
 
         if (mode == NU8DIFF_MODE_BLOCK) {
             unsigned int flags = SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY;
@@ -886,8 +901,8 @@ int32_t nu8diff_check_inputs(
                 ThrowState(NU8DIFF_STAGE_SCRIPTS, state, v);
             }
         } else {
-            if (!ContextualCheckInputs(parsed, state, view, true, STANDARD_SCRIPT_VERIFY_FLAGS, true, txdata, consensus, branchId) ||
-                !ContextualCheckInputs(parsed, state, view, true, MANDATORY_SCRIPT_VERIFY_FLAGS, true, txdata, consensus, branchId)) {
+            // AcceptToMemoryPool checks once, with the consensus flags (mempool-1, mp-5).
+            if (!ContextualCheckInputs(parsed, state, view, true, MEMPOOL_SCRIPT_VERIFY_FLAGS, true, txdata, consensus, branchId)) {
                 ThrowState(NU8DIFF_STAGE_SCRIPTS, state, v);
             }
         }
@@ -1090,7 +1105,7 @@ int32_t nu8diff_policy(
             }
         }
         v.logical_actions = parsed.GetLogicalActionCount();
-        v.conventional_fee = parsed.GetConventionalFee();
+        v.conventional_fee = parsed.GetMempoolConventionalFee();
         // CTxMemPoolEntry::GetUnpaidActionCount (src/txmempool.cpp) at the given fee, at
         // the mempool's MEMPOOL_MARGINAL_FEE (mempool-1, mp-3).
         if (!parsed.IsCoinBase()) {

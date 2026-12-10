@@ -134,7 +134,8 @@ enum nu8diff_coin_kind {
 enum nu8diff_mode {
     /** The consensus flags of `ConnectBlock`. */
     NU8DIFF_MODE_BLOCK = 0,
-    /** The standard flags of `AcceptToMemoryPool`, then the mandatory flags. */
+    /** The flags of `AcceptToMemoryPool`: `MEMPOOL_SCRIPT_VERIFY_FLAGS`, which are the
+     *  consensus flags (mempool-1, mp-5). */
     NU8DIFF_MODE_MEMPOOL = 1,
 };
 
@@ -197,7 +198,8 @@ typedef struct nu8diff_verdict {
     /** `nu8diff_policy`: ZIP 317 unpaid actions at the given fee, as the mempool counts
      *  them (`CTxMemPoolEntry::GetUnpaidActionCount`). */
     uint32_t unpaid_actions;
-    /** `nu8diff_policy`: `CTransaction::GetConventionalFee()`. */
+    /** `nu8diff_policy`: `CTransaction::GetMempoolConventionalFee()`, at the mempool's
+     *  400 zatoshis per action (mp-3). */
     int64_t conventional_fee;
 
     /** `nu8diff_parse_tx`: the re-serialization; NULL elsewhere. */

@@ -362,6 +362,14 @@ TEST_F(NU8DiffAbi, CheckInputs) {
         EXPECT_EQ(v.fee, 1000);
     }
 
+    // A scriptSig with an extra item: the standard CLEANSTACK flag refused it, and the
+    // mempool now checks the consensus flags, as Zakura does (mp-5).
+    CMutableTransaction extra = V4Spend({COutPoint(funding, 0)}, {4000});
+    extra.vin[0].scriptSig = CScript() << OP_1;
+    Bytes extraTx = Serialize(CTransaction(extra));
+    EXPECT_EQ(nu8diff_check_inputs(extraTx.data(), extraTx.size(), 10, 0, coins.data(), coins.size(), NU8DIFF_MODE_MEMPOOL, &v),
+              NU8DIFF_STAGE_OK) << v.reason;
+
     // A missing input.
     EXPECT_EQ(nu8diff_check_inputs(tx.data(), tx.size(), 10, 0, nullptr, 0, NU8DIFF_MODE_BLOCK, &v),
               NU8DIFF_STAGE_INPUTS);
@@ -545,7 +553,7 @@ TEST_F(NU8DiffAbi, Policy) {
     nu8diff_verdict v;
     ASSERT_EQ(nu8diff_policy(tx.data(), tx.size(), 10, 0, &v), NU8DIFF_STAGE_OK) << v.reason;
     EXPECT_EQ(v.logical_actions, 1u);
-    EXPECT_EQ(v.conventional_fee, CAmount(MARGINAL_FEE * GRACE_ACTIONS));
+    EXPECT_EQ(v.conventional_fee, CAmount(MEMPOOL_MARGINAL_FEE * GRACE_ACTIONS));
     EXPECT_EQ(v.unpaid_actions, GRACE_ACTIONS);
     EXPECT_EQ(v.dust_outputs, 0u);
     // The mempool counts unpaid actions at MEMPOOL_MARGINAL_FEE, Zakura's 400 (mp-3).
