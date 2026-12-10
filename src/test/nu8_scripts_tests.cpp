@@ -11,6 +11,7 @@
 
 #include <rust/bridge.h>
 #include <rust/init.h>
+#include <rust/types.h>
 
 // Lane scripts-1: blocks at the NU8 height H and above whose v7 transactions spend PQ coins
 // with real Bonsai signatures. ConnectBlock queues one check job per legacy and PQ input on
@@ -391,7 +392,10 @@ BOOST_AUTO_TEST_CASE(every_pool_in_one_transaction)
 {
     // TestingSetup loads only the verifying keys; the Sapling outputs need a proving key.
     const auto sproutPath = (ZC_GetParamsDir() / "sprout-groth16.params").native();
-    init::zksnark_params(rust::String(sproutPath.data(), sproutPath.size()), true);
+    static_assert(sizeof(fs::path::value_type) == sizeof(codeunit), "librustzcash not configured correctly");
+    init::zksnark_params(
+        rust::String(reinterpret_cast<const codeunit*>(sproutPath.data()), sproutPath.size()),
+        true);
 
     Fund();
     const Seed seed = KeySeed(5);
