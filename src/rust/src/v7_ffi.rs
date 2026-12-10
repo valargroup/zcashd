@@ -34,6 +34,11 @@ use zcash_protocol::{
     consensus::BranchId,
     constants::{V7_TX_VERSION, V7_VERSION_GROUP_ID},
 };
+use zcash_script::{
+    interpreter::{CallbackTransactionSignatureChecker, Flags},
+    script::{self, Code},
+    signature::HashType,
+};
 
 use crate::{
     bridge::ffi::{
@@ -452,7 +457,6 @@ impl V7Digests {
 
     /// The transaction's PQ inputs, prepared for `PreparedPqInputs::verify`, or `None`
     /// if it has none.
-    #[allow(dead_code)] // `Precomputed::verify_pq_input` (lane scripts-1) reads it.
     pub(crate) fn pq_inputs(&self) -> Option<&Result<PreparedPqInputs, PqInputError>> {
         self.pq_inputs.as_ref()
     }
@@ -508,24 +512,212 @@ pub(crate) fn v7_pq_sigops(_tx: &Tx, _pq_spent: &[u8]) -> Result<u32, String> {
     stub("v7::pq_sigops")
 }
 
+/// The interpreter flags of every legacy input of a v7 transaction, in blocks and in the
+/// mempool: Zakura's flags for every version, and `SigHashAllOnly` for v7
+/// (`zakura-script/src/lib.rs`, `CachedFfiTransaction::is_valid`). [ZIP 248]
+/// "Bundle-local rules" allows only `SIGHASH_ALL` (`0x01`) on a nonempty signature of a
+/// sighash variant 0 input.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+fn v7_legacy_flags() -> Flags {
+    Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY | Flags::SigHashAllOnly
+}
+
 impl Precomputed {
-    /// Verifies the legacy input at `index` and returns a script error code, 0 when it
-    /// verifies.
+    /// Verifies the legacy input at `index`, which reveals `script_sig` and spends a coin
+    /// locked by `script_pubkey`, in Common's interpreter (decision D-9). Returns a
+    /// `ScriptError` code, 0 when the input verifies.
+    ///
+    /// `lock_time` is the transaction's lock time and `is_final` whether the input's
+    /// sequence number is final, for `OP_CHECKLOCKTIMEVERIFY`. Every signature check signs
+    /// the input's variant 0 digest. Returns an error if the digests are unavailable or
+    /// the transaction has no legacy input at `index`.
     pub(crate) fn verify_legacy_input(
         &self,
-        _index: u32,
-        _script_sig: &[u8],
-        _script_pubkey: &[u8],
-        _lock_time: u32,
-        _is_final: bool,
+        index: u32,
+        script_sig: &[u8],
+        script_pubkey: &[u8],
+        lock_time: u32,
+        is_final: bool,
     ) -> Result<u32, String> {
-        stub("v7::Precomputed::verify_legacy_input")
+        guard_result("v7::Precomputed::verify_legacy_input", || {
+            let digests = self.digests()?;
+            let index = usize::try_from(index).map_err(|e| e.to_string())?;
+            if index >= digests.legacy.len() {
+                return Err(format!("the v7 transaction has no legacy input {}", index));
+            }
+            let digest = digests.legacy_sighash(index);
+            // The interpreter refuses every other hash type under `SigHashAllOnly` before it
+            // asks, and variant 0 has no digest for one. `None` fails only this signature
+            // check, as Zakura's callback does.
+            let sighash = |_: &Code, hash_type: &HashType| {
+                if hash_type.raw_bits() == i32::from(SighashType::ALL.encode()) {
+                    digest
+                } else {
+                    None
+                }
+            };
+            let checker = CallbackTransactionSignatureChecker {
+                sighash: &sighash,
+                lock_time: i64::from(lock_time),
+                is_final,
+            };
+            let script = script::Raw::from_raw_parts(script_sig.to_vec(), script_pubkey.to_vec());
+            Ok(match script.eval(v7_legacy_flags(), &checker) {
+                Ok(true) => script_error::OK,
+                Ok(false) => script_error::EVAL_FALSE,
+                Err((_, error)) => script_error::of_script(&error),
+            })
+        })
     }
 
-    /// Verifies the PQ input at `index` and returns a script error code, 0 when it
+    /// Verifies the PQ input at `index` with Common's `PreparedPqInputs::verify`
+    /// ([ZIP 273] "Spending a PQ output"). Returns a `ScriptError` code, 0 when the input
     /// verifies.
-    pub(crate) fn verify_pq_input(&self, _index: u32) -> Result<u32, String> {
-        stub("v7::Precomputed::verify_pq_input")
+    ///
+    /// PQ evaluation takes no flags and no network: every PQ spend signs under the fixed
+    /// context `ZcashT` (Common #871). Returns an error if the digests are unavailable or
+    /// the transaction has no PQ input at `index`.
+    ///
+    /// [ZIP 273]: https://zips.z.cash/zip-0273
+    pub(crate) fn verify_pq_input(&self, index: u32) -> Result<u32, String> {
+        guard_result("v7::Precomputed::verify_pq_input", || {
+            let index = usize::try_from(index).map_err(|e| e.to_string())?;
+            let prepared = match self.digests()?.pq_inputs() {
+                None => return Err("the v7 transaction has no PQ inputs".into()),
+                Some(Err(error)) => return script_error::of_pq_input(error),
+                Some(Ok(prepared)) => prepared,
+            };
+            match prepared.verify(index) {
+                Ok(()) => Ok(script_error::OK),
+                Err(error) => script_error::of_pq_input(&error),
+            }
+        })
+    }
+}
+
+/// The `ScriptError` codes (`src/script/script_error.h`) that the v7 input checks return.
+/// C++ reads each code as a `ScriptError`, so each constant equals its enum value.
+mod script_error {
+    use transparent::pq::output::Error as OutputError;
+    use zcash_primitives::transaction::pq::PqInputError;
+    use zcash_script::{
+        interpreter::Error as Interpreter, opcode::Error as Opcode, pq::Error as Pq,
+        script::Error as Script, signature::Error as Signature,
+    };
+
+    pub(super) const OK: u32 = 0;
+    const UNKNOWN_ERROR: u32 = 1;
+    pub(super) const EVAL_FALSE: u32 = 2;
+    const OP_RETURN: u32 = 3;
+    const SCRIPT_SIZE: u32 = 4;
+    const PUSH_SIZE: u32 = 5;
+    const OP_COUNT: u32 = 6;
+    const STACK_SIZE: u32 = 7;
+    const SIG_COUNT: u32 = 8;
+    const PUBKEY_COUNT: u32 = 9;
+    const VERIFY: u32 = 10;
+    const BAD_OPCODE: u32 = 15;
+    const DISABLED_OPCODE: u32 = 16;
+    const INVALID_STACK_OPERATION: u32 = 17;
+    const UNBALANCED_CONDITIONAL: u32 = 19;
+    const NEGATIVE_LOCKTIME: u32 = 20;
+    const UNSATISFIED_LOCKTIME: u32 = 21;
+    const SIG_HASHTYPE: u32 = 22;
+    const SIG_DER: u32 = 23;
+    const MINIMALDATA: u32 = 24;
+    const SIG_PUSHONLY: u32 = 25;
+    const SIG_HIGH_S: u32 = 26;
+    const SIG_NULLDUMMY: u32 = 27;
+    const PUBKEYTYPE: u32 = 28;
+    const CLEANSTACK: u32 = 29;
+    const DISCOURAGE_UPGRADABLE_NOPS: u32 = 30;
+    const PQ_COMMITMENT: u32 = 31;
+    const PQ_NO_BODY: u32 = 32;
+    const PQ_SIG_SIZE: u32 = 33;
+    const PQ_NULLFAIL: u32 = 34;
+    const PQ_CHECK_BUDGET: u32 = 35;
+    const PQ_REFUSED_OPCODE: u32 = 36;
+    const PQ_OPERAND_SIZE: u32 = 37;
+    const PQ_MINIMALIF: u32 = 38;
+    const STACK_BYTES: u32 = 39;
+
+    /// The code of a failed PQ input, or an error if the input could not be checked: the
+    /// transaction has no PQ input at the index, or the coins do not number one per input.
+    pub(super) fn of_pq_input(error: &PqInputError) -> Result<u32, String> {
+        match error {
+            PqInputError::MissingInput | PqInputError::PreviousOutputCount => {
+                Err(format!("the PQ input cannot be verified: {}", error))
+            }
+            // `Consensus::CheckTxInputs` rejects this first.
+            PqInputError::TransparentDeltaMismatch => Ok(UNKNOWN_ERROR),
+            PqInputError::ScriptFalse => Ok(EVAL_FALSE),
+            PqInputError::Output(OutputError::CommitmentMismatch) => Ok(PQ_COMMITMENT),
+            PqInputError::Output(OutputError::Pq(error)) => Ok(of_pq(error)),
+        }
+    }
+
+    fn of_pq(error: &Pq) -> u32 {
+        match error {
+            Pq::InputSize => SCRIPT_SIZE,
+            Pq::PushSize => PUSH_SIZE,
+            Pq::PushEncoding => MINIMALDATA,
+            Pq::TruncatedPush => BAD_OPCODE,
+            Pq::NotPushOnly => SIG_PUSHONLY,
+            Pq::MissingBody => PQ_NO_BODY,
+            Pq::Script(error) => of_script(error),
+        }
+    }
+
+    pub(super) fn of_script(error: &Script) -> u32 {
+        match error {
+            Script::ScriptSize(_) => SCRIPT_SIZE,
+            Script::Opcode(Opcode::Disabled(_)) => DISABLED_OPCODE,
+            Script::Opcode(Opcode::PushSize(_)) => PUSH_SIZE,
+            Script::Opcode(_) => BAD_OPCODE,
+            Script::SigPushOnly => SIG_PUSHONLY,
+            Script::Interpreter(_, error) => of_interpreter(error),
+            Script::ExternalError(_) => UNKNOWN_ERROR,
+            Script::UnclosedConditional(_) => UNBALANCED_CONDITIONAL,
+            Script::MissingRedeemScript => EVAL_FALSE,
+            Script::CleanStack => CLEANSTACK,
+        }
+    }
+
+    fn of_interpreter(error: &Interpreter) -> u32 {
+        match error {
+            Interpreter::OpReturn => OP_RETURN,
+            Interpreter::OpCount => OP_COUNT,
+            Interpreter::StackSize(_) => STACK_SIZE,
+            Interpreter::SigCount(_) => SIG_COUNT,
+            Interpreter::PubKeyCount(_) => PUBKEY_COUNT,
+            Interpreter::Verify => VERIFY,
+            Interpreter::BadOpcode => BAD_OPCODE,
+            Interpreter::InvalidStackOperation(_) => INVALID_STACK_OPERATION,
+            Interpreter::UnbalancedConditional => UNBALANCED_CONDITIONAL,
+            Interpreter::NegativeLockTime => NEGATIVE_LOCKTIME,
+            Interpreter::UnsatisfiedLockTime => UNSATISFIED_LOCKTIME,
+            Interpreter::SignatureEncoding(Signature::SigHighS) => SIG_HIGH_S,
+            Interpreter::SignatureEncoding(Signature::SigHashType(_)) => SIG_HASHTYPE,
+            Interpreter::SignatureEncoding(_) => SIG_DER,
+            Interpreter::MinimalData => MINIMALDATA,
+            Interpreter::SigNullDummy => SIG_NULLDUMMY,
+            Interpreter::PubKeyType => PUBKEYTYPE,
+            Interpreter::PqSignatureSize => PQ_SIG_SIZE,
+            Interpreter::StackBytes => STACK_BYTES,
+            Interpreter::PqLegacyCheckSig
+            | Interpreter::PqMultisig
+            | Interpreter::Pq160BitHash
+            | Interpreter::PqCopyOpcode => PQ_REFUSED_OPCODE,
+            Interpreter::PqDupSize | Interpreter::PqOperandSize => PQ_OPERAND_SIZE,
+            Interpreter::PqCheckBudget => PQ_CHECK_BUDGET,
+            Interpreter::PqNullFail => PQ_NULLFAIL,
+            Interpreter::PqMinimalIf => PQ_MINIMALIF,
+            Interpreter::DiscourageUpgradableNOPs => DISCOURAGE_UPGRADABLE_NOPS,
+            Interpreter::SigHashNotAll => SIG_HASHTYPE,
+            // C++ reports a `scriptnum_error` as an unknown error.
+            Interpreter::Num(_) => UNKNOWN_ERROR,
+        }
     }
 }
 
@@ -716,8 +908,38 @@ mod tests {
             .check_rules()
             .unwrap_err()
             .contains("v7::Tx::check_rules"));
+    }
+
+    /// An input that the transaction does not have cannot be verified: the caller gets an
+    /// error, not a script error code.
+    #[test]
+    fn verification_needs_an_input_at_the_index() {
+        let (tx, _) = legacy_v7();
         let precomputed = v7_precompute(&tx, &encode(&[coin(5000)]), &encode(&[])).unwrap();
         assert!(precomputed.verify_pq_input(0).is_err());
+        assert!(precomputed
+            .verify_legacy_input(1, &[], &[0x51], 0, true)
+            .is_err());
+        // The coin is locked to OP_TRUE, which an empty scriptSig spends.
+        assert_eq!(
+            precomputed.verify_legacy_input(0, &[], &[0x51], 0, true),
+            Ok(0)
+        );
+        // OP_FALSE leaves false on the stack.
+        assert_eq!(
+            precomputed.verify_legacy_input(0, &[], &[0x00], 0, true),
+            Ok(super::script_error::EVAL_FALSE)
+        );
+    }
+
+    /// Coins that do not describe the inputs leave nothing to verify against.
+    #[test]
+    fn verification_needs_the_digests() {
+        let (tx, _) = legacy_v7();
+        let precomputed = v7_precompute(&tx, &encode(&[]), &encode(&[])).unwrap();
+        assert!(precomputed
+            .verify_legacy_input(0, &[], &[0x51], 0, true)
+            .is_err());
     }
 
     /// Precompute fails only on an encoding that does not parse. Coins that do not
