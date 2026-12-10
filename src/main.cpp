@@ -3179,7 +3179,7 @@ bool CheckTxShieldedInputs(
     return true;
 }
 
-bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, const Consensus::Params& consensusParams)
+bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, const Consensus::Params& consensusParams, CAmount* pTxFee)
 {
     assert(!tx.IsCoinBase());
 
@@ -3244,6 +3244,31 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
 
         }
 
+        // The transparent delta of a v7 transaction must equal the value of its legacy and
+        // PQ inputs less the value of its legacy and PQ outputs (ZIP 248 "Transparent
+        // Bundle"; ZIP 273 consensus rule 5). Common takes the delta as given when it
+        // prepares PQ inputs (transaction/pq.rs:122), so the full validator checks it, as
+        // Zakura's `transparent_delta_matches_spent_outputs` does
+        // (zakura-consensus/src/transaction/zip248.rs:235-268).
+        if (tx.IsV7()) {
+            CAmount nTransparentValueOut = 0;
+            for (const CTxOut& out : tx.vout) {
+                nTransparentValueOut += out.nValue;
+                if (!MoneyRange(out.nValue) || !MoneyRange(nTransparentValueOut))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
+            }
+            for (const auto& out : tx.GetV7().GetShape().pq_outputs) {
+                nTransparentValueOut += out.value;
+                if (!MoneyRange(out.value) || !MoneyRange(nTransparentValueOut))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
+            }
+            const CAmount transparentDelta = tx.GetV7().GetShape().transparent_delta;
+            if (transparentDelta != nValueIn - nTransparentValueOut) {
+                return state.DoS(100, false, REJECT_INVALID, "bad-txns-v7-transparent-delta-mismatch", BodyCorruption::Default,
+                    strprintf("transparent delta %d, value in %d, value out %d", transparentDelta, nValueIn, nTransparentValueOut));
+            }
+        }
+
         try {
             nValueIn += tx.GetShieldedValueIn();
         } catch (const std::runtime_error& e) {
@@ -3264,13 +3289,18 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-in-belowout", BodyCorruption::Default,
                 strprintf("value in (%s) < value out (%s)", FormatMoney(nValueIn), FormatMoney(nValueOut)));
 
-        // Tally transaction fees
-        CAmount nTxFee = nValueIn - nValueOut;
+        // Tally transaction fees. The fee of a v7 transaction is its negated fee delta
+        // (ZIP 248 "Value pool deltas"), which Common balances against the other deltas,
+        // including a ZIP 233 removal. Zakura's `miner_fee` returns the same
+        // (zakura-consensus/src/transaction.rs:843-851).
+        CAmount nTxFee = tx.IsV7() ? -tx.GetV7().GetShape().fee_delta : nValueIn - nValueOut;
         if (nTxFee < 0)
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-fee-negative");
         nFees += nTxFee;
         if (!MoneyRange(nFees))
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-fee-outofrange");
+        if (pTxFee)
+            *pTxFee = nTxFee;
     }
     return true;
 }
@@ -3286,11 +3316,12 @@ bool ContextualCheckInputs(
     PrecomputedTransactionData& txdata,
     const Consensus::Params& consensusParams,
     uint32_t consensusBranchId,
-    std::vector<CScriptCheck> *pvChecks)
+    std::vector<CScriptCheck> *pvChecks,
+    CAmount* pTxFee)
 {
     if (!tx.IsCoinBase())
     {
-        if (!Consensus::CheckTxInputs(tx, state, inputs, GetSpendHeight(inputs), consensusParams)) {
+        if (!Consensus::CheckTxInputs(tx, state, inputs, GetSpendHeight(inputs), consensusParams, pTxFee)) {
             return false;
         }
 
@@ -4274,13 +4305,15 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                     REJECT_INVALID, "bad-chain-supply-delta-out-of-range");
             }
         } else {
-            CAmount txFee;
-            try {
-                txFee = view.GetValueIn(tx) - tx.GetValueOut();
-            } catch (const std::runtime_error& e) {
-                return state.DoS(100, error("%s: tx value out of range at height %d", __func__, pindex->nHeight),
-                    REJECT_INVALID, "bad-txns-value-out-of-range");
-            }
+            // Consensus::CheckTxInputs returns the fee: the negated fee delta of a v7
+            // transaction, and the value in less the value out otherwise.
+            CAmount txFee = 0;
+            std::vector<CScriptCheck> vChecks;
+            if (!ContextualCheckInputs(tx, state, view, fExpensiveChecks, flags, fCacheResults, txdata.back(), consensusParams, consensusBranchId, nScriptCheckThreads ? &vChecks : NULL, &txFee))
+                return error("%s: CheckInputs on %s failed with %s", __func__,
+                    tx.GetHash().ToString(), FormatStateMessage(state));
+            control.Add(vChecks);
+
             if (!MoneyRange(txFee)) {
                 return state.DoS(100, error("%s: transaction fee out of range: %d at height %d", __func__, txFee, pindex->nHeight),
                     REJECT_INVALID, "bad-txns-fee-out-of-range");
@@ -4299,12 +4332,6 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                 return state.DoS(100, error("%s: chain supply delta out of range: %d at height %d", __func__, chainSupplyDelta, pindex->nHeight),
                     REJECT_INVALID, "bad-chain-supply-delta-out-of-range");
             }
-
-            std::vector<CScriptCheck> vChecks;
-            if (!ContextualCheckInputs(tx, state, view, fExpensiveChecks, flags, fCacheResults, txdata.back(), consensusParams, consensusBranchId, nScriptCheckThreads ? &vChecks : NULL))
-                return error("%s: CheckInputs on %s failed with %s", __func__,
-                    tx.GetHash().ToString(), FormatStateMessage(state));
-            control.Add(vChecks);
         }
 
         // Check shielded inputs.
