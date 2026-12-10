@@ -244,4 +244,10 @@ void UpdateRegtestInitialNSMValueBalance(std::optional<CAmount> balance);
  */
 void UpdateRegtestNSMReissuanceHeightForTesting(std::optional<int> nHeight);
 
+/**
+ * For tests only: replaces the regtest checkpoints and returns the previous ones, so that
+ * a test can connect blocks below a checkpoint. No node option sets this.
+ */
+MapCheckpoints UpdateRegtestCheckpointsForTesting(const MapCheckpoints& checkpoints);
+
 #endif // BITCOIN_CHAINPARAMS_H
