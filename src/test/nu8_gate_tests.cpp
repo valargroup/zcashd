@@ -258,32 +258,26 @@ BOOST_AUTO_TEST_CASE(v7_rejects_at_h_minus_1)
     BOOST_CHECK(!HaveCoin(COutPoint(funding->GetHash(), 0)));
 }
 
-// Until coins-1 and pools-1 land, a v7 transaction with a PQ input, a PQ output or an NSM
-// removal is invalid, so zcashd never counts a PQ output or an NSM removal as fee.
-BOOST_AUTO_TEST_CASE(v7_pq_entries_and_nsm_removals_wait_for_coins_1_and_pools_1)
+// Until pools-1 lands, a v7 transaction with an NSM removal is invalid, so zcashd never
+// counts an NSM removal as fee. coins-1 lifted the guard for PQ inputs and outputs.
+BOOST_AUTO_TEST_CASE(v7_nsm_removals_wait_for_pools_1)
 {
     Fund();
     MineTo(nu8Height);
     const COutPoint prevout(funding->GetHash(), 0);
 
-    auto pqOutput = V7Builder(prevout, fundValue, fundValue - 1000);
-    pqOutput->add_pq_output(1000, v7_test::pq_commitment(0));
-    auto pqInput = V7Builder(prevout, fundValue, fundValue);
-    const auto pqScriptSig = ToBytes(CScript() << OP_TRUE);
-    pqInput->add_pq_input(
-        std::array<uint8_t, 32>{7}, 0, {pqScriptSig.data(), pqScriptSig.size()}, SEQUENCE_FINAL, 0);
     auto nsm = V7Builder(prevout, fundValue, fundValue - 1000);
     nsm->set_zip233_amount(1000);
 
-    for (const auto* builder : {&pqOutput, &pqInput, &nsm}) {
+    {
         LOCK(cs_main);
         CValidationState state;
-        BOOST_CHECK(!AcceptToMemoryPool(Params(), mempool, state, CTransaction(Build(*builder)), false, nullptr));
+        BOOST_CHECK(!AcceptToMemoryPool(Params(), mempool, state, CTransaction(Build(nsm)), false, nullptr));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-tx-v7-unsupported");
     }
 
     CValidationState state;
-    BOOST_CHECK(!MineWith({Build(pqOutput)}, state).second);
+    BOOST_CHECK(!MineWith({Build(nsm)}, state).second);
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-tx-v7-unsupported");
     BOOST_CHECK(HaveCoin(prevout));
 }

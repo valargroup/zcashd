@@ -1284,19 +1284,14 @@ bool ContextualCheckTransaction(
             REJECT_INVALID, "bad-tx-v7-before-nu8");
     }
 
-    // TEMPORARY (lanes coins-1 and pools-1 remove this): zcashd does not yet store or
-    // spend PQ coins, count PQ input sequences in IsFinalTx, or count a v7 transaction's
-    // ZIP 233 amount, so it would read PQ outputs and NSM removals as fee. Reject these v7
-    // transactions instead of miscounting them. No public network activates NU8 before
-    // both lanes land.
-    if (tx.IsV7()) {
-        const auto& shape = tx.GetV7().GetShape();
-        if (!shape.pq_inputs.empty() || !shape.pq_outputs.empty() || shape.nsm_delta != 0) {
-            return state.DoS(
-                dosLevelPotentiallyRelaxing,
-                error("ContextualCheckTransaction(): v7 PQ entries and NSM removals are not supported yet"),
-                REJECT_INVALID, "bad-tx-v7-unsupported");
-        }
+    // TEMPORARY (lane pools-1 removes this): zcashd does not yet count a v7 transaction's
+    // ZIP 233 amount, so it would miscount an NSM removal. Reject these v7 transactions
+    // instead. No public network activates NU8 before pools-1 lands.
+    if (tx.IsV7() && tx.GetV7().GetShape().nsm_delta != 0) {
+        return state.DoS(
+            dosLevelPotentiallyRelaxing,
+            error("ContextualCheckTransaction(): v7 NSM removals are not supported yet"),
+            REJECT_INVALID, "bad-tx-v7-unsupported");
     }
 
     // Rules that apply to NU5 or later:
@@ -1838,7 +1833,10 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
     // joinsplits or Orchard actions may be present.
     // Note that orchard_bundle.SpendsEnabled() is false when no
     // Orchard bundle is present, i.e. when nActionsOrchard == 0.
-    if (tx.vin.empty() &&
+    // A v7 transaction may have only PQ inputs and outputs; Common's NoInputs and
+    // NoOutputs rules check v7 instead (decision cc-8).
+    if (!tx.IsV7() &&
+        tx.vin.empty() &&
         tx.vJoinSplit.empty() &&
         tx.GetSaplingSpendsCount() == 0 &&
         !orchard_bundle.SpendsEnabled() &&
@@ -1854,7 +1852,8 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
     // Sprout joinsplits or Orchard actions may be present.
     // Note that orchard_bundle.OutputsEnabled() is false when no
     // Orchard bundle is present, i.e. when nActionsOrchard == 0.
-    if (tx.vout.empty() &&
+    if (!tx.IsV7() &&
+        tx.vout.empty() &&
         tx.vJoinSplit.empty() &&
         tx.GetSaplingOutputsCount() == 0 &&
         !orchard_bundle.OutputsEnabled() &&
@@ -3354,6 +3353,11 @@ bool ContextualCheckInputs(
         // Skip ECDSA signature verification when connecting blocks
         // before the last block chain checkpoint. This is safe because block merkle hashes are
         // still computed and checked, and any change will be caught at the next checkpoint.
+        //
+        // TEMPORARY (lane scripts-1 adds this): the scripts of PQ inputs are not verified
+        // yet. Common verifies them through `Precomputed::verify_pq_input`, which needs the
+        // v7 digests of lane digests-1. No public network activates NU8 before both lanes
+        // land.
         if (fScriptChecks) {
             for (unsigned int i = 0; i < tx.vin.size(); i++) {
                 const COutPoint &prevout = tx.vin[i].prevout;
