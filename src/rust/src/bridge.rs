@@ -584,6 +584,7 @@ pub(crate) mod ffi {
         fn set_sapling(self: &mut V7TestBuilder, spends: usize, outputs: usize, value_balance: i64);
         fn set_orchard(self: &mut V7TestBuilder, actions: usize, value_balance: i64);
         fn set_ironwood(self: &mut V7TestBuilder, actions: usize, value_balance: i64);
+        fn set_ironwood_outputs(self: &mut V7TestBuilder, values: &[u64], recoverable: bool);
         fn set_coinbase(
             self: &mut V7TestBuilder,
             block_height: u32,

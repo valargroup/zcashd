@@ -590,6 +590,39 @@ TEST(NU8Rules, CoinbaseSaplingOutputsRejectFromNU8) {
     EXPECT_EQ(ContextualReject(tx, H, true), std::string("bad-cb-has-output-description"));
 }
 
+// case-116 (nu8-123): a v7 and a v6 coinbase at H may pay the miner through Ironwood, and
+// ZIP 213 applies to the Ironwood outputs of a v7 coinbase: the all-zero outgoing viewing
+// key must recover each one (ZIP 219 "Changes to ZIP 213").
+TEST(NU8Rules, CoinbaseIronwoodOutputsAccept) {
+    ActivateNu8 nu8(H);
+    const CAmount subsidy = 1000;
+    const std::vector<uint64_t> values{300, 200};
+
+    for (bool recoverable : {true, false}) {
+        SCOPED_TRACE(recoverable);
+        auto builder = V7Coinbase(H, subsidy, 0, 500);
+        builder->set_ironwood_outputs({values.data(), values.size()}, recoverable);
+        const CTransaction v7 = Build(builder);
+        ASSERT_TRUE(v7.IsCoinBase());
+        EXPECT_EQ(v7.GetIronwoodBundle().GetValueBalance(), -500);
+        EXPECT_EQ(static_cast<uint32_t>(Rule(v7)), static_cast<uint32_t>(v7::RuleCode::Valid));
+
+        CMutableTransaction mtx = Coinbase(true, H);
+        mtx.ironwoodBundle = v7.GetIronwoodBundle();
+        const CTransaction v6(mtx);
+        ASSERT_TRUE(v6.IsCoinBase());
+
+        for (const CTransaction* tx : {&v7, &v6}) {
+            if (recoverable) {
+                EXPECT_EQ(ContextualReject(*tx, H, true), std::nullopt);
+            } else {
+                EXPECT_EQ(ContextualReject(*tx, H, true),
+                          std::string("bad-cb-action-invalid-ciphertext"));
+            }
+        }
+    }
+}
+
 // case-216 (nu8-382, Common #870): a PQ input script of 174,081 bytes is rejected in
 // CheckTransaction, so AcceptToMemoryPool refuses the transaction before it looks up the
 // missing coin and never keeps it as an orphan. Zakura rejects it in its quick checks

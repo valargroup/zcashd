@@ -1551,7 +1551,8 @@ bool ContextualCheckTransaction(
             // As with Sapling and Orchard shielded coinbase (ZIP 213), Ironwood
             // coinbase outputs must be recoverable with the all-zeroes outgoing
             // viewing key. Recovery dispatches on the bundle's pool, so Ironwood
-            // notes are checked as V3 (ZIP 2005) note plaintexts.
+            // notes are checked as V3 (ZIP 2005) note plaintexts. This covers the
+            // Ironwood bundle of a v7 coinbase too (ZIP 219, "Changes to ZIP 213").
             if (!tx.GetIronwoodBundle().CoinbaseOutputsAreValid()) {
                 return state.DoS(
                     DOS_LEVEL_BLOCK,

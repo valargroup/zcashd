@@ -186,6 +186,7 @@ pub(crate) struct V7TestBuilder {
     sapling: Option<(usize, usize, i64)>,
     orchard: Option<(usize, i64)>,
     ironwood: Option<(usize, i64)>,
+    ironwood_outputs: Option<(Vec<u64>, bool)>,
     coinbase: Option<V7TestCoinbase>,
     delta_overrides: Vec<(u32, i64)>,
 }
@@ -212,6 +213,7 @@ pub(crate) fn test_only_v7_builder() -> Box<V7TestBuilder> {
         sapling: None,
         orchard: None,
         ironwood: None,
+        ironwood_outputs: None,
         coinbase: None,
         delta_overrides: vec![],
     })
@@ -307,6 +309,15 @@ impl V7TestBuilder {
     /// Adds an Ironwood bundle with random contents and `actions` actions.
     pub(crate) fn set_ironwood(&mut self, actions: usize, value_balance: i64) {
         self.ironwood = Some((actions, value_balance));
+    }
+
+    /// Adds an Ironwood bundle that pays `values` to random addresses with spends disabled,
+    /// as a coinbase transaction's bundle does, in place of any `set_ironwood` bundle. The
+    /// all-zero outgoing viewing key recovers each output when `recoverable` (ZIP 213), and
+    /// a random one does otherwise. The notes are real; the proof and signatures are not.
+    /// `set_delta` cannot change this bundle's balance.
+    pub(crate) fn set_ironwood_outputs(&mut self, values: &[u64], recoverable: bool) {
+        self.ironwood_outputs = Some((values.to_vec(), recoverable));
     }
 
     /// Makes the transaction a v7 coinbase transaction for the block at `block_height`,
@@ -508,18 +519,26 @@ impl V7TestBuilder {
                 )
             })
             .transpose()?;
-        let ironwood_bundle = self
-            .ironwood
-            .zip(balances[2])
-            .map(|((actions, _), v)| {
-                random_orchard_bundle(
-                    &mut rng,
-                    actions,
-                    v,
-                    orchard_version(orchard::ValuePool::Ironwood)?,
-                )
-            })
-            .transpose()?;
+        let ironwood_bundle = match &self.ironwood_outputs {
+            Some((values, recoverable)) => Some(ironwood_output_bundle(
+                &mut rng,
+                values,
+                *recoverable,
+                orchard_version(orchard::ValuePool::Ironwood)?,
+            )?),
+            None => self
+                .ironwood
+                .zip(balances[2])
+                .map(|((actions, _), v)| {
+                    random_orchard_bundle(
+                        &mut rng,
+                        actions,
+                        v,
+                        orchard_version(orchard::ValuePool::Ironwood)?,
+                    )
+                })
+                .transpose()?,
+        };
 
         let data = TransactionData::from_parts_v7_with_pq(
             branch,
@@ -625,6 +644,68 @@ fn random_orchard_bundle<R: RngExt>(
         version,
     )
     .map_err(|e| format!("{:?}", e))
+}
+
+/// An Ironwood bundle of `version` that pays `values` to random addresses, with outputs
+/// and cross-address transfers enabled and spends disabled. Common's builder encrypts each
+/// note, so the all-zero outgoing viewing key recovers it when `recoverable`; otherwise a
+/// random key encrypts it. The proof is zeros and the signatures are random.
+fn ironwood_output_bundle<R: RngExt>(
+    rng: &mut R,
+    values: &[u64],
+    recoverable: bool,
+    version: orchard::bundle::BundleVersion,
+) -> Result<orchard::Bundle<orchard::bundle::Authorized, ZatBalance>, String> {
+    use orchard::{
+        builder::{Builder, BundleType},
+        bundle::{Authorized, Flags},
+        keys::{FullViewingKey, OutgoingViewingKey, Scope, SpendingKey},
+        primitives::redpallas,
+        value::NoteValue,
+        Anchor, Proof,
+    };
+
+    fn bytes<R: RngExt, const N: usize>(rng: &mut R) -> [u8; N] {
+        let mut tmp = [0; N];
+        rng.fill(&mut tmp[..]);
+        tmp
+    }
+
+    let flags = Flags::from_byte(0b110, version).ok_or("flags")?;
+    let mut builder = Builder::new(BundleType::Coinbase, version, flags, Anchor::empty_tree())
+        .map_err(|e| format!("{:?}", e))?;
+    let ovk = OutgoingViewingKey::from(if recoverable { [0; 32] } else { bytes(rng) });
+    for value in values {
+        let sk = loop {
+            if let Some(sk) = Option::<SpendingKey>::from(SpendingKey::from_bytes(bytes(rng))) {
+                break sk;
+            }
+        };
+        let recipient = FullViewingKey::from(&sk).address_at(0u32, Scope::External);
+        builder
+            .add_output(
+                Some(ovk.clone()),
+                recipient,
+                NoteValue::from_raw(*value),
+                [0; 512],
+            )
+            .map_err(|e| format!("{:?}", e))?;
+    }
+    let (bundle, _) = builder
+        .build::<ZatBalance>(&mut *rng)
+        .map_err(|e| format!("{:?}", e))?
+        .ok_or("the bundle has no outputs")?;
+    let n = bundle.actions().len();
+    Ok(bundle.map_authorization(
+        rng,
+        |rng, _, _| redpallas::Signature::from(bytes::<_, 64>(rng)),
+        |rng, _| {
+            Authorized::from_parts(
+                Proof::new(vec![0; Proof::expected_proof_size(n)]),
+                redpallas::Signature::from(bytes::<_, 64>(rng)),
+            )
+        },
+    ))
 }
 
 /// Replaces the one occurrence of `from` in the encoded transaction `tx` with `to`, for
