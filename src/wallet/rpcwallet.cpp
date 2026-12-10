@@ -1983,7 +1983,20 @@ UniValue gettransaction(const UniValue& params, bool fHelp)
             "    }\n"
             "    ,...\n"
             "  ],\n"
-            "  \"hex\" : \"data\"         (string) Raw data for transaction\n"
+            "  \"hex\" : \"data\",        (string) Raw data for transaction\n"
+            "  \"pqdetails\" : [               (array, optional) Present only if the transaction has post-quantum (PQ)\n"
+            "                                  inputs or outputs (ZIP 273). Lists the PQ outputs that pay the wallet, and\n"
+            "                                  the other PQ outputs if the wallet funded the transaction.\n"
+            "    {\n"
+            "      \"address\" : \"zcashaddress\",   (string) The Unified Address that holds the PQ receiver\n"
+            "      \"category\" : \"send|receive|generate|immature|orphan\", (string) The category\n"
+            "      \"amount\" : x.xxx                  (numeric) The amount in " + CURRENCY_UNIT + ", negative for 'send'\n"
+            "      \"amountZat\" : x                   (numeric) The amount in " + MINOR_CURRENCY_UNIT + "\n"
+            "      \"vout\" : n,                       (numeric) The outpoint index n + j of PQ output j, where n is the\n"
+            "                                      number of legacy outputs\n"
+            "    }\n"
+            "    ,...\n"
+            "  ]\n"
             "}\n"
             "\nBitcoin compatibility:\n"
             "Compatible up to three arguments, but can only use the default value for `verbose`."
@@ -2033,6 +2046,42 @@ UniValue gettransaction(const UniValue& params, bool fHelp)
 
     string strHex = EncodeHexTx(static_cast<CTransaction>(wtx));
     entry.pushKV("hex", strHex);
+
+    // "details" lists legacy outputs only. A transaction with PQ inputs or outputs (ZIP
+    // 273) lists its PQ outputs in "pqdetails" (wd-8); others keep today's fields (D-7).
+    auto pqOutputs = wtx.GetPqOutputs();
+    if (!pqOutputs.empty() || !wtx.GetPqPrevouts().empty()) {
+        KeyIO keyIO(Params());
+        bool fromMe = pwalletMain->IsFromMe(wtx);
+        int depth = wtx.GetDepthInMainChain(asOfHeight);
+        UniValue pqDetails(UniValue::VARR);
+        for (size_t j = 0; j < pqOutputs.size(); ++j) {
+            auto parsed = ParsePqOutputScript(pqOutputs[j].scriptPubKey);
+            bool isMine = pwalletMain->GetPqOutputOrigin(pqOutputs[j]).has_value();
+            if (!parsed.has_value() || (!isMine && !fromMe)) {
+                continue;
+            }
+            auto addr = pwalletMain->GetPaymentAddressForRecipient(
+                hash, libzcash::PqTransparentReceiver(parsed.value().scheme, parsed.value().commitment));
+            CAmount value = pqOutputs[j].nValue;
+            std::string category = "send";
+            if (isMine && wtx.IsCoinBase()) {
+                // A PQ coinbase coin matures at 100 confirmations (iw3-3).
+                category = depth < 1 ? "orphan" : (depth < COINBASE_MATURITY ? "immature" : "generate");
+            } else if (isMine) {
+                category = "receive";
+            }
+
+            UniValue pqEntry(UniValue::VOBJ);
+            pqEntry.pushKV("address", keyIO.EncodePaymentAddress(addr.first));
+            pqEntry.pushKV("category", category);
+            pqEntry.pushKV("amount", ValueFromAmount(isMine ? value : -value));
+            pqEntry.pushKV("amountZat", isMine ? value : -value);
+            pqEntry.pushKV("vout", (int)(wtx.vout.size() + j));
+            pqDetails.push_back(pqEntry);
+        }
+        entry.pushKV("pqdetails", pqDetails);
+    }
 
     return entry;
 }
