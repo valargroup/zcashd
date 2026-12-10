@@ -21,6 +21,10 @@
 #endif
 
 #include <stdint.h>
+#include <algorithm>
+#include <array>
+#include <set>
+#include <tuple>
 #include <variant>
 
 #include <boost/assign/list_of.hpp>
@@ -28,6 +32,8 @@
 #include <univalue.h>
 
 #include "zcash/Address.hpp"
+
+#include <rust/bridge.h>
 
 using namespace std;
 
@@ -607,9 +613,7 @@ static bool getIndexKey(
 }
 
 // insightexplorer
-static bool getAddressesFromParams(
-    const UniValue& params,
-    std::vector<std::pair<uint160, int>> &addresses)
+static std::vector<std::string> getAddressStringsFromParams(const UniValue& params)
 {
     std::vector<std::string> param_addresses;
     if (params[0].isStr()) {
@@ -627,18 +631,74 @@ static bool getAddressesFromParams(
     } else {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
     }
+    return param_addresses;
+}
 
+// insightexplorer
+static std::pair<uint160, int> getTransparentIndexKey(const std::string& str)
+{
     KeyIO keyIO(Params());
-    for (const auto& it : param_addresses) {
-        CTxDestination address = keyIO.DecodeDestination(it);
-        uint160 hashBytes;
-        int type = 0;
-        if (!getIndexKey(address, hashBytes, type)) {
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
-        }
-        addresses.push_back(std::make_pair(hashBytes, type));
+    CTxDestination address = keyIO.DecodeDestination(str);
+    uint160 hashBytes;
+    int type = 0;
+    if (!getIndexKey(address, hashBytes, type)) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
+    }
+    return std::make_pair(hashBytes, type);
+}
+
+// insightexplorer
+static bool getAddressesFromParams(
+    const UniValue& params,
+    std::vector<std::pair<uint160, int>> &addresses)
+{
+    for (const auto& it : getAddressStringsFromParams(params)) {
+        addresses.push_back(getTransparentIndexKey(it));
     }
     return true;
+}
+
+/**
+ * The addresses of an address RPC request, by kind (nu8-338). `pq` holds the lookup key of
+ * each PQ address once. As in Zakura (zakura #2916), a PQ address is a Revision 2 `tu`
+ * Unified Address whose only data item is one PQ receiver, parsed with Common's
+ * `pq_lookup::parse`; one whose scheme consensus does not define names no coins.
+ */
+struct AddressesByKind {
+    std::vector<std::pair<uint160, int>> transparent;
+    std::set<CPqLookupKey> pq;
+};
+
+// insightexplorer
+static AddressesByKind getAddressesByKindFromParams(const UniValue& params)
+{
+    AddressesByKind addresses;
+    const std::string network = Params().NetworkIDString();
+    for (const auto& it : getAddressStringsFromParams(params)) {
+        insight::PqLookupKey lookup;
+        try {
+            lookup = insight::parse_pq_lookup(network, it);
+        } catch (const rust::Error& e) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
+                strprintf("Invalid PQ address %s: %s", it, e.what()));
+        }
+        if (!lookup.is_pq_address) {
+            addresses.transparent.push_back(getTransparentIndexKey(it));
+        } else if (lookup.has_lock) {
+            CPqLookupKey key;
+            std::copy(lookup.key.begin(), lookup.key.end(), key.begin());
+            addresses.pq.insert(key);
+        }
+    }
+    return addresses;
+}
+
+// insightexplorer: the canonical PQ address of a lookup key.
+static std::string getPqAddressFromIndex(const CPqLookupKey& key)
+{
+    std::array<uint8_t, 34> bytes;
+    std::copy(key.begin(), key.end(), bytes.begin());
+    return std::string(insight::encode_pq_lookup(Params().NetworkIDString(), bytes));
 }
 
 // insightexplorer
@@ -731,6 +791,10 @@ UniValue getaddressutxos(const UniValue& params, bool fHelp)
         throw runtime_error(
             "getaddressutxos {\"addresses\": [\"taddr\", ...], (\"chainInfo\": true|false)}\n"
             "\nReturns all unspent outputs for an address.\n"
+            "\nAn address may also be a post-quantum (PQ) address: a ZIP 316 Revision 2 \"tu\" Unified Address whose\n"
+            "only data item is one PQ receiver. Address Expiry items are ignored.\n"
+            "A PQ coin's \"address\" is its canonical PQ address and its \"script\" is empty, because a PQ coin has\n"
+            "no script. PQ output j of a transaction with k legacy outputs has the outputIndex k + j.\n"
             + disabledMsg +
             "\nArguments:\n"
             "{\n"
@@ -787,12 +851,9 @@ UniValue getaddressutxos(const UniValue& params, bool fHelp)
             includeChainInfo = chainInfo.get_bool();
         }
     }
-    std::vector<std::pair<uint160, int>> addresses;
-    if (!getAddressesFromParams(params, addresses)) {
-        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
-    }
+    const AddressesByKind addresses = getAddressesByKindFromParams(params);
     std::vector<CAddressUnspentDbEntry> unspentOutputs;
-    for (const auto& it : addresses) {
+    for (const auto& it : addresses.transparent) {
         if (!GetAddressUnspent(it.first, it.second, unspentOutputs)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "No information available for address");
         }
@@ -802,7 +863,8 @@ UniValue getaddressutxos(const UniValue& params, bool fHelp)
             return a.second.blockHeight < b.second.blockHeight;
         });
 
-    UniValue utxos(UniValue::VARR);
+    // Each output with its height, so that the PQ coins merge in by height.
+    std::vector<std::pair<int, UniValue>> outputs;
     for (const auto& it : unspentOutputs) {
         UniValue output(UniValue::VOBJ);
         std::string address;
@@ -816,7 +878,36 @@ UniValue getaddressutxos(const UniValue& params, bool fHelp)
         output.pushKV("script", HexStr(it.second.script.begin(), it.second.script.end()));
         output.pushKV("satoshis", it.second.satoshis);
         output.pushKV("height", it.second.blockHeight);
-        utxos.push_back(output);
+        outputs.emplace_back(it.second.blockHeight, output);
+    }
+
+    // A PQ coin's address is its canonical PQ address, and its script is empty, as in
+    // Zakura (zakura #2916).
+    for (const auto& key : addresses.pq) {
+        std::vector<CPqAddressUnspentDbEntry> pqOutputs;
+        if (!GetPqAddressUnspent(key, pqOutputs)) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "No information available for address");
+        }
+        const std::string address = getPqAddressFromIndex(key);
+        for (const auto& it : pqOutputs) {
+            UniValue output(UniValue::VOBJ);
+            output.pushKV("address", address);
+            output.pushKV("txid", it.first.txhash.GetHex());
+            output.pushKV("outputIndex", (int)it.first.index);
+            output.pushKV("script", "");
+            output.pushKV("satoshis", it.second.satoshis);
+            output.pushKV("height", it.second.blockHeight);
+            outputs.emplace_back(it.second.blockHeight, output);
+        }
+    }
+    std::stable_sort(outputs.begin(), outputs.end(),
+        [](const std::pair<int, UniValue>& a, const std::pair<int, UniValue>& b) -> bool {
+            return a.first < b.first;
+        });
+
+    UniValue utxos(UniValue::VARR);
+    for (const auto& it : outputs) {
+        utxos.push_back(it.second);
     }
 
     if (!includeChainInfo)
@@ -883,6 +974,36 @@ static void getAddressesInHeightRange(
                 "No information available for address");
         }
     }
+}
+
+// Parse an address list of transparent and PQ addresses, then fetch the address index rows
+// of both kinds as (height, txindex, txid, value) entries.
+static std::vector<std::tuple<int, unsigned int, uint256, CAmount>> getAddressIndexRowsByKind(
+    const UniValue& params, int start, int end)
+{
+    const AddressesByKind addresses = getAddressesByKindFromParams(params);
+    std::vector<std::tuple<int, unsigned int, uint256, CAmount>> rows;
+    for (const auto& it : addresses.transparent) {
+        std::vector<CAddressIndexDbEntry> addressIndex;
+        if (!GetAddressIndex(it.first, it.second, addressIndex, start, end)) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
+                "No information available for address");
+        }
+        for (const auto& row : addressIndex) {
+            rows.emplace_back(row.first.blockHeight, row.first.txindex, row.first.txhash, row.second);
+        }
+    }
+    for (const auto& key : addresses.pq) {
+        std::vector<CPqAddressIndexDbEntry> addressIndex;
+        if (!GetPqAddressIndex(key, addressIndex, start, end)) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
+                "No information available for address");
+        }
+        for (const auto& row : addressIndex) {
+            rows.emplace_back(row.first.blockHeight, row.first.txindex, row.first.txhash, row.second);
+        }
+    }
+    return rows;
 }
 
 // insightexplorer
@@ -1028,6 +1149,9 @@ UniValue getaddressbalance(const UniValue& params, bool fHelp)
         throw runtime_error(
             "getaddressbalance {\"addresses\": [\"taddr\", ...]}\n"
             "\nReturns the balance for addresses.\n"
+            "\nAn address may also be a post-quantum (PQ) address: a ZIP 316 Revision 2 \"tu\" Unified Address whose\n"
+            "only data item is one PQ receiver. Address Expiry items are ignored.\n"
+            "The balance and the received total then include the mined PQ coins locked to it.\n"
             + disabledMsg +
             "\nArguments:\n"
             "{\n"
@@ -1054,19 +1178,18 @@ UniValue getaddressbalance(const UniValue& params, bool fHelp)
             "Run './zcash-cli help getaddressbalance' for instructions on how to enable this feature.");
     }
 
-    std::vector<std::pair<uint160, int>> addresses;
-    std::vector<std::pair<CAddressIndexKey, CAmount>> addressIndex;
     // this method doesn't take start and end block height params, so set
     // to zero (full range, entire blockchain)
-    getAddressesInHeightRange(params, 0, 0, addresses, addressIndex);
+    const auto rows = getAddressIndexRowsByKind(params, 0, 0);
 
     CAmount balance = 0;
     CAmount received = 0;
-    for (const auto& it : addressIndex) {
-        if (it.second > 0) {
-            received += it.second;
+    for (const auto& it : rows) {
+        const CAmount value = std::get<3>(it);
+        if (value > 0) {
+            received += value;
         }
-        balance += it.second;
+        balance += value;
     }
     UniValue result(UniValue::VOBJ);
     result.pushKV("balance", balance);
@@ -1092,6 +1215,9 @@ UniValue getaddresstxids(const UniValue& params, bool fHelp)
             "\nThe returned txids are in the order they appear in blocks, which"
             "\nensures that they are topologically sorted (i.e. parent txids"
             "\nappear before child txids).\n"
+            "\nAn address may also be a post-quantum (PQ) address: a ZIP 316 Revision 2 \"tu\" Unified Address whose\n"
+            "only data item is one PQ receiver. Address Expiry items are ignored.\n"
+            "The result then also lists the mined transactions that send to or spend from its PQ coins, once each.\n"
             + disabledMsg +
             "\nArguments:\n"
             "{\n"
@@ -1124,18 +1250,17 @@ UniValue getaddresstxids(const UniValue& params, bool fHelp)
     int end = 0;
     getHeightRange(params, start, end);
 
-    std::vector<std::pair<uint160, int>> addresses;
-    std::vector<std::pair<CAddressIndexKey, CAmount>> addressIndex;
-    getAddressesInHeightRange(params, start, end, addresses, addressIndex);
+    const auto rows = getAddressIndexRowsByKind(params, start, end);
 
     // This is an ordered set, sorted by (height,txindex) so result also sorted by height.
     std::set<std::tuple<int, int, std::string>> txids;
 
-    for (const auto& it : addressIndex) {
-        const int height = it.first.blockHeight;
-        const int txindex = it.first.txindex;
-        const std::string txid = it.first.txhash.GetHex();
-        // Duplicate entries (two addresses in same tx) are suppressed
+    for (const auto& it : rows) {
+        const int height = std::get<0>(it);
+        const int txindex = std::get<1>(it);
+        const std::string txid = std::get<2>(it).GetHex();
+        // Duplicate entries (two addresses in same tx, or a transparent and a PQ address)
+        // are suppressed
         txids.insert(std::make_tuple(height, txindex, txid));
     }
     UniValue result(UniValue::VARR);

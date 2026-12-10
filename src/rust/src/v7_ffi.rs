@@ -8,6 +8,7 @@
 //! - `codec-1`: `parse`, `Tx::write`, `Tx::box_clone`, `Tx::shape`, and the bundle
 //!   accessors.
 //! - `rules-1`: `Tx::check_rules`.
+//! - `rpc-1`: `Tx::rpc_fields`.
 //! - `digests-1`: `precompute` and the per-signature shielded checks.
 //! - `scripts-1`: `Precomputed::verify_legacy_input`, `Precomputed::verify_pq_input`, and
 //!   `pq_sigops`.
@@ -22,7 +23,7 @@ use std::convert::TryFrom;
 use std::io::{self, Cursor, Read, Write};
 use std::sync::Arc;
 
-use transparent::{bundle::TxOut, sighash::SighashType};
+use transparent::{bundle::TxOut, pq::ParameterSet, sighash::SighashType};
 use zcash_encoding::Vector;
 use zcash_primitives::transaction::{
     pq::{PqInputError, PreparedPqInputs},
@@ -42,8 +43,8 @@ use zcash_script::{
 
 use crate::{
     bridge::ffi::{
-        LockboxDeposit, PqInput, PqOutput, RuleCode, V7Shape, V7TestDigest,
-        ValuePool as OrchardValuePool,
+        LockboxDeposit, MinerSignal, PqInput, PqInputScript, PqOutput, RuleCode, V7RpcFields,
+        V7Shape, V7TestDigest, ValuePool as OrchardValuePool, ValuePoolDeltaEntry,
     },
     ffi_guard::guard_result,
     orchard_bundle::Bundle as OrchardBundle,
@@ -250,6 +251,71 @@ impl Tx {
                             lockbox_id: d.lockbox_id.id(),
                             value: i64::try_from(d.value.into_u64())
                                 .expect("a deposit is at most MAX_MONEY"),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Returns the fields that the verbose transaction RPCs show beyond the shape.
+    pub(crate) fn rpc_fields(&self) -> Result<V7RpcFields, String> {
+        guard_result("v7::Tx::rpc_fields", || self.rpc_fields_inner())
+    }
+
+    fn rpc_fields_inner(&self) -> Result<V7RpcFields, String> {
+        let tx = self.inner();
+        let pq = tx.pq_parts();
+        let pq_input_scripts = pq
+            .map(|pq| {
+                pq.inputs()
+                    .iter()
+                    .map(|input| PqInputScript {
+                        script: input.script_sig().0 .0.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Zakura names each parameter set (`PqOutput::from_output`).
+        let pq_output_parameter_sets = pq
+            .map(|pq| {
+                pq.outputs()
+                    .iter()
+                    .map(|output| match output.parameters() {
+                        ParameterSet::Bonsai => "bonsai".to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let value_pool_deltas = tx
+            .value_pool_deltas()
+            .ok_or("Failed to read v7 transaction: not a v7 transaction")?
+            .iter()
+            .map(|d| ValuePoolDeltaEntry {
+                bundle_type: d.bundle.bundle_type.id(),
+                bundle_variant: d.bundle.variant.id(),
+                value: d.value.get(),
+            })
+            .collect();
+
+        let coinbase = tx.coinbase_bundle();
+        let poll = coinbase.and_then(|c| c.miner_poll());
+        Ok(V7RpcFields {
+            pq_input_scripts,
+            pq_output_parameter_sets,
+            value_pool_deltas,
+            coinbase_data: coinbase
+                .map(|c| c.coinbase_data().to_vec())
+                .unwrap_or_default(),
+            has_miner_poll: poll.is_some(),
+            poll_digest: poll.map_or([0; 16], |p| *p.poll_digest()),
+            miner_signals: poll
+                .map(|p| {
+                    p.signals()
+                        .iter()
+                        .map(|s| MinerSignal {
+                            signal_code: s.signal_code,
+                            level_of_support: s.level_of_support,
                         })
                         .collect()
                 })
