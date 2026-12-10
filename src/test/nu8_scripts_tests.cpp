@@ -314,6 +314,30 @@ BOOST_AUTO_TEST_CASE(pq_sigops_count_min_of_checks_and_budget)
     BOOST_CHECK_EQUAL(GetLegacySigOpCount(pay.tx), 0);
 }
 
+// The mempool entry of a v7 transaction counts its PQ signature operations, as
+// ConnectBlock does, so that the miner's sigop budget holds them.
+BOOST_AUTO_TEST_CASE(mempool_entry_counts_pq_sigops)
+{
+    Fund();
+    const Seed seed = KeySeed(8);
+    const CScript body = SingleKeyBody(KeyOf(seed));
+    const auto pq = PayToPq(FundInput(0), {body}, 1000000);
+    Spend spend = SpendAll(pq);
+    spend.fee = 100000;
+    spend.outputs[0].value -= spend.fee;
+    spend.Build();
+    spend.SignSingleKey(0, seed);
+
+    LOCK(cs_main);
+    CValidationState state;
+    BOOST_REQUIRE_MESSAGE(
+        AcceptToMemoryPool(Params(), mempool, state, spend.tx, false, nullptr), state.GetRejectReason());
+    LOCK(mempool.cs);
+    const auto entry = mempool.mapTx.find(spend.tx.GetHash());
+    BOOST_REQUIRE(entry != mempool.mapTx.end());
+    BOOST_CHECK_EQUAL(entry->GetSigOpCount(), 1);
+}
+
 // case-83 (nu8-57, nu8-58, nu8-268): one transaction spends a P2PKH coin and two PQ coins
 // to a legacy and a PQ output. Each signature signs its own input's digest, so the same
 // signatures fail with the PQ inputs swapped.

@@ -2482,9 +2482,14 @@ static bool AcceptToMemoryPoolUnguarded(
         // itself can contain sigops MAX_STANDARD_TX_SIGOPS is less than
         // MAX_BLOCK_SIGOPS; we still consider this an invalid rather than
         // merely non-standard transaction.
+        // The count includes PQ inputs, as ConnectBlock's does, so that the mempool entry
+        // gives the miner a sigop count that the block total agrees with.
         unsigned int nSigOps = GetLegacySigOpCount(tx);
         try {
             nSigOps += GetP2SHSigOpCount(tx, view);
+            nSigOps += GetPqSigOpCount(tx, view);
+        } catch (const rust::Error& e) {
+            return state.Error(strprintf("AcceptToMemoryPool(): PQ sigops: %s", e.what()));
         } catch (const std::runtime_error& e) {
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-input-value-out-of-range");
         }
