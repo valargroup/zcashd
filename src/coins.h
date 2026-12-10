@@ -828,7 +828,7 @@ public:
      * Amount of coins coming in to a transaction
      *
      * @param[in] tx	transaction for which we are checking input total
-     * @return	Sum of value of all inputs (scriptSigs), JoinSplit vpub_new, and
+     * @return	Sum of value of all inputs (scriptSigs), legacy and PQ, JoinSplit vpub_new, and
      *          positive values of valueBalanceSapling, and valueBalanceOrchard.
      */
     CAmount GetValueIn(const CTransaction& tx) const;
@@ -837,17 +837,19 @@ public:
      * Amount of coins coming in to a transaction in the transparent inputs.
      *
      * @param[in] tx	transaction for which we are checking input total
-     * @return	Sum of value of all inputs (scriptSigs)
+     * @return	Sum of value of all inputs (scriptSigs), legacy and PQ
      */
     CAmount GetTransparentValueIn(const CTransaction& tx) const;
 
-    //! Check whether all prevouts of the transaction are present in the UTXO set represented by this view
+    //! Check whether all prevouts of the transaction, legacy and PQ, are present in the UTXO set represented by this view
     bool HaveInputs(const CTransaction& tx) const;
 
     //! Check whether all shielded spend requirements (anchors/nullifiers) are satisfied
     tl::expected<void, UnsatisfiedShieldedReq> CheckShieldedRequirements(const CTransaction& tx) const;
 
     const CTxOut &GetOutputFor(const CTxIn& input) const;
+    //! The coin at `prevout`, legacy or PQ, which must be available
+    const CTxOut &GetOutputFor(const COutPoint& prevout) const;
 
     friend class CCoinsModifier;
 
