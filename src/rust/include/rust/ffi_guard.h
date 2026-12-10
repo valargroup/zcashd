@@ -11,7 +11,7 @@
 #include <rust/cxx.h>
 
 #include <stdexcept>
-#include <string>
+#include <string_view>
 
 // The Rust bridge catches panics at every consensus and mempool entry point
 // (src/rust/src/ffi_guard.rs, decision D-16). A cxx function returns a caught panic as a
@@ -31,7 +31,7 @@ public:
 /** Returns true if `e` is the error that the Rust panic guard returns for a caught panic. */
 inline bool IsRustPanic(const rust::Error& e)
 {
-    return std::string(e.what()).rfind(RUST_PANIC_PREFIX, 0) == 0;
+    return std::string_view(e.what()).rfind(RUST_PANIC_PREFIX, 0) == 0;
 }
 
 /**
