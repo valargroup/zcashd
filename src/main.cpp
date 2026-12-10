@@ -1740,6 +1740,36 @@ static bool CheckTransactionUnguarded(const CTransaction& tx, CValidationState &
     }
 }
 
+const char* V7RuleRejectReason(v7::RuleCode code)
+{
+    switch (code) {
+    case v7::RuleCode::Valid: return "";
+    case v7::RuleCode::CoinbaseFeeNegative: return "bad-cb-v7-fee-negative";
+    case v7::RuleCode::FeePositive: return "bad-tx-v7-fee-positive";
+    case v7::RuleCode::CoinbaseDeltaMismatch: return "bad-cb-v7-delta-mismatch";
+    case v7::RuleCode::UnassignedLockbox: return "bad-cb-v7-unassigned-lockbox";
+    case v7::RuleCode::CoinbaseExpiryMismatch: return "bad-cb-v7-expiry-mismatch";
+    case v7::RuleCode::CoinbaseOrchardActions: return "bad-cb-v7-orchard-actions";
+    case v7::RuleCode::CoinbaseSaplingOutputs: return "bad-cb-v7-sapling-outputs";
+    case v7::RuleCode::NoSpendsOrOutputs: return "bad-tx-v7-flags-disable-actions";
+    case v7::RuleCode::OrchardBalanceNegative: return "bad-tx-v7-orchard-negative-valuebalance";
+    case v7::RuleCode::SaplingBalanceNegative: return "bad-tx-v7-sapling-negative-valuebalance";
+    case v7::RuleCode::NsmDeltaPositive: return "bad-tx-v7-nsm-delta-positive";
+    case v7::RuleCode::TooManyInputs: return "bad-tx-v7-too-many-inputs";
+    case v7::RuleCode::PqInputScriptTooLarge: return "bad-tx-v7-pq-script-too-large";
+    case v7::RuleCode::NullPrevout: return "bad-tx-v7-prevout-null";
+    case v7::RuleCode::DuplicatePrevout: return "bad-tx-v7-inputs-duplicate";
+    case v7::RuleCode::TransparentOutputTotalTooLarge: return "bad-tx-v7-txouttotal-toolarge";
+    case v7::RuleCode::TransparentDeltaMismatch: return "bad-tx-v7-transparent-delta-mismatch";
+    case v7::RuleCode::NoInputs: return "bad-tx-v7-no-inputs";
+    case v7::RuleCode::NoOutputs: return "bad-tx-v7-no-outputs";
+    case v7::RuleCode::Unbalanced: return "bad-tx-v7-unbalanced";
+    case v7::RuleCode::Other: break;
+    }
+    // A rule that a later Common adds.
+    return "bad-tx-v7-rule";
+}
+
 bool CheckTransaction(const CTransaction& tx, CValidationState &state,
                       ProofVerifier& verifier)
 {
@@ -1800,6 +1830,25 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
                     REJECT_INVALID, "bad-tx-version-group-id");
         }
     }
+
+    // ZIP 248, ZIP 233, ZIP 219 and ZIP 273: the rules that a v7 transaction decides by
+    // itself, as Common's `check_v7_transaction_rules` checks them (Zakura's
+    // `zip248::check_bundles_and_deltas`). Among them are the fee and NSM delta signs, the
+    // value pool deltas summing to zero, an input and an output counting PQ entries and
+    // ZIP 233 removals, no null or repeated previous output across the legacy and PQ
+    // inputs, the transparent output total, the coinbase delta and the PQ input script
+    // size. AcceptToMemoryPool checks this before it looks up coins, so an oversize PQ
+    // script is rejected, never kept as an orphan (Common #870).
+    if (tx.IsV7()) {
+        const auto code = static_cast<v7::RuleCode>(tx.GetV7().GetTx().check_rules());
+        if (code != v7::RuleCode::Valid) {
+            const char* reason = V7RuleRejectReason(code);
+            return state.DoS(100, error("CheckTransaction(): v7 transaction breaks rule %u (%s)",
+                                        static_cast<uint32_t>(code), reason),
+                             REJECT_INVALID, reason);
+        }
+    }
+
     auto orchard_bundle = tx.GetOrchardBundle();
     // The Ironwood checks in this function are mirrored from Orchard's.
     const auto& ironwood_bundle = tx.GetIronwoodBundle();

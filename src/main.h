@@ -487,6 +487,12 @@ bool CheckTransaction(const CTransaction& tx, CValidationState& state,
                       ProofVerifier& verifier);
 bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidationState &state);
 
+/**
+ * The reject reason for a rule of Common's `check_v7_transaction_rules`, as
+ * `v7::Tx::check_rules` reports it. Each rule has its own reason.
+ */
+const char* V7RuleRejectReason(v7::RuleCode code);
+
 namespace Consensus {
 
 /**
