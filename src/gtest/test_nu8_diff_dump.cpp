@@ -57,10 +57,10 @@ std::unique_ptr<CChainParams> TestnetWithNU8(int nu8)
     return CreateTestnetParamsWithNU8ForTesting(nu8);
 }
 
-/** The ZIP 248 `lockboxId` of a lockbox recipient. zcashd-compat has one lockbox, the deferred pool (lane pools-1 adds FDLDF). */
-uint32_t LockboxIdOf(const Consensus::Lockbox&)
+/** The ZIP 248 `lockboxId` of a lockbox recipient: 0 for the deferred pool, 1 for FDLDF (pools-1). */
+uint32_t LockboxIdOf(const Consensus::Lockbox& lockbox)
 {
-    return 0;
+    return lockbox.Id();
 }
 
 /**
@@ -152,13 +152,13 @@ public:
 
     /**
      * The funding stream values at `height` by receiver, as the coinbase checks derive them:
-     * each stream's share of GetBlockSubsidy. zcashd-compat ignores the parent NSM balance
-     * here (cases.md G1; lanes coinbase-1 and pools-1).
+     * each stream's share of GetBlockSubsidy plus the ZIP 237 reissuance bonus for a parent
+     * NSM balance of `nsmBalance` (cases.md G1; pools-1).
      */
-    std::map<std::string, CAmount> StreamValues(int height) const
+    std::map<std::string, CAmount> StreamValues(int height, CAmount nsmBalance = 0) const
     {
         std::map<std::string, CAmount> values;
-        const CAmount subsidy = p.GetBlockSubsidy(height);
+        const CAmount subsidy = p.GetBlockSubsidy(height) + p.AdditionalBlockSubsidy(height, nsmBalance);
         for (const auto& [info, fs] : p.GetActiveFundingStreams(height)) {
             values[ReceiverName(info.recipient)] += info.Value(subsidy);
         }
@@ -332,9 +332,9 @@ public:
             for (const auto& r : RECEIVERS) {
                 Emit("funding_stream_address", r, h, StreamAddress(h, r));
             }
-            const auto values = StreamValues(h);
             for (CAmount balance : NSM_BALANCES) {
                 Emit("nsm_reissuance", std::to_string(balance), h, std::to_string(p.AdditionalBlockSubsidy(h, balance)));
+                const auto values = StreamValues(h, balance);
                 for (const auto& r : RECEIVERS) {
                     auto it = values.find(r);
                     Emit("funding_stream_value_nsm", r + ":" + std::to_string(balance), h,
@@ -371,13 +371,10 @@ public:
 
         auto start = p.NSMReissuanceHeight();
         Emit("nsm_reissuance_start_height", "", std::nullopt, start.has_value() ? std::to_string(start.value()) : "none");
-        Emit("nsm_reissuance_numerator", "", std::nullopt, std::to_string(Consensus::NSM_BLOCK_SUBSIDY_FRACTION_NUMERATOR));
+        Emit("nsm_reissuance_numerator", "", std::nullopt, std::to_string(p.NSMBlockSubsidyFractionNumerator()));
         for (CAmount balance : BONUS_BALANCES) {
-            // zcashd-compat's only bonus function is gated on the reissuance height, so evaluate
-            // it there; a network without one has no ungated function (lane pools-1).
             Emit("nsm_reissuance_bonus", std::to_string(balance), std::nullopt,
-                 start.has_value() ? std::to_string(p.AdditionalBlockSubsidy(start.value(), balance))
-                                   : "MISSING:AdditionalBlockSubsidy is gated on a reissuance height this network lacks");
+                 std::to_string(p.NSMReissuanceBonus(balance)));
         }
 
         const auto boundaries = PeriodBoundaries(s.a, std::numeric_limits<int>::max());
