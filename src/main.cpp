@@ -1894,6 +1894,18 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         if (!MoneyRange(nValueOut))
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-txouttotal-toolarge");
     }
+    if (tx.IsV7()) {
+        for (const auto& out : tx.GetV7().GetShape().pq_outputs)
+        {
+            if (out.value < 0)
+                return state.DoS(100, false, REJECT_INVALID, "bad-txns-vout-negative");
+            if (out.value > MAX_MONEY)
+                return state.DoS(100, false, REJECT_INVALID, "bad-txns-vout-toolarge");
+            nValueOut += out.value;
+            if (!MoneyRange(nValueOut))
+                return state.DoS(100, false, REJECT_INVALID, "bad-txns-txouttotal-toolarge");
+        }
+    }
 
     // Check for non-zero valueBalanceSapling when there are no Sapling inputs or outputs
     if (tx.GetSaplingSpendsCount() == 0 && tx.GetSaplingOutputsCount() == 0 && tx.GetValueBalanceSapling() != 0)
@@ -2204,6 +2216,9 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         for (const CTxIn& txin : tx.vin)
             if (txin.prevout.IsNull())
                 return state.DoS(10, false, REJECT_INVALID, "bad-txns-prevout-null");
+        for (const COutPoint& prevout : tx.GetPqPrevouts())
+            if (prevout.IsNull())
+                return state.DoS(10, false, REJECT_INVALID, "bad-txns-prevout-null");
     }
 
     return true;
@@ -2440,7 +2455,7 @@ static bool AcceptToMemoryPoolUnguarded(
         // Keep track of transactions that spend a coinbase, with a legacy or a PQ
         // input, which we re-scan during reorgs to ensure COINBASE_MATURITY is still met.
         bool fSpendsCoinbase = false;
-        for (const COutPoint &prevout : tx.GetAllPrevouts()) {
+        for (const COutPoint &prevout : prevouts) {
             const CCoins *coins = view.AccessCoins(prevout.hash);
             if (coins->IsCoinBase()) {
                 fSpendsCoinbase = true;
@@ -3220,7 +3235,7 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
 
         CAmount nValueIn = 0;
         CAmount nFees = 0;
-        for (unsigned int i = 0; i < tx.vin.size() + pqPrevouts.size(); i++)
+        for (size_t i = 0; i < tx.vin.size() + pqPrevouts.size(); i++)
         {
             const bool fPqInput = i >= tx.vin.size();
             const COutPoint &prevout = fPqInput ? pqPrevouts[i - tx.vin.size()] : tx.vin[i].prevout;
@@ -3277,13 +3292,17 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
         if (tx.IsV7()) {
             CAmount nTransparentValueOut = 0;
             for (const CTxOut& out : tx.vout) {
+                if (!MoneyRange(out.nValue))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
                 nTransparentValueOut += out.nValue;
-                if (!MoneyRange(out.nValue) || !MoneyRange(nTransparentValueOut))
+                if (!MoneyRange(nTransparentValueOut))
                     return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
             }
             for (const auto& out : tx.GetV7().GetShape().pq_outputs) {
+                if (!MoneyRange(out.value))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
                 nTransparentValueOut += out.value;
-                if (!MoneyRange(out.value) || !MoneyRange(nTransparentValueOut))
+                if (!MoneyRange(nTransparentValueOut))
                     return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
             }
             const CAmount transparentDelta = tx.GetV7().GetShape().transparent_delta;
@@ -4537,11 +4556,13 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                     REJECT_INVALID, "bad-transparent-value-delta-out-of-range");
             }
         }
-        for (const CTxOut& out : tx.GetPqOutputs()) {
-            transparentValueDelta += out.nValue;
-            if (!MoneyDeltaRange(transparentValueDelta)) {
-                return state.DoS(100, error("%s: transparent value delta out of range: %d at height %d", __func__, transparentValueDelta, pindex->nHeight),
-                    REJECT_INVALID, "bad-transparent-value-delta-out-of-range");
+        if (tx.IsV7()) {
+            for (const auto& out : tx.GetV7().GetShape().pq_outputs) {
+                transparentValueDelta += out.value;
+                if (!MoneyDeltaRange(transparentValueDelta)) {
+                    return state.DoS(100, error("%s: transparent value delta out of range: %d at height %d", __func__, transparentValueDelta, pindex->nHeight),
+                        REJECT_INVALID, "bad-transparent-value-delta-out-of-range");
+                }
             }
         }
 
