@@ -178,8 +178,8 @@ TEST(WalletTests, WalletNetworkSerialization) {
 TEST(WalletTests, OlderWalletCanRewriteAnIronwoodRecordWithoutItsTrailingHints) {
     CMutableTransaction tx;
     tx.fOverwintered = true;
-    tx.nVersionGroupId = ZIP248_VERSION_GROUP_ID;
-    tx.nVersion = ZIP248_TX_VERSION;
+    tx.nVersionGroupId = V6_VERSION_GROUP_ID;
+    tx.nVersion = V6_TX_VERSION;
     tx.nConsensusBranchId = NetworkUpgradeInfo[Consensus::UPGRADE_NU6_3].nBranchId;
     CWalletTx original(nullptr, CTransaction(tx));
     original.mapValue["ironwoodmeta"] = "1";

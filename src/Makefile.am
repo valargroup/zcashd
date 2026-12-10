@@ -531,6 +531,8 @@ libbitcoin_script_a_SOURCES = \
   primitives/sapling.h \
   primitives/transaction.cpp \
   primitives/transaction.h \
+  primitives/v7_data.cpp \
+  primitives/v7_data.h \
   pubkey.cpp \
   pubkey.h \
   script/interpreter.cpp \

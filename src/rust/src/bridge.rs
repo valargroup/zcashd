@@ -35,7 +35,8 @@ use crate::{
     },
     test_harness_ffi::{
         test_only_invalid_sapling_bundle, test_only_replace_sapling_nullifier,
-        test_only_replace_sapling_output_parts,
+        test_only_replace_sapling_output_parts, test_only_v7_builder, test_only_v7_mutate,
+        test_only_v7_pq_commitment, V7TestBuilder,
     },
     v7_ffi::{v7_parse, v7_pq_sigops, v7_precompute, Precomputed, Tx},
     wallet_scanner::{init_batch_scanner, BatchResult, BatchScanner},
@@ -429,18 +430,55 @@ pub(crate) mod ffi {
         ) -> Result<()>;
     }
 
-    /// The fields of a v7 transaction that C++ copies into `V7Data`. Lane `codec-1` owns
-    /// the final set.
+    /// A post-quantum input of a v7 transaction's transparent bundle (ZIP 248 bundle
+    /// type 0): the PQ output it spends and its sequence number. Its `scriptSig` stays in
+    /// the Rust transaction, which verifies it.
+    #[namespace = "v7"]
+    struct PqInput {
+        prevout_hash: [u8; 32],
+        prevout_n: u32,
+        sequence: u32,
+    }
+
+    /// A post-quantum output of a v7 transaction's transparent bundle. `script` holds the
+    /// 34 raw bytes `format || scheme || commitment` that a PQ coin stores.
+    #[namespace = "v7"]
+    struct PqOutput {
+        value: i64,
+        script: [u8; 34],
+    }
+
+    /// One `mLockboxDeposits` entry of a v7 coinbase bundle.
+    #[namespace = "v7"]
+    struct LockboxDeposit {
+        lockbox_id: u32,
+        value: i64,
+    }
+
+    /// The fields of a v7 transaction that C++ copies into `V7Data`, beyond the legacy
+    /// inputs and outputs that it copies into `vin` and `vout`.
+    ///
+    /// Each `*_delta` field is the `mValuePoolDeltas` entry of its bundle, or 0 for an
+    /// absent entry. `block_height`, `block_subsidy` and `lockbox_deposits` come from the
+    /// coinbase bundle, and are zero and empty when `is_coinbase` is false.
     #[namespace = "v7"]
     struct V7Shape {
         consensus_branch_id: u32,
         lock_time: u32,
         expiry_height: u32,
         is_coinbase: bool,
-        legacy_input_count: u64,
-        legacy_output_count: u64,
-        pq_input_count: u64,
-        pq_output_count: u64,
+        pq_inputs: Vec<PqInput>,
+        pq_outputs: Vec<PqOutput>,
+        transparent_delta: i64,
+        coinbase_delta: i64,
+        sapling_delta: i64,
+        orchard_delta: i64,
+        ironwood_delta: i64,
+        fee_delta: i64,
+        nsm_delta: i64,
+        block_height: u32,
+        block_subsidy: i64,
+        lockbox_deposits: Vec<LockboxDeposit>,
     }
 
     // The v7 transaction surface, implemented in `v7_ffi.rs`. Each function is a stub
@@ -455,6 +493,7 @@ pub(crate) mod ffi {
         fn write(self: &Tx, stream: &mut CppStream<'_>) -> Result<()>;
         fn box_clone(self: &Tx) -> Result<Box<Tx>>;
         fn shape(self: &Tx) -> Result<V7Shape>;
+        fn legacy_transparent(self: &Tx) -> Result<Vec<u8>>;
         fn sapling_bundle(self: &Tx) -> Result<Box<SaplingBundle>>;
         fn orchard_bundle(self: &Tx) -> Result<Box<Bundle>>;
         fn ironwood_bundle(self: &Tx) -> Result<Box<Bundle>>;
@@ -474,6 +513,56 @@ pub(crate) mod ffi {
         fn verify_pq_input(self: &Precomputed, index: u32) -> Result<u32>;
         #[cxx_name = "pq_sigops"]
         fn v7_pq_sigops(tx: &Tx, pq_spent: &[u8]) -> Result<u32>;
+    }
+
+    // Test-only v7 transaction builder (`test_harness_ffi.rs`).
+    #[namespace = "v7_test"]
+    extern "Rust" {
+        type V7TestBuilder;
+
+        #[cxx_name = "new_builder"]
+        fn test_only_v7_builder() -> Box<V7TestBuilder>;
+        #[cxx_name = "pq_commitment"]
+        fn test_only_v7_pq_commitment(index: u32) -> [u8; 32];
+        #[cxx_name = "mutate"]
+        fn test_only_v7_mutate(tx: &[u8], from: &[u8], to: &[u8]) -> Result<Vec<u8>>;
+
+        fn set_header(self: &mut V7TestBuilder, consensus_branch_id: u32, expiry_height: u32);
+        fn set_lock_time(self: &mut V7TestBuilder, lock_time: u32);
+        fn add_legacy_input(
+            self: &mut V7TestBuilder,
+            prevout_hash: [u8; 32],
+            prevout_n: u32,
+            script_sig: &[u8],
+            sequence: u32,
+            coin_value: u64,
+        );
+        fn add_legacy_output(self: &mut V7TestBuilder, value: u64, script_pubkey: &[u8]);
+        fn add_pq_input(
+            self: &mut V7TestBuilder,
+            prevout_hash: [u8; 32],
+            prevout_n: u32,
+            script_sig: &[u8],
+            sequence: u32,
+            coin_value: u64,
+        );
+        fn add_pq_output(self: &mut V7TestBuilder, value: u64, commitment: [u8; 32]);
+        fn set_fee(self: &mut V7TestBuilder, fee: u64);
+        fn set_zip233_amount(self: &mut V7TestBuilder, amount: u64);
+        fn set_sapling(self: &mut V7TestBuilder, spends: usize, outputs: usize, value_balance: i64);
+        fn set_orchard(self: &mut V7TestBuilder, actions: usize, value_balance: i64);
+        fn set_ironwood(self: &mut V7TestBuilder, actions: usize, value_balance: i64);
+        fn set_coinbase(
+            self: &mut V7TestBuilder,
+            block_height: u32,
+            block_subsidy: u64,
+            deposit_ids: &[u32],
+            deposit_values: &[u64],
+            fees: u64,
+            coinbase_data: &[u8],
+        );
+        fn set_delta(self: &mut V7TestBuilder, bundle_type: u32, value: i64);
+        fn build(self: &V7TestBuilder) -> Result<Vec<u8>>;
     }
 
     // Test-only hooks for the bridge panic guard (decision D-16).

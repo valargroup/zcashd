@@ -813,8 +813,8 @@ BOOST_AUTO_TEST_CASE(test_IsStandardVersionNU6_3)
 
     CMutableTransaction t;
     t.fOverwintered = true;
-    t.nVersionGroupId = ZIP248_VERSION_GROUP_ID;
-    t.nVersion = ZIP248_TX_VERSION;
+    t.nVersionGroupId = V6_VERSION_GROUP_ID;
+    t.nVersion = V6_TX_VERSION;
     t.nConsensusBranchId = NetworkUpgradeInfo[Consensus::UPGRADE_NU6_3].nBranchId;
     t.vin.resize(1);
     t.vin[0].scriptSig << std::vector<unsigned char>(65, 0);

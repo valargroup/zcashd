@@ -304,7 +304,7 @@ void TxToJSON(const CTransaction& tx, const uint256 hashBlock, UniValue& entry)
         if (tx.nVersion >= ZIP225_TX_VERSION) {
             entry.pushKV("orchard", OrchardBundleToJSON(tx.GetOrchardBundle()));
         }
-        if (tx.nVersion >= ZIP248_MIN_TX_VERSION) {
+        if (tx.nVersion >= V6_MIN_TX_VERSION) {
             entry.pushKV("ironwood", OrchardBundleToJSON(tx.GetIronwoodBundle()));
         }
     }
@@ -1047,6 +1047,15 @@ UniValue signrawtransaction(const UniValue& params, bool fHelp)
 
     if (txVariants.empty())
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Missing transaction");
+
+    // A v7 transaction serializes from its parsed form alone, so signatures written into
+    // vin would not reach the returned hex, and zcashd cannot compute its signature
+    // digests yet (lane digests-1).
+    for (const auto& variant : txVariants) {
+        if (variant.v7Data.has_value()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "signrawtransaction does not support v7 transactions");
+        }
+    }
 
     // mergedTx will end up with all the signatures; it
     // starts as a clone of the rawtx:
