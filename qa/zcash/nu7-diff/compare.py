@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Compare the zcashd and Zakura NU7 differential dumps (see SPEC.md).
+"""Compare a zcashd and a Zakura differential dump: the NU7 dumps (this directory's SPEC.md)
+or the NU8 dumps (../nu8-diff/SPEC.md), which share one record format.
 
 Usage: compare.py [--fail-on-diff] ZCASHD_JSONL ZAKURA_JSONL[.gz]
 
@@ -9,7 +10,8 @@ emitted. A series or height only one side emitted is a difference, so a dump can
 leaving values out. A value that one side reports as MISSING (no such function) is listed but
 not counted as a difference, for the quantities in MISSING_ALLOWED and as long as the other side
 has a record there too. An ERR value (a production function or scenario that failed) is a
-difference even when both sides report it.
+difference even when both sides report it. A scenario that one side could not build (a SCENARIO
+ERR record) is one difference, and its series are not compared one by one.
 """
 import bisect
 import gzip
@@ -59,9 +61,26 @@ def value_at(points, heights, h):
     return points[heights[i]] if i >= 0 else None
 
 
+def failed_scenarios(a, b):
+    """Returns {scenario: difference} for each scenario that a side reports as unbuildable."""
+    failed = {}
+    for name, recs in (("zcashd", a), ("zakura", b)):
+        for (scenario, quantity, _), values in recs.items():
+            if quantity == "SCENARIO" and any(is_err(v) for v in values.values()):
+                failed.setdefault(scenario, []).append(f"{name} {values.get(None)}")
+    out = {}
+    for scenario, sides in failed.items():
+        others = sum(1 for k in set(a) | set(b) if k[0] == scenario and k[1] != "SCENARIO")
+        out[scenario] = f"SCENARIO {scenario}: {'; '.join(sides)}; {others} series not compared"
+    return out
+
+
 def compare(a, b):
     """Returns (differences, notes) between the zcashd dump a and the Zakura dump b."""
-    diffs, notes = [], []
+    failed = failed_scenarios(a, b)
+    diffs, notes = [failed[s] for s in sorted(failed)], []
+    a = {k: v for k, v in a.items() if k[0] not in failed}
+    b = {k: v for k, v in b.items() if k[0] not in failed}
     for k in sorted(set(a) ^ set(b)):
         diffs.append(f"ONLY in {'zcashd' if k in a else 'zakura'}: {k}")
     for k in sorted(set(a) & set(b)):
