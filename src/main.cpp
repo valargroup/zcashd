@@ -4238,7 +4238,7 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     // due to the impact of crashing the node.
 
     // `nChainSaplingValue`, `nChainOrchardValue`, `nChainIronwoodValue`,
-    // and `nChainLockboxValue` are
+    // `nChainLockboxValue`, and `nChainFdldfValue` are
     // always populated at this point:
     //
     // - For normal block connection via `ConnectTip`, the block index has been
@@ -4256,10 +4256,12 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     assert(pindex->nChainOrchardValue.has_value());
     assert(pindex->nChainIronwoodValue.has_value());
     assert(pindex->nChainLockboxValue.has_value());
+    assert(pindex->nChainFdldfValue.has_value());
     const CAmount sapling_supply = pindex->nChainSaplingValue.value();
     const CAmount orchard_supply = pindex->nChainOrchardValue.value();
     const CAmount ironwood_supply = pindex->nChainIronwoodValue.value();
     const CAmount lockbox_supply = pindex->nChainLockboxValue.value();
+    const CAmount fdldf_supply = pindex->nChainFdldfValue.value();
 
     // Shielded pool turnstile checks (ZIP 209)
     //
@@ -4341,6 +4343,17 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                   pindex->nChainSproutValue.has_value() ? strprintf("%d", pindex->nChainSproutValue.value()) : "nullopt",
                   sapling_supply, orchard_supply, ironwood_supply, lockbox_supply),
             REJECT_INVALID, "invalid-lockbox-disbursement-amount");
+    }
+
+    // ZIP 1018: the FDLDF lockbox balance joins the ZIP 209 pools, so it MUST be
+    // nonnegative and at most MAX_MONEY. No rule draws from it, so only a deposit total
+    // above MAX_MONEY could break this. Like the lockbox check above, it does not depend
+    // on `chainparams.ZIP209Enabled()`.
+    if (!MoneyRange(fdldf_supply)) {
+        return state.DoS(100,
+            error("%s: FDLDF lockbox value out of range at height %d (lockbox=%d, fdldf=%d)", __func__,
+                  pindex->nHeight, lockbox_supply, fdldf_supply),
+            REJECT_INVALID, "turnstile-violation-fdldf-lockbox");
     }
 
     // Do not allow blocks that contain transactions which 'overwrite' older transactions,
@@ -4451,9 +4464,10 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     // Grab the consensus branch ID for this block.
     auto consensusBranchId = CurrentEpochBranchId(pindex->nHeight, consensusParams);
 
-    // Initialize the chain supply delta to the value delta of the lockbox for the block,
-    // as previously computed using `SetChainPoolValues`.
-    CAmount chainSupplyDelta = pindex->nLockboxValue;
+    // Initialize the chain supply delta to the value delta of the lockboxes for the block,
+    // as previously computed using `SetChainPoolValues`. The FDLDF lockbox counts in the
+    // chain supply, not in the NSM value balance (ZIP 1018 "The balance").
+    CAmount chainSupplyDelta = pindex->nLockboxValue + pindex->nFdldfValue;
     if (!MoneyDeltaRange(chainSupplyDelta)) {
         return state.DoS(100, error("%s: chain supply delta out of range: %d at height %d", __func__, chainSupplyDelta, pindex->nHeight),
             REJECT_INVALID, "bad-chain-supply-delta-out-of-range");
@@ -4863,6 +4877,7 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
             assert(MoneyRange(orchard_supply));
             assert(MoneyRange(ironwood_supply));
             assert(MoneyRange(lockbox_supply));
+            assert(MoneyRange(fdldf_supply));
 
             // `nChainTotalSupply` and `nChainTransparentValue` may be unpopulated
             // if a parent block index entry was written by a zcashd version older
@@ -4887,13 +4902,13 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                         REJECT_INVALID, "turnstile-violation-total");
                 }
 
-                static_assert(MAX_MONEY <= std::numeric_limits<CAmount>::max() / 6, "sum of six pool CAmounts must fit in CAmount");
-                const CAmount expected_total_supply = transparent_supply + sprout_supply + sapling_supply + orchard_supply + ironwood_supply + lockbox_supply;
+                static_assert(MAX_MONEY <= std::numeric_limits<CAmount>::max() / 7, "sum of seven pool CAmounts must fit in CAmount");
+                const CAmount expected_total_supply = transparent_supply + sprout_supply + sapling_supply + orchard_supply + ironwood_supply + lockbox_supply + fdldf_supply;
                 if (expected_total_supply != total_supply) {
                     return AbortNode(
                         state,
-                        strprintf("%s: chain total supply does not match sum of pool balances at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d, transparent=%d, total=%d)", __func__,
-                                  pindex->nHeight, sprout_supply, sapling_supply, orchard_supply, ironwood_supply, lockbox_supply, transparent_supply, total_supply),
+                        strprintf("%s: chain total supply does not match sum of pool balances at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d, fdldf=%d, transparent=%d, total=%d)", __func__,
+                                  pindex->nHeight, sprout_supply, sapling_supply, orchard_supply, ironwood_supply, lockbox_supply, fdldf_supply, transparent_supply, total_supply),
                         _("The chain total supply does not match the sum of the pool balances. This indicates a fatal problem with the node's pool accounting. "
                           "Please restart zcashd with -reindex."));
                 }
@@ -5047,7 +5062,7 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     if (!CheckCoinbaseClaim(
             block.vtx[0], pindex->nHeight,
             consensusParams.GetBlockSubsidy(pindex->nHeight) + additionalSubsidy,
-            nFees, pindex->nLockboxValue, consensusParams, state)) {
+            nFees, pindex->nLockboxValue + pindex->nFdldfValue, consensusParams, state)) {
         return false;
     }
 
