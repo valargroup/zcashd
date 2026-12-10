@@ -604,10 +604,11 @@ public:
         // ZIP 204 assigns NU7 protocol version 170180 on Testnet.
         consensus.vUpgrades[Consensus::UPGRADE_NU7].nProtocolVersion = 170180;
         consensus.vUpgrades[Consensus::UPGRADE_NU7].nActivationHeight = nu7ActivationHeight.value_or(4465026);
-        // ZIP 280 assigns NU8 protocol version 170200 on Testnet.
+        // ZIP 280 assigns NU8 protocol version 170200 on Testnet. NU8 activates at
+        // 4,726,000, as in Zakura (zakura-chain parameters/constants.rs, zakura #2956) and
+        // Common's Testnet table (zcash_protocol consensus.rs, common #853).
         consensus.vUpgrades[Consensus::UPGRADE_NU8].nProtocolVersion = 170200;
-        consensus.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight =
-            Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;
+        consensus.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight = 4726000;
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nProtocolVersion = 0x7FFFFFFF;
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nActivationHeight =
             Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;

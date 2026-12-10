@@ -103,8 +103,9 @@ mod tests {
 
     use super::{branch_id, network};
 
-    /// Public heights through NU6.3 match the crate's tables. Mainnet NU7 uses the
-    /// height supplied by C++, independently of the crate's older built-in schedule.
+    /// Public heights through NU6.3 match the crate's tables, and so do the Testnet NU7
+    /// and NU8 heights. Mainnet NU7 uses the height supplied by C++, independently of the
+    /// crate's older built-in schedule. Mainnet has no NU8 height.
     #[test]
     fn public_network_activation_schedules() {
         let main = network(
@@ -114,7 +115,7 @@ mod tests {
         .unwrap();
         let test = network(
             "test", 207_500, 280_000, 584_000, 903_800, 1_028_500, 1_842_420, 2_976_000, 3_536_500,
-            4_052_000, 4_134_000, 4_465_026, -1,
+            4_052_000, 4_134_000, 4_465_026, 4_726_000,
         )
         .unwrap();
 
@@ -141,10 +142,22 @@ mod tests {
                 TEST_NETWORK.activation_height(nu)
             );
         }
+        for nu in [NetworkUpgrade::Nu7, NetworkUpgrade::Nu8] {
+            assert_eq!(test.activation_height(nu), TEST_NETWORK.activation_height(nu));
+        }
+        const TESTNET_NU8: u32 = 4_726_000;
         assert_eq!(
-            test.activation_height(NetworkUpgrade::Nu7),
-            TEST_NETWORK.activation_height(NetworkUpgrade::Nu7)
+            test.activation_height(NetworkUpgrade::Nu8),
+            Some(TESTNET_NU8.into())
         );
+        for (height, expected) in [
+            (TESTNET_NU8 - 1, BranchId::Nu7),
+            (TESTNET_NU8, BranchId::Nu8),
+            (TESTNET_NU8 + 1, BranchId::Nu8),
+        ] {
+            assert_eq!(branch_id(&test, height), u32::from(expected));
+        }
+        assert_eq!(main.activation_height(NetworkUpgrade::Nu8), None);
         const MAINNET_NU7: u32 = 3_543_405;
         assert_eq!(
             main.activation_height(NetworkUpgrade::Nu7),
