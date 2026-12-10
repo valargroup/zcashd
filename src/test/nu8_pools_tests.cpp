@@ -319,9 +319,9 @@ BOOST_FIXTURE_TEST_SUITE(nu8_pools_tests, Nu8PoolsSetup)
 // PQ inputs that fund Orchard outputs break the NU6.3 Orchard rule, as on Zakura at
 // b613f680f9. (c) is fz-party's.
 //
-// TEMPORARY: zcashd cannot connect a v7 transaction with a shielded bundle until lane
-// digests-1, because ContextualCheckShieldedInputs needs its v7 signature digest. So this
-// checks each block's contextual checks and pool deltas, not its connection.
+// The v7 test builder fills these Sapling, Orchard and Ironwood bundles with random proofs
+// and signatures; it signs only Sapling outputs (decision sc-6). So this checks each
+// block's contextual checks and pool deltas, not its connection.
 BOOST_AUTO_TEST_CASE(pq_value_moves_through_shielded_pools)
 {
     Fund(nu8Height);
@@ -670,8 +670,9 @@ BOOST_AUTO_TEST_CASE(reorg_across_nu8_undoes_nu8_state)
 
 // case-135 (nu8-54, nu8-116, nu8-135): a two-block reorg at H + 5 whose dropped blocks hold
 // v7 removals, a coinbase removal and FDLDF deposits returns every pool, the NSM value
-// balance and the FDLDF pool to the fork point, and reconnecting restores them. Sapling
-// withdrawals wait for lane digests-1 (see case-85). Zakura: `[Zt]:389`.
+// balance and the FDLDF pool to the fork point, and reconnecting restores them. A Sapling
+// withdrawal needs a signed Sapling spend, which the v7 test builder cannot make (see
+// case-85). Zakura: `[Zt]:389`.
 BOOST_AUTO_TEST_CASE(undo_restores_nsm_fdldf_and_pools)
 {
     ScopedFundingStream fdldf(Consensus::FS_FDLDF_H3, nu8Height, nu8Height + 40, "FDLDF_POOL");
