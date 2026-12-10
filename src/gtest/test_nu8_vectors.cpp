@@ -794,3 +794,25 @@ TEST_F(NU8Vectors, TvPqSignatureDigests) {
     NU8_VECTORS_NEED("digests-1");
     FAIL() << "digests-1: compare each `pq <n>` digest of zip0248_pq.json with the bridge's";
 }
+
+// ---------------------------------------------------------------------------------------
+// Version and header tables.
+
+// case-1 (tab:v4-nu8): a v4 transaction signed with the NU8 branch ID is invalid at H and
+// H + 1. Common `TxVersion::valid_in_branch` rejects v4 from NU7 (ZIP 2003;
+// zcash_primitives/src/transaction/mod.rs:239-243), and so does zcashd-compat.
+TEST_F(NU8Vectors, V4AtNu8) {
+    CMutableTransaction mtx;
+    mtx.fOverwintered = true;
+    mtx.nVersionGroupId = SAPLING_VERSION_GROUP_ID;
+    mtx.nVersion = SAPLING_TX_VERSION;
+    mtx.nConsensusBranchId = NU8_BRANCH_ID;
+    mtx.vin.emplace_back(COutPoint(uint256S("01"), 0), CScript() << OP_TRUE);
+    mtx.vout.emplace_back(1000, P2shOpTrue());
+    const CTransaction tx(mtx);
+    for (int height : {H, H + 1}) {
+        auto reject = ConsensusReject(tx, height);
+        ASSERT_TRUE(reject.has_value()) << height;
+        EXPECT_EQ(*reject, "bad-tx-v4-after-nu7") << height;
+    }
+}
