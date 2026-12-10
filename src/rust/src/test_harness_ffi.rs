@@ -306,18 +306,21 @@ impl V7TestBuilder {
         self.orchard = Some((actions, value_balance));
     }
 
-    /// Adds an Ironwood bundle with random contents and `actions` actions.
+    /// Adds an Ironwood bundle with random contents and `actions` actions, in place of any
+    /// `set_ironwood_outputs` bundle.
     pub(crate) fn set_ironwood(&mut self, actions: usize, value_balance: i64) {
         self.ironwood = Some((actions, value_balance));
+        self.ironwood_outputs = None;
     }
 
     /// Adds an Ironwood bundle that pays `values` to random addresses with spends disabled,
     /// as a coinbase transaction's bundle does, in place of any `set_ironwood` bundle. The
     /// all-zero outgoing viewing key recovers each output when `recoverable` (ZIP 213), and
     /// a random one does otherwise. The notes are real; the proof and signatures are not.
-    /// `set_delta` cannot change this bundle's balance.
+    /// `set_delta` cannot change this bundle's balance, and `build` fails if it tries.
     pub(crate) fn set_ironwood_outputs(&mut self, values: &[u64], recoverable: bool) {
         self.ironwood_outputs = Some((values.to_vec(), recoverable));
+        self.ironwood = None;
     }
 
     /// Makes the transaction a v7 coinbase transaction for the block at `block_height`,
