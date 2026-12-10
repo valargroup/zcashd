@@ -260,6 +260,13 @@ void ThrowInputSelectionError(
                     "to fewer Sapling recipients, or first merge notes into fewer, larger ones.",
                     err.actions,
                     err.limit));
+        },
+        [](const Zip219SaplingOutputError&) {
+            throw JSONRPCError(
+                RPC_INVALID_PARAMETER,
+                "From NU8, ZIP 219 forbids a transaction with Sapling outputs, change included, "
+                "and inputs from outside the Sapling pool. Send to a receiver in another pool, "
+                "or spend only Sapling notes.");
         }
     });
 }

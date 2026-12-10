@@ -1120,6 +1120,13 @@ public:
     bool HasTransparentCoinbase() const;
 
     /**
+     * Returns true if any input comes from outside the Sapling pool (ZIP 219).
+     */
+    bool HasNonSaplingInputs() const {
+        return !utxos.empty() || !sproutNoteEntries.empty() || !orchardNoteMetadata.empty();
+    }
+
+    /**
      * List spendable inputs in zrpcunsafe log entries.
      */
     void LogInputs(const AsyncRPCOperationId& id) const;
@@ -2190,7 +2197,8 @@ public:
 
     /**
      * The set of default receiver types used when the wallet generates
-     * unified addresses, as of the specified chain height.
+     * unified addresses for a block at the specified height. From NU8 the set
+     * omits Sapling (ZIP 219).
      */
     static std::set<libzcash::ReceiverType> DefaultReceiverTypes(int nHeight);
 

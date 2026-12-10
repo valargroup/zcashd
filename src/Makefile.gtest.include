@@ -75,7 +75,8 @@ zcash_gtest_SOURCES += \
 	wallet/gtest/test_pq_wallet.cpp \
 	wallet/gtest/test_pq_wallet_receive.cpp \
 	wallet/gtest/test_wallet.cpp \
-	wallet/gtest/test_rpc_wallet.cpp
+	wallet/gtest/test_rpc_wallet.cpp \
+	wallet/gtest/test_wallet_nu8.cpp
 endif
 
 zcash_gtest_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
