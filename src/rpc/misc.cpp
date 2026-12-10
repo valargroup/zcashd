@@ -336,6 +336,20 @@ UniValue z_validateaddress(const UniValue& params, bool fHelp)
     string strAddress = params[0].get_str();
     auto address = keyIO.DecodePaymentAddress(strAddress);
     bool isValid = address.has_value();
+    // Zakura refuses a Unified Address with a receiver of an unknown type
+    // (zakura-chain `Address::try_from_unified`). Do the same for Revision 2 addresses,
+    // which zcashd-compat accepts only from NU8 support on; a Revision 0 address keeps
+    // today's answer (D-7).
+    if (isValid) {
+        auto ua = std::get_if<libzcash::UnifiedAddress>(&address.value());
+        if (ua != nullptr && ua->GetRevision() == libzcash::UnifiedAddressRevision::R2) {
+            for (const auto& receiver : *ua) {
+                if (std::holds_alternative<libzcash::UnknownReceiver>(receiver)) {
+                    isValid = false;
+                }
+            }
+        }
+    }
 
     UniValue ret(UniValue::VOBJ);
     ret.pushKV("isvalid", isValid);

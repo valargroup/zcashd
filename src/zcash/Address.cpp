@@ -343,6 +343,21 @@ std::optional<libzcash::UnifiedFullViewingKey> libzcash::UnifiedFullViewingKey::
     }
 }
 
+std::optional<libzcash::UnifiedViewingKeyInfo> libzcash::InspectUnifiedViewingKey(
+        const std::string& str,
+        const KeyConstants& keyConstants) {
+    UnifiedViewingKeyInfo info;
+    if (!unified_viewing_key_inspect(
+            keyConstants.NetworkIDString().c_str(),
+            str.c_str(),
+            &info.isFull,
+            &info.revision,
+            &info.hasPqItem)) {
+        return std::nullopt;
+    }
+    return info;
+}
+
 std::string libzcash::UnifiedFullViewingKey::Encode(const KeyConstants& keyConstants) const {
     auto encoded = unified_full_viewing_key_serialize(
                         keyConstants.NetworkIDString().c_str(),
