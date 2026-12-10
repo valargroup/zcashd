@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 use std::{
     convert::TryInto,
-    sync::{Once, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Once, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use rand_core::{OsRng, RngCore};
@@ -125,6 +125,9 @@ impl BundleValidityCache {
     }
 }
 
+// The batch validators read and write these caches inside the bridge panic guard
+// (`ffi_guard`). A caught panic can poison a lock, so the accessors recover the guard: a
+// cache holds only entries for bundles that already validated, so it stays correct.
 static BUNDLE_CACHES_LOADED: Once = Once::new();
 static mut SAPLING_BUNDLE_VALIDITY_CACHE: Option<RwLock<BundleValidityCache>> = None;
 static mut ORCHARD_BUNDLE_VALIDITY_CACHE: Option<RwLock<BundleValidityCache>> = None;
@@ -149,7 +152,7 @@ pub(crate) fn sapling_bundle_validity_cache() -> RwLockReadGuard<'static, Bundle
     unsafe { SAPLING_BUNDLE_VALIDITY_CACHE.as_ref() }
         .expect("bundlecache::init() should have been called")
         .read()
-        .unwrap()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 #[allow(static_mut_refs)]
@@ -158,7 +161,7 @@ pub(crate) fn sapling_bundle_validity_cache_mut() -> RwLockWriteGuard<'static, B
     unsafe { SAPLING_BUNDLE_VALIDITY_CACHE.as_mut() }
         .expect("bundlecache::init() should have been called")
         .write()
-        .unwrap()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 #[allow(static_mut_refs)]
@@ -166,7 +169,7 @@ pub(crate) fn orchard_bundle_validity_cache() -> RwLockReadGuard<'static, Bundle
     unsafe { ORCHARD_BUNDLE_VALIDITY_CACHE.as_ref() }
         .expect("bundlecache::init() should have been called")
         .read()
-        .unwrap()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 #[allow(static_mut_refs)]
@@ -175,5 +178,5 @@ pub(crate) fn orchard_bundle_validity_cache_mut() -> RwLockWriteGuard<'static, B
     unsafe { ORCHARD_BUNDLE_VALIDITY_CACHE.as_mut() }
         .expect("bundlecache::init() should have been called")
         .write()
-        .unwrap()
+        .unwrap_or_else(PoisonError::into_inner)
 }

@@ -6,6 +6,7 @@ use tracing::{debug, error};
 
 use crate::{
     bundlecache::{orchard_bundle_validity_cache, orchard_bundle_validity_cache_mut, CacheEntries},
+    ffi_guard::{guard, guard_result},
     orchard_bundle::Bundle,
 };
 
@@ -24,33 +25,39 @@ pub(crate) struct BatchValidator(Option<BatchValidatorInner>);
 pub(crate) fn orchard_batch_validation_init(
     cache_store: bool,
     circuit_version: crate::bridge::ffi::OrchardCircuitVersion,
-) -> Box<BatchValidator> {
-    // NOTE(azmr): we convert back to the real type ASAP to try to catch future enum variants
-    let circuit_version = match circuit_version {
-        crate::bridge::ffi::OrchardCircuitVersion::PostNu6_3 => {
-            orchard::circuit::OrchardCircuitVersion::PostNu6_3
-        }
-        crate::bridge::ffi::OrchardCircuitVersion::FixedPostNu6_2 => {
-            orchard::circuit::OrchardCircuitVersion::FixedPostNu6_2
-        }
-        crate::bridge::ffi::OrchardCircuitVersion::InsecurePreNu6_2 => {
-            orchard::circuit::OrchardCircuitVersion::InsecurePreNu6_2
-        }
-        _ => panic!(
-            "invalid orchard circuit version enum value: {}",
-            circuit_version.repr
-        ),
-    };
-    let vk: &'static orchard::circuit::VerifyingKey = match circuit_version {
-        orchard::circuit::OrchardCircuitVersion::PostNu6_3 => &crate::ORCHARD_VK_NU6_3,
-        orchard::circuit::OrchardCircuitVersion::FixedPostNu6_2 => &crate::ORCHARD_VK_FIXED,
-        orchard::circuit::OrchardCircuitVersion::InsecurePreNu6_2 => &crate::ORCHARD_VK_INSECURE,
-    };
-    Box::new(BatchValidator(Some(BatchValidatorInner {
-        validator: orchard::bundle::BatchValidator::new(vk),
-        queued_entries: CacheEntries::new(cache_store),
-        valid: true,
-    })))
+) -> Result<Box<BatchValidator>, String> {
+    guard_result("orchard::init_batch_validator", || {
+        // NOTE(azmr): we convert back to the real type ASAP to try to catch future enum variants
+        let circuit_version = match circuit_version {
+            crate::bridge::ffi::OrchardCircuitVersion::PostNu6_3 => {
+                orchard::circuit::OrchardCircuitVersion::PostNu6_3
+            }
+            crate::bridge::ffi::OrchardCircuitVersion::FixedPostNu6_2 => {
+                orchard::circuit::OrchardCircuitVersion::FixedPostNu6_2
+            }
+            crate::bridge::ffi::OrchardCircuitVersion::InsecurePreNu6_2 => {
+                orchard::circuit::OrchardCircuitVersion::InsecurePreNu6_2
+            }
+            _ => {
+                return Err(format!(
+                    "invalid orchard circuit version enum value: {}",
+                    circuit_version.repr
+                ));
+            }
+        };
+        let vk: &'static orchard::circuit::VerifyingKey = match circuit_version {
+            orchard::circuit::OrchardCircuitVersion::PostNu6_3 => &crate::ORCHARD_VK_NU6_3,
+            orchard::circuit::OrchardCircuitVersion::FixedPostNu6_2 => &crate::ORCHARD_VK_FIXED,
+            orchard::circuit::OrchardCircuitVersion::InsecurePreNu6_2 => {
+                &crate::ORCHARD_VK_INSECURE
+            }
+        };
+        Ok(Box::new(BatchValidator(Some(BatchValidatorInner {
+            validator: orchard::bundle::BatchValidator::new(vk),
+            queued_entries: CacheEntries::new(cache_store),
+            valid: true,
+        }))))
+    })
 }
 
 impl BatchValidatorInner {
@@ -62,7 +69,20 @@ impl BatchValidatorInner {
 
 impl BatchValidator {
     /// Adds an Orchard bundle to this batch.
-    pub(crate) fn add_bundle(&mut self, bundle: Box<Bundle>, sighash: [u8; 32]) {
+    ///
+    /// Returns an error if adding the bundle panics.
+    pub(crate) fn add_bundle(
+        &mut self,
+        bundle: Box<Bundle>,
+        sighash: [u8; 32],
+    ) -> Result<(), String> {
+        guard("orchard::BatchValidator::add_bundle", || {
+            self.add_bundle_inner(bundle, sighash)
+        })
+    }
+
+    #[allow(clippy::boxed_local)]
+    fn add_bundle_inner(&mut self, bundle: Box<Bundle>, sighash: [u8; 32]) {
         let batch = self.0.as_mut();
         let bundle = bundle.inner();
 
@@ -142,7 +162,15 @@ impl BatchValidator {
     ///
     /// [§7.1](https://zips.z.cash/protocol/protocol.pdf#txnencodingandconsensus):
     /// - `bindingSigOrchard` validity is enforced here.
-    pub(crate) fn validate(&mut self) -> bool {
+    ///
+    /// Returns an error if the validation panics.
+    pub(crate) fn validate(&mut self) -> Result<bool, String> {
+        guard("orchard::BatchValidator::validate", || {
+            self.validate_inner()
+        })
+    }
+
+    fn validate_inner(&mut self) -> bool {
         if let Some(inner) = self.0.take() {
             if !inner.valid {
                 return false;
@@ -185,7 +213,7 @@ mod tests {
     fn absent_bundle_does_not_poison_batch() {
         let mut batch = batch_validator(true);
 
-        batch.add_bundle(none_orchard_bundle(), [0; 32]);
+        batch.add_bundle(none_orchard_bundle(), [0; 32]).unwrap();
 
         assert!(batch.0.as_ref().unwrap().valid);
     }
@@ -197,7 +225,7 @@ mod tests {
 
         // The bundle cache is intentionally not initialized in this test. If a
         // poisoned batch tried to populate the cache, validation would panic.
-        assert!(!batch.validate());
+        assert_eq!(batch.validate(), Ok(false));
         assert!(batch.0.is_none());
     }
 }

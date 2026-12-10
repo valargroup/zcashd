@@ -182,6 +182,12 @@ public:
         consensus.vUpgrades[Consensus::UPGRADE_NU7].nProtocolVersion = 170190;
         consensus.vUpgrades[Consensus::UPGRADE_NU7].nActivationHeight =
             nu7ActivationHeight.value_or(3543405);
+        // ZIP 280 assigns NU8 protocol version 170210 on Mainnet. Mainnet has no NU8
+        // height, so the version is inert. Zakura advertises 170200 until Mainnet gets a
+        // height (crates/zakura-network/src/constants.rs:449-464).
+        consensus.vUpgrades[Consensus::UPGRADE_NU8].nProtocolVersion = 170210;
+        consensus.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight =
+            Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nProtocolVersion = 0x7FFFFFFF;
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nActivationHeight =
             Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;
@@ -598,6 +604,10 @@ public:
         // ZIP 204 assigns NU7 protocol version 170180 on Testnet.
         consensus.vUpgrades[Consensus::UPGRADE_NU7].nProtocolVersion = 170180;
         consensus.vUpgrades[Consensus::UPGRADE_NU7].nActivationHeight = nu7ActivationHeight.value_or(4465026);
+        // ZIP 280 assigns NU8 protocol version 170200 on Testnet.
+        consensus.vUpgrades[Consensus::UPGRADE_NU8].nProtocolVersion = 170200;
+        consensus.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight =
+            Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nProtocolVersion = 0x7FFFFFFF;
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nActivationHeight =
             Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;
@@ -959,6 +969,11 @@ public:
         // Regtest uses the Testnet protocol version (ZIP 204).
         consensus.vUpgrades[Consensus::UPGRADE_NU7].nProtocolVersion = 170180;
         consensus.vUpgrades[Consensus::UPGRADE_NU7].nActivationHeight =
+            Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;
+        // Regtest uses the Testnet NU8 protocol version (ZIP 280). Regtest activates NU8
+        // only through -nuparams=42e13092:<height>.
+        consensus.vUpgrades[Consensus::UPGRADE_NU8].nProtocolVersion = 170200;
+        consensus.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight =
             Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nProtocolVersion = 0x7FFFFFFF;
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nActivationHeight =

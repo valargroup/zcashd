@@ -40,6 +40,7 @@ use super::{
 use crate::params::Network;
 use crate::{
     bundlecache::{sapling_bundle_validity_cache, sapling_bundle_validity_cache_mut, CacheEntries},
+    ffi_guard::{guard, guard_result},
     streams::CppStream,
 };
 
@@ -51,10 +52,12 @@ const SAPLING_TREE_DEPTH: usize = 32;
 pub(crate) struct Spend(sapling::bundle::SpendDescription<sapling::bundle::Authorized>);
 
 pub(crate) fn parse_v4_sapling_spend(bytes: &[u8]) -> Result<Box<Spend>, String> {
-    sapling_serialization::temporary_zcashd_read_spend_v4(&mut io::Cursor::new(bytes))
-        .map(Spend)
-        .map(Box::new)
-        .map_err(|e| format!("{}", e))
+    guard_result("sapling::parse_v4_spend", || {
+        sapling_serialization::temporary_zcashd_read_spend_v4(&mut io::Cursor::new(bytes))
+            .map(Spend)
+            .map(Box::new)
+            .map_err(|e| format!("{}", e))
+    })
 }
 
 impl Spend {
@@ -86,10 +89,12 @@ impl Spend {
 pub(crate) struct Output(sapling::bundle::OutputDescription<[u8; 192]>);
 
 pub(crate) fn parse_v4_sapling_output(bytes: &[u8]) -> Result<Box<Output>, String> {
-    sapling_serialization::temporary_zcashd_read_output_v4(&mut io::Cursor::new(bytes))
-        .map(Output)
-        .map(Box::new)
-        .map_err(|e| format!("{}", e))
+    guard_result("sapling::parse_v4_output", || {
+        sapling_serialization::temporary_zcashd_read_output_v4(&mut io::Cursor::new(bytes))
+            .map(Output)
+            .map(Box::new)
+            .map_err(|e| format!("{}", e))
+    })
 }
 
 impl Output {
@@ -134,7 +139,7 @@ pub(crate) fn none_sapling_bundle() -> Box<Bundle> {
 
 /// Parses an authorized Sapling bundle from the given stream.
 pub(crate) fn parse_v5_sapling_bundle(reader: &mut CppStream<'_>) -> Result<Box<Bundle>, String> {
-    Bundle::parse_v5(reader)
+    guard_result("sapling::parse_v5_bundle", || Bundle::parse_v5(reader))
 }
 
 impl Bundle {
@@ -156,20 +161,24 @@ impl Bundle {
         writer: &mut CppStream<'_>,
         has_sapling: bool,
     ) -> Result<(), String> {
-        sapling_serialization::temporary_zcashd_write_v4_components(
-            writer,
-            self.0.as_ref(),
-            has_sapling,
-        )
-        .map_err(|e| format!("{}", e))
+        guard_result("sapling::serialize_v4_components", || {
+            sapling_serialization::temporary_zcashd_write_v4_components(
+                writer,
+                self.0.as_ref(),
+                has_sapling,
+            )
+            .map_err(|e| format!("{}", e))
+        })
     }
 
     /// Serializes an authorized Sapling bundle to the given stream.
     ///
     /// If `bundle == None`, this serializes `nSpendsSapling = nOutputsSapling = 0`.
     pub(crate) fn serialize_v5(&self, writer: &mut CppStream<'_>) -> Result<(), String> {
-        Transaction::temporary_zcashd_write_v5_sapling(self.inner(), writer)
-            .map_err(|e| format!("Failed to serialize Sapling bundle: {}", e))
+        guard_result("sapling::serialize_v5", || {
+            Transaction::temporary_zcashd_write_v5_sapling(self.inner(), writer)
+                .map_err(|e| format!("Failed to serialize Sapling bundle: {}", e))
+        })
     }
 
     pub(crate) fn inner(
@@ -268,8 +277,10 @@ pub(crate) fn parse_v4_sapling_components(
     reader: &mut CppStream<'_>,
     has_sapling: bool,
 ) -> Result<Box<BundleAssembler>, String> {
-    BundleAssembler::parse_v4_components(reader, has_sapling)
-        .map_err(|e| format!("Failed to parse v4 Sapling bundle: {}", e))
+    guard_result("sapling::parse_v4_components", || {
+        BundleAssembler::parse_v4_components(reader, has_sapling)
+            .map_err(|e| format!("Failed to parse v4 Sapling bundle: {}", e))
+    })
 }
 
 impl BundleAssembler {
@@ -309,15 +320,17 @@ impl BundleAssembler {
 pub(crate) fn finish_bundle_assembly(
     assembler: Box<BundleAssembler>,
     binding_sig: [u8; 64],
-) -> Box<Bundle> {
-    let binding_sig = redjubjub::Signature::from(binding_sig);
+) -> Result<Box<Bundle>, String> {
+    guard("sapling::finish_bundle_assembly", || {
+        let binding_sig = redjubjub::Signature::from(binding_sig);
 
-    Box::new(Bundle(sapling::Bundle::from_parts(
-        assembler.shielded_spends,
-        assembler.shielded_outputs,
-        assembler.value_balance,
-        sapling::bundle::Authorized { binding_sig },
-    )))
+        Box::new(Bundle(sapling::Bundle::from_parts(
+            assembler.shielded_spends,
+            assembler.shielded_outputs,
+            assembler.value_balance,
+            sapling::bundle::Authorized { binding_sig },
+        )))
+    })
 }
 
 pub(crate) struct StaticTxProver;
@@ -676,8 +689,21 @@ impl BatchValidator {
     /// If this batch was configured to not cache the results, then if the bundle was in
     /// the global bundle validity cache, it will have been removed (and this method will
     /// return `true`).
+    ///
+    /// Returns an error if the check panics.
     #[allow(clippy::boxed_local)]
-    pub(crate) fn check_bundle(&mut self, bundle: Box<Bundle>, sighash: [u8; 32]) -> bool {
+    pub(crate) fn check_bundle(
+        &mut self,
+        bundle: Box<Bundle>,
+        sighash: [u8; 32],
+    ) -> Result<bool, String> {
+        guard("sapling::BatchValidator::check_bundle", || {
+            self.check_bundle_inner(bundle, sighash)
+        })
+    }
+
+    #[allow(clippy::boxed_local)]
+    fn check_bundle_inner(&mut self, bundle: Box<Bundle>, sighash: [u8; 32]) -> bool {
         match (&mut self.0, bundle.inner()) {
             (Some(inner), Some(_)) => {
                 let cache = sapling_bundle_validity_cache();
@@ -730,7 +756,15 @@ impl BatchValidator {
     /// If this batch was configured to cache the results, then if this method returns
     /// `true` every bundle added to the batch will have also been added to the global
     /// bundle validity cache.
-    pub(crate) fn validate(&mut self) -> bool {
+    ///
+    /// Returns an error if the validation panics.
+    pub(crate) fn validate(&mut self) -> Result<bool, String> {
+        guard("sapling::BatchValidator::validate", || {
+            self.validate_inner()
+        })
+    }
+
+    fn validate_inner(&mut self) -> bool {
         if let Some(inner) = self.0.take() {
             if inner.validator.validate(
                 SAPLING_SPEND_VK
