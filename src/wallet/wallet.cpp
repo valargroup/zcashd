@@ -1118,8 +1118,19 @@ WalletUAGenerationResult CWallet::GeneratePqAddress(
         }
     }
 
-    // Record the account's mode, the key and the issuance before the address is shown.
-    // `AddPqKey` raises `minversion` first.
+    // Record the account's mode, the key and the issuance, in that order, before the
+    // address is shown. The mode goes first, so that a crash cannot leave a key whose
+    // mode a later call would contradict. `minversion` rises before any PQ record.
+    if (std::holds_alternative<PqKeyError>(PqCommitKey(std::get<PqDerivedKey>(derived)))) {
+        return WalletUAGenerationError::PqDerivationFailed;
+    }
+    if (!pqAccount.has_value()) {
+        SetMinVersion(FEATURE_PQ);
+        if (fFileBacked && !CWalletDB(strWalletFile).WritePqAccount(seedFp, accountId, PqAccount(mode))) {
+            throw std::runtime_error("CWallet::GeneratePqAddress(): writing the pqaccount record failed");
+        }
+        mapPqAccounts[std::make_pair(seedFp, accountId)] = PqAccount(mode);
+    }
     auto added = AddPqKey(std::get<PqDerivedKey>(derived));
     if (std::holds_alternative<PqKeyError>(added)) {
         LogPrintf("CWallet::GeneratePqAddress(): %s\n", std::get<PqKeyError>(added).message);
@@ -1132,12 +1143,6 @@ WalletUAGenerationResult CWallet::GeneratePqAddress(
         return UnifiedAddressGenerationError::NoAddressForDiversifier;
     }
 
-    if (!pqAccount.has_value()) {
-        mapPqAccounts[std::make_pair(seedFp, accountId)] = PqAccount(mode);
-        if (fFileBacked && !CWalletDB(strWalletFile).WritePqAccount(seedFp, accountId, PqAccount(mode))) {
-            throw std::runtime_error("CWallet::GeneratePqAddress(): writing the pqaccount record failed");
-        }
-    }
     if (fFileBacked && !CWalletDB(strWalletFile).WritePqIssued(origin, PqIssuance(withOrchard))) {
         throw std::runtime_error("CWallet::GeneratePqAddress(): writing the pqissued record failed");
     }
@@ -1442,19 +1447,24 @@ bool CWallet::LoadCaches()
         }
     }
 
-    // Restore the ZIP 333 PQ addresses that the wallet issued.
+    // Restore the ZIP 333 PQ addresses that the wallet issued. `-salvagewallet` keeps the
+    // PQ records but may drop their unified account, so a record without its account or
+    // key is skipped with a log line instead of failing the load.
     for (const auto& [origin, record] : mapPqKeys) {
         if (record.commitment.IsNull()) {
-            LogPrintf("%s: Error: A pqissued record has no pqkey record.\n", __func__);
-            return false;
+            LogPrintf("%s: Warning: skipping a pqissued record without its pqkey record.\n", __func__);
+            continue;
         }
+        // A crash between the pqkey and pqaccount writes of an older build, or a salvage,
+        // can leave a key without its account's mode; the key records the mode too.
+        mapPqAccounts.emplace(std::make_pair(origin.seedFp, origin.account), PqAccount(record.mode));
         if (!record.issued) continue;
 
         auto ufvkId = mapUnifiedAccountKeys.find(std::make_pair(origin.seedFp, origin.account));
         auto ua = GetIssuedPqAddress(origin);
         if (ufvkId == mapUnifiedAccountKeys.end() || !ua.has_value()) {
-            LogPrintf("%s: Error: Unable to rebuild an issued PQ address.\n", __func__);
-            return false;
+            LogPrintf("%s: Warning: skipping an issued PQ address whose account is missing.\n", __func__);
+            continue;
         }
         if (!CCryptoKeyStore::AddTransparentReceiverForUnifiedAddress(
                 ufvkId->second, diversifier_index_t(origin.index), ua.value())) {
@@ -8168,7 +8178,9 @@ std::optional<libzcash::UnifiedAddress> UnifiedAddressForReceiver::operator()(
                 if (receivers.has_value()) {
                     auto addr = ufvk.value().Address(j.value(), receivers.value());
                     auto addrPtr = std::get_if<std::pair<UnifiedAddress, diversifier_index_t>>(&addr);
-                    if (addrPtr != nullptr) {
+                    // The regular address at j may lack Orchard j, which a PQ address
+                    // then showed.
+                    if (addrPtr != nullptr && addrPtr->first.ContainsReceiver(orchardAddr)) {
                         return addrPtr->first;
                     }
                 }

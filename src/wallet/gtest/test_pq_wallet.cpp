@@ -253,6 +253,24 @@ TEST(WalletPqAddress, OrchardOnlyIfUnshown)
     EXPECT_FALSE(pqOnly.first.GetOrchardReceiver().has_value());
     EXPECT_TRUE(pqOnly.first.GetPqReceiver().has_value());
 
+    // Account D: index 0 showed only Sapling, so the PQ address holds Orchard 0, and
+    // Orchard 0 leads to the PQ address, not to the Sapling-only address.
+    // Sapling index 0 is valid for about half of all keys, so find an account where it is.
+    std::optional<libzcash::AccountId> found;
+    for (int i = 0; i < 32 && !found.has_value(); i++) {
+        auto candidate = wallet.GenerateNewUnifiedSpendingKey().second;
+        auto saplingOnly = wallet.GenerateUnifiedAddress(candidate, {ReceiverType::Sapling}, diversifier_index_t(0));
+        if (std::holds_alternative<AddressAndIndex>(saplingOnly)) found = candidate;
+    }
+    ASSERT_TRUE(found.has_value());
+    auto accountD = found.value();
+    auto pqD = ExpectAddress(wallet.GenerateUnifiedAddress(accountD, {ReceiverType::PQ, ReceiverType::Orchard}));
+    EXPECT_EQ(pqD.second, diversifier_index_t(0));
+    ASSERT_TRUE(pqD.first.GetOrchardReceiver().has_value());
+    auto byOrchardD = wallet.FindUnifiedAddressByReceiver(pqD.first.GetOrchardReceiver().value());
+    ASSERT_TRUE(byOrchardD.has_value());
+    EXPECT_EQ(byOrchardD.value(), pqD.first);
+
     // A PQ address never holds Sapling or a legacy transparent receiver.
     auto accountC = wallet.GenerateNewUnifiedSpendingKey().second;
     EXPECT_EQ(ErrorOf(wallet.GenerateUnifiedAddress(accountC, {ReceiverType::PQ, ReceiverType::Sapling})),
@@ -426,4 +444,37 @@ TEST(WalletPqAddress, RevisionTwoRoundTrips)
     EXPECT_FALSE(expiringUa.GetExpiryTime().has_value());
     // A lookup string ignores Address Expiry items.
     EXPECT_EQ(keyIO.DecodePqLookup(expiringEncoded), pq);
+}
+
+TEST(WalletPqKeys, LoadToleratesPartialRecords)
+{
+    RegtestNU5 regtest;
+    CWallet wallet(Params());
+    LOCK(wallet.cs_wallet);
+    wallet.GenerateNewSeed();
+    auto seedFp = wallet.GetMnemonicHDChain().value().GetSeedFingerprint();
+    auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+
+    // A key without its pqaccount record, as a crash or a salvage can leave it.
+    auto derived = PqDeriveKey(
+        Params().NetworkIDString(), wallet.GetMnemonicSeed().value(),
+        PqKeyOrigin(seedFp, account, 0), PqKeyMode::HighVolume);
+    auto record = std::get<PqKeyRecord>(PqCommitKey(std::get<PqDerivedKey>(derived)));
+    ASSERT_TRUE(wallet.LoadPqKey(record));
+    ASSERT_TRUE(wallet.LoadPqIssued(record.origin, PqIssuance(false)));
+    // An issued key of an account that salvage dropped, and an issuance without its key.
+    auto orphan = record;
+    orphan.origin = PqKeyOrigin(seedFp, account + 7, 0);
+    orphan.commitment = uint256S("22");
+    ASSERT_TRUE(wallet.LoadPqKey(orphan));
+    ASSERT_TRUE(wallet.LoadPqIssued(orphan.origin, PqIssuance(false)));
+    ASSERT_TRUE(wallet.LoadPqIssued(PqKeyOrigin(seedFp, account, 1), PqIssuance(false)));
+
+    EXPECT_TRUE(wallet.LoadCaches());
+
+    // The account's mode comes back from the key, so the next request keeps it.
+    ASSERT_TRUE(wallet.GetPqAccount(account).has_value());
+    EXPECT_EQ(wallet.GetPqAccount(account).value().mode, PqKeyMode::HighVolume);
+    auto shown = ExpectAddress(wallet.GenerateUnifiedAddress(account, {ReceiverType::PQ}, diversifier_index_t(0)));
+    EXPECT_EQ(shown.first.GetPqReceiver(), record.Receiver());
 }
