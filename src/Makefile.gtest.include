@@ -46,6 +46,7 @@ zcash_gtest_SOURCES = \
 	gtest/test_nu8_pools.cpp \
 	gtest/test_nu8_rules.cpp \
 	gtest/test_nu8_scripts.cpp \
+	gtest/test_nu8_vectors.cpp \
 	gtest/test_nu8_upgrades.cpp \
 	gtest/test_mempool.cpp \
 	gtest/test_mempoollimit.cpp \
@@ -88,6 +89,8 @@ if ENABLE_NU8DIFF
 zcash_gtest_SOURCES += gtest/test_nu8diff_abi.cpp
 gtest/zcash_gtest-test_nu8diff_abi.$(OBJEXT): test/data/zip0244.json.h
 endif
+
+gtest/zcash_gtest-test_nu8_vectors.$(OBJEXT): test/data/zip0248_pq.json.h test/data/zip0248_zakura.json.h
 
 zcash_gtest_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
 zcash_gtest_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)

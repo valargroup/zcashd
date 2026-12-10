@@ -1387,6 +1387,33 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
             }
             nActivationHeight = consensus.vUpgrades[i].nActivationHeight;
         }
+
+        // A Regtest pair configures the same heights in zcashd-compat and Zakura, so refuse
+        // what Zakura refuses (`ParametersBuilder::with_activation_heights`,
+        // zakura-chain/src/parameters/network/testnet.rs:925-997): height 0, which belongs
+        // to the genesis block, and upgrades out of order. Equal heights stay allowed; the
+        // later upgrade's rules apply from that height.
+        int previousHeight = 0;
+        auto previous = Consensus::BASE_SPROUT;
+        for (auto i = Consensus::UPGRADE_OVERWINTER; i < Consensus::UPGRADE_ZFUTURE; i = Consensus::UpgradeIndex(i + 1)) {
+            const int height = consensus.vUpgrades[i].nActivationHeight;
+            if (height == Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT) {
+                continue;
+            }
+            if (height < 1) {
+                return InitError(strprintf(
+                    "Invalid nActivationHeight (%d) for %s: height 0 belongs to the genesis block",
+                    height, NetworkUpgradeInfo[i].strName));
+            }
+            if (height < previousHeight) {
+                return InitError(strprintf(
+                    "Network upgrade %s activates at height %d, before %s at height %d",
+                    NetworkUpgradeInfo[i].strName, height,
+                    NetworkUpgradeInfo[previous].strName, previousHeight));
+            }
+            previousHeight = height;
+            previous = i;
+        }
     }
 
     // The Rust side derives consensus branch ids from the same activation heights

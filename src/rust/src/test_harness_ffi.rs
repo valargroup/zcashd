@@ -418,6 +418,37 @@ pub(crate) fn test_only_v7_set_script_sig(
     })
 }
 
+/// The seed of Common's published Bonsai test key, `pq/test_vectors/bonsai_ledger.seed` at
+/// Common `38ce631413`: a 40-byte secret, then the 20-byte public seed. The key is a
+/// regular key, and its public key is `pq/test_vectors/bonsai_ledger.pk.hex`.
+const KAT_SEED: &str = "c5d8ff92b1546b0e2dc0e7fa99bc53761528cfe2c6dbfc91b257680d2ec3e4f9\
+                        9abf5075162bcce1c7dafd90b356690c2fc2e5f89bbe5174172acde0";
+
+fn kat_signing_key() -> transparent::pq::bonsai::SigningKey {
+    use std::convert::TryInto;
+    use transparent::pq::bonsai::{KeyMode, SigningKey, SEED_BYTES};
+    let seed: [u8; SEED_BYTES] = hex::decode(KAT_SEED)
+        .expect("the seed is hex")
+        .try_into()
+        .expect("the seed has SEED_BYTES bytes");
+    SigningKey::from_seed(KeyMode::Regular, &seed)
+}
+
+/// Returns the public key of the known-answer key (case-64).
+pub(crate) fn test_only_kat_public_key() -> Vec<u8> {
+    kat_signing_key().public_key().to_vec()
+}
+
+/// Signs `message` under `context` with the known-answer key, through Common's
+/// `SigningKey::sign`, which is deterministic (case-64).
+pub(crate) fn test_only_kat_sign(message: &[u8], context: &[u8]) -> Result<Vec<u8>, String> {
+    crate::ffi_guard::guard_result("v7_test::kat_sign", || {
+        kat_signing_key()
+            .sign(message, context)
+            .map_err(|_| "Bonsai signing failed".to_string())
+    })
+}
+
 impl V7TestBuilder {
     pub(crate) fn set_header(&mut self, consensus_branch_id: u32, expiry_height: u32) {
         self.consensus_branch_id = consensus_branch_id;
