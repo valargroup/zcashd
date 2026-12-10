@@ -980,6 +980,23 @@ unsigned int GetP2SHSigOpCount(const CTransaction& tx, const CCoinsViewCache& in
     return nSigOps;
 }
 
+unsigned int GetPqSigOpCount(const CTransaction& tx, const CCoinsViewCache& inputs)
+{
+    if (!tx.IsV7()) {
+        return 0;
+    }
+    std::vector<CTxOut> pqPrevOutputs;
+    for (const COutPoint& pqPrevout : tx.GetPqPrevouts()) {
+        pqPrevOutputs.push_back(inputs.GetOutputFor(pqPrevout));
+    }
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << pqPrevOutputs;
+    // Zakura counts the PQ inputs in the same total (`CachedFfiTransaction::p2sh_sigops`,
+    // zakura-script/src/lib.rs).
+    return v7::pq_sigops(
+        tx.GetV7().GetTx(), {reinterpret_cast<const uint8_t*>(ss.data()), ss.size()});
+}
+
 /**
  * Check a transaction contextually against a set of consensus rules valid at a given block height.
  *
@@ -4506,30 +4523,18 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                 }
             }
 
-            // Add in sigops done by pay-to-script-hash inputs;
+            // Add in sigops done by pay-to-script-hash inputs and PQ inputs;
             // this is to prevent a "rogue miner" from creating
             // an incredibly-expensive-to-validate block.
             try {
                 nSigOps += GetP2SHSigOpCount(tx, view);
+                nSigOps += GetPqSigOpCount(tx, view);
+            } catch (const rust::Error& e) {
+                return state.Error(strprintf("%s: PQ sigops of %s: %s",
+                    __func__, tx.GetHash().ToString(), e.what()));
             } catch (const std::runtime_error& e) {
                 return state.DoS(100, error("%s: %s", __func__, e.what()),
                                  REJECT_INVALID, "bad-txns-input-value-out-of-range");
-            }
-            // Each PQ input adds the PQ checks of the script that its coin commits to, or
-            // the checks that its size pays for, whichever is fewer (ZIP 273 "Signature
-            // operation count"). Zakura adds them to the same total
-            // (`zakura-script/src/lib.rs`, `CachedFfiTransaction::p2sh_sigops`).
-            if (tx.IsV7()) {
-                CDataStream sPqPrevOutputs(SER_NETWORK, PROTOCOL_VERSION);
-                sPqPrevOutputs << pqPrevOutputs;
-                try {
-                    nSigOps += v7::pq_sigops(
-                        tx.GetV7().GetTx(),
-                        {reinterpret_cast<const uint8_t*>(sPqPrevOutputs.data()), sPqPrevOutputs.size()});
-                } catch (const rust::Error& e) {
-                    return state.Error(strprintf("%s: PQ sigops of %s: %s",
-                        __func__, tx.GetHash().ToString(), e.what()));
-                }
             }
             if (nSigOps > MAX_BLOCK_SIGOPS)
                 return state.DoS(100, error("%s: too many sigops", __func__),

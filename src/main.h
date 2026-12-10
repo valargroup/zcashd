@@ -422,6 +422,17 @@ unsigned int GetLegacySigOpCount(const CTransaction& tx);
  */
 unsigned int GetP2SHSigOpCount(const CTransaction& tx, const CCoinsViewCache& mapInputs);
 
+/**
+ * Count the signature operations of the PQ inputs of a v7 transaction (ZIP 273 "Signature
+ * operation count"): for each, the PQ checks of the body that its coin commits to, or the
+ * checks that its size pays for, whichever is fewer. Zero for any other transaction.
+ *
+ * The caller must have checked that `inputs` holds every spent coin. Throws
+ * std::runtime_error if a coin's value is out of range, and rust::Error if Common cannot
+ * read the coins.
+ */
+unsigned int GetPqSigOpCount(const CTransaction& tx, const CCoinsViewCache& inputs);
+
 
 /**
  * Check whether all inputs of this transaction are valid (no double spends, scripts & sigs, amounts)
