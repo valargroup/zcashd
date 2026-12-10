@@ -121,9 +121,12 @@ Wallet changes from NU8:
   coinbase coin is spendable at depth 100.
 - **PQ sends (ZIP 248, ZIP 273, ZIP 274).** `z_sendmany` pays PQ addresses and
   PQ lookup strings, and spends PQ coins from a PQ address; `z_mergetoaddress`
-  merges the PQ coins of one account into one of its PQ addresses. The wallet
-  builds a v7 transaction only when a send has a PQ input or output; every other
-  send stays v5 or v6. `wallet.dat` counts the signatures of each PQ key and
+  merges the PQ coins of one account into one of its PQ addresses. Ironwood
+  notes can pay PQ receivers, and a PQ coin that pays a Unified Address with PQ
+  and Orchard receivers pays the Orchard receiver in Ironwood. Change from a PQ
+  coinbase coin goes to the account's Ironwood address, and `z_shieldcoinbase`
+  shields PQ coinbase into Ironwood. The wallet builds a v7 transaction only
+  when a send has a PQ input or output; every other send stays v5 or v6. `wallet.dat` counts the signatures of each PQ key and
   refuses to sign past the ZIP 274 limit (2^21 regular, 2^28 high-volume). The
   wallet refuses a PQ payment below 57 zatoshis and pays PQ change below 57
   zatoshis to the fee. Every send, v5 and v6 included, is refused above 320,000
@@ -158,10 +161,10 @@ RPC changes from NU8:
 
 Known limits of this release, which a later release addresses:
 
-- A v7 send spends no Orchard or Ironwood notes and pays no Orchard or
-  Ironwood output. A PQ coin that pays a Unified Address with PQ and Orchard
-  receivers pays the PQ receiver. Where coinbase must be shielded (Mainnet and
-  Testnet), the wallet cannot spend a PQ coinbase coin yet.
+- A v7 send spends no Sprout notes and no Orchard notes from before NU6.3, and
+  an Ironwood spend needs at least one confirmation. When PQ coins are selected
+  beside legacy coins or notes, a payment to a Unified Address with PQ and
+  Orchard receivers goes to the PQ receiver.
 - `signrawtransaction` refuses v7 transactions.
 - `z_importviewingkey` refuses every unified viewing key; its error now names
   the key's ZIP 316 revision.
