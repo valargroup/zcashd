@@ -176,8 +176,8 @@ bool CTxMemPool::CalculateMemPoolAncestors(const CTxMemPoolEntry &entry, setEntr
         // Get parents of this transaction that are in the mempool
         // GetMemPoolParents() is only valid for entries in the mempool, so we
         // iterate mapTx to find parents.
-        for (unsigned int i = 0; i < tx.vin.size(); i++) {
-            txiter piter = mapTx.find(tx.vin[i].prevout.hash);
+        for (const COutPoint& prevout : tx.GetAllPrevouts()) {
+            txiter piter = mapTx.find(prevout.hash);
             if (piter != mapTx.end()) {
                 parentHashes.insert(piter);
                 if (parentHashes.size() + 1 > limitAncestorCount) {
@@ -408,9 +408,11 @@ bool CTxMemPool::addUnchecked(const uint256& hash, const CTxMemPoolEntry &entry,
     mapRecentlyAddedTx[tx.GetHash()] = &tx;
     nRecentlyAddedSequence += 1;
     std::set<uint256> setParentTransactions;
-    for (unsigned int i = 0; i < tx.vin.size(); i++) {
-        mapNextTx[tx.vin[i].prevout] = CInPoint(&tx, i);
-        setParentTransactions.insert(tx.vin[i].prevout.hash);
+    // The legacy inputs, then the PQ inputs of a v7 transaction: CInPoint::n counts both.
+    const std::vector<COutPoint> prevouts = tx.GetAllPrevouts();
+    for (unsigned int i = 0; i < prevouts.size(); i++) {
+        mapNextTx[prevouts[i]] = CInPoint(&tx, i);
+        setParentTransactions.insert(prevouts[i].hash);
     }
     // Don't bother worrying about child transactions of this one.
     // Normal case of a new transaction arriving is that there can't be any
@@ -560,8 +562,8 @@ void CTxMemPool::removeUnchecked(txiter it)
 {
     const uint256 hash = it->GetTx().GetHash();
     mapRecentlyAddedTx.erase(hash);
-    for (const CTxIn& txin : it->GetTx().vin)
-        mapNextTx.erase(txin.prevout);
+    for (const COutPoint& prevout : it->GetTx().GetAllPrevouts())
+        mapNextTx.erase(prevout);
     for (const JSDescription& joinsplit : it->GetTx().vJoinSplit) {
         for (const uint256& nf : joinsplit.nullifiers) {
             mapSproutNullifiers.erase(nf);
@@ -633,11 +635,10 @@ void CTxMemPool::remove(const CTransaction &origTx, std::list<CTransaction>& rem
             // If recursively removing but origTx isn't in the mempool
             // be sure to remove any children that are in the pool. This can
             // happen during chain re-orgs if origTx isn't re-accepted into
-            // the mempool for any reason.
-            for (unsigned int i = 0; i < origTx.vout.size(); i++) {
-                std::map<COutPoint, CInPoint>::iterator it = mapNextTx.find(COutPoint(origTx.GetHash(), i));
-                if (it == mapNextTx.end())
-                    continue;
+            // the mempool for any reason. The children may spend its legacy
+            // or PQ outputs.
+            std::map<COutPoint, CInPoint>::iterator it = mapNextTx.lower_bound(COutPoint(origTx.GetHash(), 0));
+            for (; it != mapNextTx.end() && it->first.hash == origTx.GetHash(); ++it) {
                 txiter nextit = mapTx.find(it->second.ptx->GetHash());
                 assert(nextit != mapTx.end());
                 txToRemove.insert(nextit);
@@ -753,8 +754,8 @@ void CTxMemPool::removeConflicts(const CTransaction &tx, std::list<CTransaction>
     // Remove transactions which depend on inputs of tx, recursively
     list<CTransaction> result;
     LOCK(cs);
-    for (const CTxIn &txin : tx.vin) {
-        std::map<COutPoint, CInPoint>::iterator it = mapNextTx.find(txin.prevout);
+    for (const COutPoint &prevout : tx.GetAllPrevouts()) {
+        std::map<COutPoint, CInPoint>::iterator it = mapNextTx.find(prevout);
         if (it != mapNextTx.end()) {
             const CTransaction &txConflict = *it->second.ptx;
             if (txConflict != tx)
@@ -940,20 +941,19 @@ void CTxMemPool::check(const CCoinsViewCache *pcoins) const
         innerUsage += memusage::DynamicUsage(links.parents) + memusage::DynamicUsage(links.children);
         bool fDependsWait = false;
         setEntries setParentCheck;
-        for (const CTxIn &txin : tx.vin) {
-            // Check that every mempool transaction's inputs refer to available coins, or other mempool tx's.
-            indexed_transaction_set::const_iterator it2 = mapTx.find(txin.prevout.hash);
+        for (const COutPoint &prevout : tx.GetAllPrevouts()) {
+            // Check that every mempool transaction's inputs, legacy and PQ, refer to available coins, or other mempool tx's.
+            indexed_transaction_set::const_iterator it2 = mapTx.find(prevout.hash);
             if (it2 != mapTx.end()) {
-                const CTransaction& tx2 = it2->GetTx();
-                assert(tx2.vout.size() > txin.prevout.n && !tx2.vout[txin.prevout.n].IsNull());
+                assert(CCoins(it2->GetTx(), MEMPOOL_HEIGHT).IsAvailable(prevout.n));
                 fDependsWait = true;
                 setParentCheck.insert(it2);
             } else {
-                const CCoins* coins = pcoins->AccessCoins(txin.prevout.hash);
-                assert(coins && coins->IsAvailable(txin.prevout.n));
+                const CCoins* coins = pcoins->AccessCoins(prevout.hash);
+                assert(coins && coins->IsAvailable(prevout.n));
             }
             // Check whether its inputs are marked in mapNextTx.
-            std::map<COutPoint, CInPoint>::const_iterator it3 = mapNextTx.find(txin.prevout);
+            std::map<COutPoint, CInPoint>::const_iterator it3 = mapNextTx.find(prevout);
             assert(it3 != mapNextTx.end());
             assert(it3->second.ptx == &tx);
             assert(it3->second.n == i);
@@ -1018,8 +1018,9 @@ void CTxMemPool::check(const CCoinsViewCache *pcoins) const
         const CTransaction& tx = it2->GetTx();
         assert(it2 != mapTx.end());
         assert(&tx == it->second.ptx);
-        assert(tx.vin.size() > it->second.n);
-        assert(it->first == it->second.ptx->vin[it->second.n].prevout);
+        const std::vector<COutPoint> prevouts = tx.GetAllPrevouts();
+        assert(prevouts.size() > it->second.n);
+        assert(it->first == prevouts[it->second.n]);
     }
 
     checkNullifiers(mapSproutNullifiers);
@@ -1172,8 +1173,8 @@ void CTxMemPool::ClearPrioritisation(const uint256 hash)
 
 bool CTxMemPool::HasNoInputsOf(const CTransaction &tx) const
 {
-    for (unsigned int i = 0; i < tx.vin.size(); i++)
-        if (exists(tx.vin[i].prevout.hash))
+    for (const COutPoint& prevout : tx.GetAllPrevouts())
+        if (exists(prevout.hash))
             return false;
     return true;
 }

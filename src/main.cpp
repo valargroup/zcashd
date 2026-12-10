@@ -2332,9 +2332,10 @@ static bool AcceptToMemoryPoolUnguarded(
     // We don't do the corresponding check for nullifiers, because that would also
     // be redundant, and we have no need to avoid semantic conflicts with Bitcoin
     // backports in the case of the shielded protocol.
-    for (unsigned int i = 0; i < tx.vin.size(); i++)
+    // A PQ input conflicts as a legacy input does: both spend from one coin set.
+    const std::vector<COutPoint> prevouts = tx.GetAllPrevouts();
+    for (const COutPoint& outpoint : prevouts)
     {
-        COutPoint outpoint = tx.vin[i].prevout;
         if (pool.mapNextTx.count(outpoint))
         {
             // Disable replacement feature for now
@@ -2357,8 +2358,8 @@ static bool AcceptToMemoryPoolUnguarded(
         // do all inputs exist?
         // Note that this does not check for the presence of actual outputs (see the next check for that),
         // and only helps with filling in pfMissingInputs (to determine missing vs spent).
-        for (const CTxIn txin : tx.vin) {
-            if (!view.HaveCoins(txin.prevout.hash)) {
+        for (const COutPoint& prevout : prevouts) {
+            if (!view.HaveCoins(prevout.hash)) {
                 if (pfMissingInputs)
                     *pfMissingInputs = true;
                 return false; // fMissingInputs and !state.IsInvalid() is used to detect this condition, don't set state.Invalid()
