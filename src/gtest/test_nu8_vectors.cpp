@@ -1862,3 +1862,20 @@ TEST(NU8VectorsLink, ProtocolFloorTable) {
     }
     SelectParams(CBaseChainParams::MAIN);
 }
+
+// case-139 (tab:service-bits): zcashd-compat advertises NODE_NETWORK, and NODE_BLOOM when
+// configured, and never bit 24 (v2 upgrade offer), 25 or 26 (full-block push), each of
+// which changes how Zakura treats the peer (peer/block_gossip.rs:581).
+TEST(NU8VectorsLink, ServiceBitsTable) {
+    const uint64_t zakuraBits = (uint64_t(1) << 24) | (uint64_t(1) << 25) | (uint64_t(1) << 26);
+    EXPECT_EQ(nLocalServices & NODE_NETWORK, uint64_t(NODE_NETWORK));
+    EXPECT_EQ(nLocalServices & zakuraBits, 0u);
+    EXPECT_EQ(uint64_t(NODE_BLOOM) & zakuraBits, 0u);
+    EXPECT_EQ((nLocalServices | NODE_BLOOM) & zakuraBits, 0u);
+}
+
+// case-139: the sidecar keeps its treatment whatever services Zakura advertises.
+TEST(NU8VectorsLink, ServiceBitsOfZakura) {
+    NU8_VECTORS_NEED("link-1");
+    FAIL() << "link-1: accept the sidecar's version message with NODE_NETWORK and with bits 24, 25 and 26";
+}
