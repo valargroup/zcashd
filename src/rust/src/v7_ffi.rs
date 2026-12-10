@@ -530,29 +530,64 @@ impl Precomputed {
 }
 
 impl SaplingBatchValidator {
-    /// Checks a v7 Sapling bundle against the per-signature digests in `precomputed`, and
-    /// queues its authorization for validation.
-    #[allow(clippy::boxed_local)]
+    /// Checks the Sapling bundle of a v7 transaction against the Sapling-specific
+    /// consensus rules, and queues its authorization for validation, with each signature
+    /// checked against its own digest in `precomputed` (ZIP 248).
+    ///
+    /// Returns `false` if the bundle breaks a checked rule, as `check_bundle` does. Returns
+    /// an error if the bundle is present but its digests are unavailable, or if the check
+    /// panics; the caller treats either as a local failure, not as an invalid bundle.
     pub(crate) fn check_bundle_digests(
         &mut self,
-        _bundle: Box<SaplingBundle>,
-        _precomputed: &Precomputed,
+        bundle: Box<SaplingBundle>,
+        precomputed: &Precomputed,
     ) -> Result<bool, String> {
-        stub("sapling::BatchValidator::check_bundle_digests")
+        guard_result("sapling::BatchValidator::check_bundle_digests", || {
+            self.queue_bundle(bundle, || {
+                let sighashes = precomputed.shielded(ShieldedBundleType::Sapling)?;
+                let entry = cache_entry_digests(&sighashes);
+                let digests = sighashes
+                    .into_sapling_digests()
+                    .map_err(|e| e.to_string())?;
+                Ok((entry, digests))
+            })
+        })
     }
 }
 
 impl OrchardBatchValidator {
-    /// Adds a v7 Orchard or Ironwood bundle to this batch, with the per-signature digests
-    /// in `precomputed`.
-    #[allow(clippy::boxed_local)]
+    /// Adds the Orchard or Ironwood bundle of a v7 transaction to this batch, with each
+    /// signature checked against its own digest in `precomputed` (ZIP 248). `pool` names
+    /// the bundle. The digests carry their pool, so the bundle of the other pool fails
+    /// the batch.
+    ///
+    /// Returns an error if the bundle is present but its digests are unavailable, or if
+    /// adding it panics; the caller treats either as a local failure.
     pub(crate) fn add_bundle_digests(
         &mut self,
-        _bundle: Box<OrchardBundle>,
-        _precomputed: &Precomputed,
-        _pool: OrchardValuePool,
+        bundle: Box<OrchardBundle>,
+        precomputed: &Precomputed,
+        pool: OrchardValuePool,
     ) -> Result<(), String> {
-        stub("orchard::BatchValidator::add_bundle_digests")
+        guard_result("orchard::BatchValidator::add_bundle_digests", || {
+            let (bundle_type, pool) = match pool {
+                OrchardValuePool::Orchard => {
+                    (ShieldedBundleType::Orchard, orchard::ValuePool::Orchard)
+                }
+                OrchardValuePool::Ironwood => {
+                    (ShieldedBundleType::Ironwood, orchard::ValuePool::Ironwood)
+                }
+                _ => return Err(format!("invalid Orchard value pool {}", pool.repr)),
+            };
+            self.queue_bundle(bundle, || {
+                let sighashes = precomputed.shielded(bundle_type)?;
+                let entry = cache_entry_digests(&sighashes);
+                let digests = sighashes
+                    .into_orchard_digests(pool)
+                    .map_err(|e| e.to_string())?;
+                Ok((entry, digests))
+            })
+        })
     }
 }
 
