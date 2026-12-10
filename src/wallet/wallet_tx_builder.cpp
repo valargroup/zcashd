@@ -165,6 +165,11 @@ ResolvePayment(
             }
         },
         [&](const UnifiedAddress& ua) -> tl::expected<ResolvedPayment, InputSelectionError> {
+            // ZIP 316 Address Expiry items are must-understand. The wallet cannot honour
+            // them yet, so it refuses the address (wd-11; im-wallet-4).
+            if (ua.GetExpiryHeight().has_value() || ua.GetExpiryTime().has_value()) {
+                return tl::make_unexpected(AddressResolutionError::ExpiringAddressNotSupported);
+            }
             if (!allowOrchard && ua.GetOrchardReceiver() && ua.GetKnownReceiverTypes().size() == 1) {
                 return tl::make_unexpected(IronwoodUnsupportedError::UnsupportedReceiver);
             }

@@ -56,6 +56,11 @@ void ThrowInputSelectionError(
                     throw JSONRPCError(
                         RPC_INVALID_PARAMETER,
                         "Sending funds into the Sprout pool is no longer supported.");
+                case AddressResolutionError::ExpiringAddressNotSupported:
+                    throw JSONRPCError(
+                        RPC_INVALID_PARAMETER,
+                        "The recipient Unified Address carries an address expiry, which this "
+                        "wallet does not support yet.");
                 case AddressResolutionError::TransparentRecipientNotAllowed:
                     throw JSONRPCError(
                         RPC_INVALID_PARAMETER,
