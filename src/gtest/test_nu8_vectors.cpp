@@ -816,3 +816,30 @@ TEST_F(NU8Vectors, V4AtNu8) {
         EXPECT_EQ(*reject, "bad-tx-v4-after-nu7") << height;
     }
 }
+
+// case-7, case-8 (tab:branch): a v7 transaction decodes only with the NU8 branch ID.
+// Every earlier branch fails `TxVersion::V7.valid_in_branch`, 0 fails the envelope, and an
+// unknown value fails `BranchId::try_from` (Zakura: zakura-chain codec, cases.md case-7
+// and case-8). The table runs every known branch ID, 0, 0xFFFFFFFF, NU8 + 1 and 64 random
+// values over each [TV] vector.
+TEST_F(NU8Vectors, BranchTable) {
+    std::vector<uint32_t> branches{0, 0xffffffff, NU8_BRANCH_ID + 1};
+    for (int idx = Consensus::BASE_SPROUT; idx < Consensus::MAX_NETWORK_UPGRADES; idx++) {
+        branches.push_back(NetworkUpgradeInfo[idx].nBranchId);
+    }
+    std::mt19937 rng(248);
+    for (int i = 0; i < 64; i++) branches.push_back(rng());
+
+    for (const auto& v : PqVectors()) {
+        ExpectDecodes(v.tx, v.name);
+        for (uint32_t branch : branches) {
+            if (branch == NU8_BRANCH_ID) continue;
+            const std::string row = v.name + " branch " + strprintf("%08x", branch);
+            std::string reason;
+            if (branch == 0) {
+                reason = "consensus branch ID is zero";
+            }
+            ExpectParseError(WithBranch(v.tx, branch), row, reason);
+        }
+    }
+}
