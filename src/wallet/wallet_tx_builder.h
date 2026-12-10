@@ -441,7 +441,7 @@ enum class PqSendError {
     PaymentBelowDust,
     //! Outside Regtest, a PQ coinbase coin pays only shielded outputs (wd-18).
     CoinbaseToTransparent,
-    //! The v7 builder spends no Orchard or Ironwood notes and pays no Orchard receiver yet.
+    //! The v7 builder spends no Sprout notes and no Orchard notes from before NU6.3.
     UnsupportedPool,
 };
 

@@ -166,13 +166,17 @@ static bool BranchFromNU8(uint32_t consensusBranchId)
 }
 
 /**
- * Returns true if the v7 builder can spend every input of `spendable`: no Sprout, Orchard
- * or Ironwood notes, and only P2PKH coins of compressed keys (iw4-3).
+ * Returns true if the v7 builder can spend every input of `spendable`: no Sprout notes, no
+ * Orchard notes from before NU6.3, and only P2PKH coins of compressed keys. It spends
+ * Ironwood notes, as wallet-libraries `propose` does (iw6-1).
  */
 static bool V7CanSpend(const CWallet& wallet, const SpendableInputs& spendable)
 {
-    if (!spendable.sproutNoteEntries.empty() || !spendable.orchardNoteMetadata.empty()) {
+    if (!spendable.sproutNoteEntries.empty()) {
         return false;
+    }
+    for (const auto& note : spendable.orchardNoteMetadata) {
+        if (!note.IsIronwood()) return false;
     }
     for (const auto& out : spendable.utxos) {
         CTxDestination dest;
@@ -184,6 +188,19 @@ static bool V7CanSpend(const CWallet& wallet, const SpendableInputs& spendable)
         }
     }
     return true;
+}
+
+/**
+ * Returns true if a send from `spendable` pays an Orchard receiver into Ironwood through the
+ * v7 builder: NU8 is active at the next height and the inputs include PQ coins. Zakura's
+ * wallet prefers a payable shielded receiver to the PQ receiver of a Unified Address, and
+ * pays PQ coins into Ironwood (wallet-libraries `from_payment_address` and `propose`;
+ * case-189, iw6-2). The inputs cannot include notes from before NU6.3, which
+ * PrepareTransaction removes outside an Ironwood send.
+ */
+static bool PaysIronwoodFromPq(const SpendableInputs& spendable, bool afterNU5, uint32_t consensusBranchId)
+{
+    return afterNU5 && BranchFromNU8(consensusBranchId) && spendable.HasPqInputs();
 }
 
 /**
@@ -376,6 +393,8 @@ ResolveNetPayment(
     const bool avoidSapling = false;
     const bool pqActive = BranchFromNU8(consensusBranchId);
     const bool v7Spendable = V7CanSpend(wallet, spendable);
+    // A send from PQ coins pays an Orchard receiver into Ironwood through the v7 builder.
+    const bool allowOrchardRecipient = allowOrchard || PaysIronwoodFromPq(spendable, afterNU5, consensusBranchId);
 
     // We initially resolve the payment with `MINIMUM_FEE` so that we can use the payment to
     // calculate the actual fee.
@@ -389,7 +408,7 @@ ResolveNetPayment(
             return ResolvePayment(
                     Payment(netpay.first, spendable.Total() - initialFee, netpay.second),
                     orchardCompatible,
-                    allowOrchard,
+                    allowOrchardRecipient,
                     strategy,
                     tempMaxSapling,
                     tempMaxOrchard,
@@ -404,7 +423,7 @@ ResolveNetPayment(
                             return ResolvePayment(
                                     Payment(netpay.first, spendable.Total() - finalFee, netpay.second),
                                     orchardCompatible,
-                                    allowOrchard,
+                                    allowOrchardRecipient,
                                     strategy,
                                     maxSaplingAvailable,
                                     maxOrchardAvailable,
@@ -472,16 +491,24 @@ static size_t EstimateV7Size(const SpendableInputs& inputs, const Payments& paym
     size += inputs.utxos.size() * (P2PKH_STANDARD_INPUT_SIZE + 2);
     size += inputs.pqCoins.size() * PqSingleKeyInputSize();
     size_t saplingOutputs = 0;
+    size_t ironwoodOutputs = 0;
     for (const auto& payment : payments.GetResolvedPayments()) {
         examine(payment.address, match {
             [&](const libzcash::PqTransparentReceiver&) { size += PQ_OUTPUT_SIZE; },
             [&](const libzcash::SaplingPaymentAddress&) { ++saplingOutputs; },
-            [&](const libzcash::OrchardRawAddress&) { size += 2 * 1000; },
+            [&](const libzcash::OrchardRawAddress&) { ++ironwoodOutputs; },
             [&](const auto&) { size += P2PKH_STANDARD_OUTPUT_SIZE + 2; },
         });
     }
     if (!inputs.saplingNoteEntries.empty() || saplingOutputs > 0) {
         size += inputs.saplingNoteEntries.size() * 384 + std::max<size_t>(saplingOutputs, 2) * 948 + 100;
+    }
+    // An Ironwood action is 820 bytes, its spend authorization signature 64 and its share of
+    // the proof 2,272; the bundle adds a 2,720-byte proof base, the anchor, the value
+    // balance, the flags and the binding signature. The builder pads to two actions.
+    const size_t ironwoodActions = std::max(inputs.orchardNoteMetadata.size(), ironwoodOutputs);
+    if (ironwoodActions > 0) {
+        size += std::max<size_t>(ironwoodActions, 2) * (820 + 64 + 2272) + 2720 + 32 + 8 + 1 + 64 + 10;
     }
     return size;
 }
@@ -505,12 +532,23 @@ WalletTxBuilder::GetChangeAddress(
     // no internal key for change (initial restrictions; wi-27). PQ change reveals its
     // address and amount, as transparent change does.
     if (spendable.HasPqInputs()) {
-        if (!strategy.AllowRevealedRecipients()) {
-            return tl::make_unexpected(AddressResolutionError::TransparentChangeNotAllowed);
-        }
         auto lowest = std::min_element(
                 spendable.pqCoins.begin(), spendable.pqCoins.end(),
                 [](const PqCoin& a, const PqCoin& b) { return a.origin < b.origin; });
+        // A PQ coinbase coin pays no transparent or PQ output where coinbase must be
+        // shielded (ZIP 213, ZIP 273), so its change goes to the account's internal
+        // Ironwood address (iw6-3).
+        if (spendable.HasPqCoinbase()) {
+            auto ironwood = wallet.GenerateChangeAddressForAccount(
+                    lowest->origin.account, {OutputPool::Orchard});
+            if (!ironwood.has_value()) {
+                return tl::make_unexpected(AddressResolutionError::CouldNotResolveReceiver);
+            }
+            return ironwood.value();
+        }
+        if (!strategy.AllowRevealedRecipients()) {
+            return tl::make_unexpected(AddressResolutionError::TransparentChangeNotAllowed);
+        }
         return RecipientAddress(PqTransparentReceiver(lowest->scheme, lowest->commitment));
     }
 
@@ -792,7 +830,11 @@ WalletTxBuilder::PrepareTransaction(
     }
 
     // Historical Orchard funds and unsupported operations stay outside the Ironwood builder.
-    if (afterNU63 && !useIronwood) {
+    // A transaction with a PQ part goes through the v7 builder, which pays Ironwood itself.
+    const auto& selectedInputs = resolvedSelection.GetInputs();
+    const auto& selectedPayments = resolvedSelection.GetPayments();
+    const bool v7 = selectedInputs.HasPqInputs() || selectedPayments.HasPqRecipient();
+    if (afterNU63 && !useIronwood && !v7) {
         bool orchardChange =
             resolvedSelection.GetChangeAddress().has_value() &&
             examine(resolvedSelection.GetChangeAddress().value(), match {
@@ -820,19 +862,18 @@ WalletTxBuilder::PrepareTransaction(
     }
 
     // A transaction with a PQ part is v7, so NU8 must be active at the next height (ZIP 248).
-    // The v7 builder spends no Sprout, Orchard or Ironwood notes and pays no Orchard
-    // receiver yet. Outside Regtest a PQ coinbase coin pays only shielded outputs (wd-18).
-    // Zakura's mempool admits at most PQ_WALLET_MAX_TX_BYTES (D-14).
-    const auto& selectedInputs = resolvedSelection.GetInputs();
-    const auto& selectedPayments = resolvedSelection.GetPayments();
-    if (selectedInputs.HasPqInputs() || selectedPayments.HasPqRecipient()) {
+    // The v7 builder spends Ironwood notes and pays Orchard receivers into Ironwood, as
+    // wallet-libraries `propose` does; it spends no Sprout notes and no Orchard notes from
+    // before NU6.3 (iw6-1). Outside Regtest a PQ coinbase coin pays only shielded outputs
+    // (wd-18). Zakura's mempool admits at most PQ_WALLET_MAX_TX_BYTES (D-14).
+    if (v7) {
         if (!consensus.NetworkUpgradeActive(chain.Height() + 1, Consensus::UPGRADE_NU8)) {
             return tl::make_unexpected(PqSendError::BeforeNU8);
         }
-        if (!selectedInputs.sproutNoteEntries.empty()
-            || !selectedInputs.orchardNoteMetadata.empty()
-            || selectedPayments.HasOrchardRecipient())
-        {
+        const bool historicalOrchard = std::any_of(
+            selectedInputs.orchardNoteMetadata.begin(), selectedInputs.orchardNoteMetadata.end(),
+            [](const OrchardNoteMetadata& note) { return !note.IsIronwood(); });
+        if (!selectedInputs.sproutNoteEntries.empty() || historicalOrchard) {
             return tl::make_unexpected(PqSendError::UnsupportedPool);
         }
         if (selectedInputs.HasPqCoinbase() && consensus.fCoinbaseMustBeShielded
@@ -963,9 +1004,12 @@ AddChangePayment(
 {
     assert(changeAmount > 0);
 
-    // When spending transparent coinbase outputs, all inputs must be fully consumed. PQ
-    // coinbase coins follow the same rule.
-    if (spendable.HasTransparentCoinbase() || spendable.HasPqCoinbase()) {
+    // When spending transparent coinbase outputs, all inputs must be fully consumed. A PQ
+    // coinbase coin may have change only in Ironwood (iw6-3).
+    const auto* recipient = std::get_if<RecipientAddress>(&changeAddr);
+    const bool ironwoodChange =
+        recipient != nullptr && std::holds_alternative<OrchardRawAddress>(*recipient);
+    if (spendable.HasTransparentCoinbase() || (spendable.HasPqCoinbase() && !ironwoodChange)) {
         return tl::make_unexpected(ChangeNotAllowedError(spendable.Total(), targetAmount));
     }
 
@@ -1203,9 +1247,10 @@ WalletTxBuilder::ResolveInputsAndPayments(
     std::optional<AddressResolutionError> resolutionError;
     const bool avoidSapling = BranchFromNU8(consensusBranchId) && spendable.HasNonSaplingInputs();
     const bool v7Spendable = V7CanSpend(wallet, spendable);
+    const bool allowOrchardRecipient = allowOrchard || PaysIronwoodFromPq(spendable, afterNU5, consensusBranchId);
     for (const auto& payment : payments) {
         auto res = ResolvePayment(
-                payment, orchardCompatible, allowOrchard, strategy,
+                payment, orchardCompatible, allowOrchardRecipient, strategy,
                 maxSaplingAvailable, maxOrchardAvailable, orchardOutputs, avoidSapling,
                 BranchFromNU8(consensusBranchId), v7Spendable);
         (void)res.map([&](const ResolvedPayment& rpayment) { resolvedPayments.emplace_back(rpayment); });
@@ -1362,9 +1407,8 @@ GetOVKsForUFVK(const UnifiedFullViewingKey& ufvk, const SpendableInputs& spendab
         assert(tfvk.has_value());
         return tfvk.value().GetOVKsForShielding();
     } else if (!spendable.pqCoins.empty()) {
-        // PQ coins have no viewing key of their own. A v7 transaction with a PQ input pays
-        // no shielded output (ZIP 219 and the v7 builder's pools), so the OVKs go unused;
-        // take them from the account's keys as a transparent spend does.
+        // PQ coins have no viewing key of their own. Ironwood outputs paid from them take
+        // the account's OVKs as a transparent spend that shields does (ZIP 316).
         if (auto tfvk = ufvk.GetTransparentKey()) {
             return tfvk.value().GetOVKsForShielding();
         } else if (auto fvk = ufvk.GetOrchardKey()) {
@@ -1767,12 +1811,17 @@ TransactionBuilderResult TransactionEffects::BuildV7(
         return TransactionBuilderResult(
             "A transaction with a PQ input or a PQ output needs NU8 to be active at the next block height.");
     }
-    if (!spendable.sproutNoteEntries.empty() || !spendable.orchardNoteMetadata.empty()
-        || payments.HasOrchardRecipient())
-    {
+    const bool historicalOrchard = std::any_of(
+        spendable.orchardNoteMetadata.begin(), spendable.orchardNoteMetadata.end(),
+        [](const OrchardNoteMetadata& note) { return !note.IsIronwood(); });
+    if (!spendable.sproutNoteEntries.empty() || historicalOrchard) {
         return TransactionBuilderResult(
-            "A transaction with a PQ input or a PQ output cannot spend Orchard or Ironwood notes "
-            "or pay an Orchard receiver yet.");
+            "A transaction with a PQ input or a PQ output cannot spend Sprout notes or Orchard "
+            "notes from before NU6.3.");
+    }
+    const bool ironwoodSpends = !spendable.orchardNoteMetadata.empty();
+    if (ironwoodSpends && anchorConfirmations == 0) {
+        return TransactionBuilderResult("Ironwood payouts require a confirmed anchor (minconf at least 1).");
     }
 
     // The PQ signing keys come from the mnemonic seed, which a locked wallet does not hold.
@@ -1812,15 +1861,57 @@ TransactionBuilderResult TransactionEffects::BuildV7(
         }
     }
 
+    // Fetch the Ironwood anchor and the Merkle paths of the Ironwood notes. A bundle that
+    // spends no note is anchored at the empty tree, as wallet-libraries `propose` anchors it;
+    // every node knows that root.
+    const bool ironwood = ironwoodSpends || payments.HasOrchardRecipient();
+    uint256 ironwoodAnchor = IronwoodMerkleFrontier::empty_root();
+    std::vector<std::pair<libzcash::OrchardSpendingKey, orchard::SpendInfo>> ironwoodSpendInfo;
+    if (ironwoodSpends) {
+        LOCK2(cs_main, wallet.cs_wallet);
+        if (ShutdownRequested()) {
+            return TransactionBuilderResult(
+                "Cannot create a shielded transaction while the node is shutting down.");
+        }
+        auto anchorBlockIndex = chain[this->anchorHeight];
+        if (anchorBlockIndex == nullptr) {
+            return TransactionBuilderResult("The Ironwood anchor block is not in the chain.");
+        }
+        if (consensus.NetworkUpgradeActive(anchorHeight, Consensus::UPGRADE_NU6_3)) {
+            ironwoodAnchor = anchorBlockIndex->hashFinalIronwoodRoot;
+        }
+        try {
+            ironwoodSpendInfo = wallet.GetOrchardSpendInfo(
+                    spendable.orchardNoteMetadata, ironwoodAnchor, anchorHeight);
+        } catch (const std::runtime_error& e) {
+            return TransactionBuilderResult(e.what());
+        }
+        if (ironwoodSpendInfo.size() != spendable.orchardNoteMetadata.size()) {
+            return TransactionBuilderResult("Insufficient Ironwood witnesses.");
+        }
+    }
+
     try {
         auto anchorBytes = saplingAnchor.GetRawBytes();
+        auto ironwoodAnchorBytes = ironwoodAnchor.GetRawBytes();
         auto builder = wallet_v7::new_builder(
                 *params.RustNetwork(),
                 nextBlockHeight,
                 sapling ? rust::Slice<const uint8_t>(anchorBytes.data(), anchorBytes.size())
                         : rust::Slice<const uint8_t>(),
-                rust::Slice<const uint8_t>());
+                ironwood ? rust::Slice<const uint8_t>(ironwoodAnchorBytes.data(), ironwoodAnchorBytes.size())
+                         : rust::Slice<const uint8_t>());
         CAmount totalSpend = 0;
+
+        // Ironwood notes: Rust takes each spend info and signs with the note's spending key.
+        for (auto& [sk, spendInfo] : ironwoodSpendInfo) {
+            const CAmount value = spendInfo.Value();
+            const auto skBytes = sk.ToBytes();
+            builder->add_ironwood_spend(
+                    spendInfo.Release(),
+                    rust::Slice<const uint8_t>(skBytes.data(), skBytes.size()));
+            totalSpend += value;
+        }
 
         // Legacy coins: the v7 builder signs P2PKH coins with compressed keys.
         for (const auto& out : spendable.utxos) {
@@ -1934,8 +2025,21 @@ TransactionBuilderResult TransactionEffects::BuildV7(
                             r.amount,
                             libzcash::Memo::ToBytes(r.memo));
                 },
-                [&](const libzcash::OrchardRawAddress&) {
-                    error = "A transaction with a PQ input or a PQ output cannot pay an Orchard receiver yet.";
+                [&](const libzcash::OrchardRawAddress& addr) {
+                    // An Orchard receiver is paid into the Ironwood pool (ZIP 219).
+                    CDataStream ssAddr(SER_NETWORK, PROTOCOL_VERSION);
+                    ssAddr << addr;
+                    std::array<uint8_t, 43> raw;
+                    if (ssAddr.size() != raw.size()) {
+                        error = "Invalid Orchard receiver.";
+                        return;
+                    }
+                    std::copy(ssAddr.begin(), ssAddr.end(), raw.begin());
+                    builder->add_ironwood_output(
+                            (r.isInternal ? internalOVK : externalOVK).GetRawBytes(),
+                            raw,
+                            r.amount,
+                            libzcash::Memo::ToBytes(r.memo));
                 },
                 [&](const libzcash::PqTransparentReceiver& pq) {
                     if (r.memo.has_value()) {
