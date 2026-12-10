@@ -730,3 +730,130 @@ impl BatchResult {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use sapling::{
+        value::NoteValue,
+        zip32::{DiversifiableFullViewingKey, ExtendedSpendingKey},
+        CommitmentTree, IncrementalWitness, Node, Rseed,
+    };
+    use transparent::{address::TransparentAddress, builder::TransparentSigningSet};
+    use zcash_primitives::transaction::{
+        builder::{BuildConfig, Builder, BundlePadding},
+        TxVersion,
+    };
+    use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
+    use zip32::Scope;
+
+    use super::init_batch_scanner;
+    use crate::params::network;
+
+    /// The Regtest height at which the test network activates NU8.
+    const NU8: u32 = 12;
+
+    /// The raw incoming viewing key that C++ passes to `init_batch_scanner`.
+    fn raw_ivk(fvk: &DiversifiableFullViewingKey) -> [u8; 32] {
+        fvk.to_ivk(Scope::External).0.to_bytes()
+    }
+
+    /// The batch scanner trial-decrypts the Sapling outputs of a v7 transaction (ZIP 248
+    /// "Support for receiving funds in v7 transactions"), which Common's `Builder` makes
+    /// here from a Sapling spend, a Sapling output and a legacy transparent output.
+    #[test]
+    fn batch_scans_v7_sapling_outputs() {
+        let params = *network("regtest", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, NU8 as i32).unwrap();
+        let sender = ExtendedSpendingKey::master(&[1; 32]);
+        let sender_fvk = sender.to_diversifiable_full_viewing_key();
+        let recipient_fvk =
+            ExtendedSpendingKey::master(&[2; 32]).to_diversifiable_full_viewing_key();
+        let recipient = recipient_fvk.default_address().1;
+
+        let note = sender_fvk
+            .default_address()
+            .1
+            .create_note(NoteValue::from_raw(50_000), Rseed::AfterZip212([3; 32]));
+        let mut tree = CommitmentTree::empty();
+        tree.append(Node::from_cmu(&note.cmu())).unwrap();
+        let witness = IncrementalWitness::from_tree(tree).unwrap();
+
+        let mut builder = Builder::new(
+            params,
+            NU8.into(),
+            BuildConfig::Standard {
+                sapling_anchor: Some(witness.root().into()),
+                orchard_anchor: None,
+                ironwood_anchor: None,
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding::DEFAULT,
+            },
+        );
+        builder
+            .propose_version::<Infallible>(TxVersion::V7)
+            .unwrap();
+        builder
+            .add_sapling_spend::<Infallible>(
+                sender_fvk.fvk().clone(),
+                note,
+                witness.path().unwrap(),
+            )
+            .unwrap();
+        builder
+            .add_sapling_output::<Infallible>(
+                None,
+                recipient,
+                Zatoshis::const_from_u64(20_000),
+                MemoBytes::empty(),
+            )
+            .unwrap();
+        // One Sapling spend, two Sapling outputs and one transparent output are three
+        // logical actions, so the ZIP 317 fee is 15,000.
+        builder
+            .add_transparent_output(
+                &TransparentAddress::PublicKeyHash([0; 20]),
+                Zatoshis::const_from_u64(15_000),
+            )
+            .unwrap();
+        let tx = builder
+            .mock_build(
+                &TransparentSigningSet::new(),
+                &[sender],
+                &[],
+                rand_10::rng(),
+            )
+            .unwrap()
+            .transaction()
+            .clone();
+        assert_eq!(tx.version(), TxVersion::V7);
+        let mut bytes = vec![];
+        tx.write(&mut bytes).unwrap();
+        let txid = *tx.txid().as_ref();
+
+        let block_tag = [7; 32];
+        let ivk = raw_ivk(&recipient_fvk);
+        let mut scanner = init_batch_scanner(&params, &[ivk, raw_ivk(&sender_fvk)]).unwrap();
+        scanner.add_transaction(block_tag, &bytes, NU8).unwrap();
+        scanner.flush();
+        let found = scanner.collect_results(block_tag, txid).get_sapling();
+
+        // Only the recipient's output decrypts; the builder's padding output pays no key.
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].txid, txid);
+        assert_eq!(found[0].ivk, ivk);
+        assert_eq!(found[0].diversifier, recipient.diversifier().0);
+        let output = tx.sapling_bundle().unwrap().shielded_outputs()[found[0].output as usize]
+            .cmu()
+            .to_bytes();
+        let expected = sapling::note_encryption::try_sapling_note_decryption(
+            &sapling::keys::PreparedIncomingViewingKey::new(&recipient_fvk.to_ivk(Scope::External)),
+            &tx.sapling_bundle().unwrap().shielded_outputs()[found[0].output as usize],
+            sapling::note_encryption::Zip212Enforcement::On,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(expected.cmu().to_bytes(), output);
+        assert_eq!(expected.value().inner(), 20_000);
+    }
+}

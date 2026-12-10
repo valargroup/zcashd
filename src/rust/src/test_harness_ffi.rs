@@ -190,6 +190,8 @@ pub(crate) struct V7TestBuilder {
     ironwood_outputs: Option<(Vec<u64>, bool)>,
     coinbase: Option<V7TestCoinbase>,
     delta_overrides: Vec<(u32, i64)>,
+    sapling_copy: Option<sapling::Bundle<sapling::bundle::Authorized, ZatBalance>>,
+    ironwood_copy: Option<orchard::Bundle<orchard::bundle::Authorized, ZatBalance>>,
 }
 
 /// A Sapling bundle of outputs whose proofs and binding signature verify.
@@ -228,6 +230,8 @@ pub(crate) fn test_only_v7_builder() -> Box<V7TestBuilder> {
         ironwood_outputs: None,
         coinbase: None,
         delta_overrides: vec![],
+        sapling_copy: None,
+        ironwood_copy: None,
     })
 }
 
@@ -377,6 +381,24 @@ impl V7TestBuilder {
             fees,
             coinbase_data: coinbase_data.to_vec(),
         });
+    }
+
+    /// Uses the Sapling and Ironwood bundles of the encoded v5 or v6 transaction `tx`, so
+    /// that a wallet can decrypt the outputs of the v7 transaction. Their value balances
+    /// become the bundles' deltas. Their signatures do not verify in the v7 transaction.
+    pub(crate) fn copy_shielded_bundles(&mut self, tx: &[u8]) -> Result<(), String> {
+        crate::ffi_guard::guard_result("v7_test::copy_shielded_bundles", || {
+            let tx = zcash_primitives::transaction::Transaction::read(
+                tx,
+                zcash_protocol::consensus::BranchId::Nu8,
+            )
+            .map_err(|e| e.to_string())?;
+            self.sapling_copy = tx.sapling_bundle().cloned();
+            self.ironwood_copy = tx.ironwood_bundle().cloned();
+            self.sapling = None;
+            self.ironwood = None;
+            Ok::<(), String>(())
+        })
     }
 
     /// Sets `mValuePoolDeltas[bundle_type]` to `value`, which 0 removes.
@@ -546,7 +568,8 @@ impl V7TestBuilder {
             .and_then(|((spends, outputs, _), value_balance)| {
                 test_only_invalid_sapling_bundle(spends, outputs, value_balance).0
             })
-            .map(share_first_anchor);
+            .map(share_first_anchor)
+            .or_else(|| self.sapling_copy.clone());
         let orchard_version = |pool| {
             orchard_serialization::bundle_version_for_branch(branch, pool)
                 .ok_or("the Orchard-protocol pool is not active in this branch")
@@ -581,7 +604,8 @@ impl V7TestBuilder {
                         orchard_version(orchard::ValuePool::Ironwood)?,
                     )
                 })
-                .transpose()?,
+                .transpose()?
+                .or_else(|| self.ironwood_copy.clone()),
         };
 
         let data = match &self.signed_sapling {
