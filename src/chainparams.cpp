@@ -6,6 +6,7 @@
 
 #include "chainparams.h"
 #include "consensus/merkle.h"
+#include "consensus/upgrades.h"
 #include "key_io.h"
 #include "main.h"
 #include "crypto/equihash.h"
@@ -15,9 +16,11 @@
 #include "util/strencodings.h"
 
 #include <assert.h>
+#include <map>
 #include <optional>
 #include <variant>
 
+#include <boost/algorithm/string.hpp>
 #include <boost/assign/list_of.hpp>
 
 #include "chainparamsseeds.h"
@@ -535,8 +538,15 @@ static CMainParams mainParams;
  */
 class CTestNetParams : public CChainParams {
 public:
-    /** nu7ActivationHeight overrides the NU7 activation height (for tests). */
-    explicit CTestNetParams(std::optional<int> nu7ActivationHeight = std::nullopt) {
+    /**
+     * nu7ActivationHeight overrides the NU7 activation height (for tests).
+     * upgradeOverrides sets the activation heights of a configured Testnet
+     * (-testnetmagic with -nuparams). Every height-dependent value below is derived
+     * after the overrides apply, as in Zakura's configured Testnet.
+     */
+    explicit CTestNetParams(
+        std::optional<int> nu7ActivationHeight = std::nullopt,
+        const std::map<Consensus::UpgradeIndex, int>& upgradeOverrides = {}) {
         keyConstants.strNetworkID = "test";
         strCurrencyUnits = "TAZ";
         keyConstants.bip44CoinType = 1;
@@ -611,8 +621,14 @@ public:
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nProtocolVersion = 0x7FFFFFFF;
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nActivationHeight =
             Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;
+        for (const auto& [idx, height] : upgradeOverrides) {
+            consensus.vUpgrades[idx].nActivationHeight = height;
+            // The public Testnet activation block hash does not apply at another height.
+            consensus.vUpgrades[idx].hashActivationBlock = std::nullopt;
+        }
         // A test height need not be a multiple of 3, as on Zakura's configured testnets.
-        ValidateUpgradeTable(consensus, !nu7ActivationHeight.has_value());
+        ValidateUpgradeTable(
+            consensus, !nu7ActivationHeight.has_value() && upgradeOverrides.empty());
 
         // ZIP 237 INITIAL_NSM_VALUE_BALANCE, measured at 2,975,999 (as in Zakura).
         consensus.nInitialNSMValueBalance = 55768414957;
@@ -893,6 +909,16 @@ public:
             "t29pHDBWq7qN4EjwSEHg8wEqYe9pkmVrtRP", "t2Ez9KM8VJLuArcxuEkNRAkhNvidKkzXcjJ", "t2D5y7J5fpXajLbGrMBQkFg2mFN8fo3n8cX", "t2UV2wr1PTaUiybpkV3FdSdGxUJeZdZztyt",
             };
         assert(vFoundersRewardAddress.size() <= consensus.GetLastFoundersRewardBlockHeight(0));
+    }
+
+    void SetMessageStart(const CMessageHeader::MessageStartChars& messageStart)
+    {
+        memcpy(pchMessageStart, messageStart, CMessageHeader::MESSAGE_START_SIZE);
+    }
+
+    void SetCoinbaseMustBeShielded(bool fMustBeShielded)
+    {
+        consensus.fCoinbaseMustBeShielded = fMustBeShielded;
     }
 };
 static CTestNetParams testNetParams;
@@ -1231,6 +1257,110 @@ std::string CChainParams::GetFoundersRewardAddressAtIndex(int i) const {
 void UpdateNetworkUpgradeParameters(Consensus::UpgradeIndex idx, int nActivationHeight)
 {
     regTestParams.UpdateNetworkUpgradeParameters(idx, nActivationHeight);
+}
+
+std::optional<std::string> ParseNetworkUpgradeParam(
+    const std::string& value, Consensus::UpgradeIndex& idx, int& nActivationHeight)
+{
+    std::vector<std::string> vDeploymentParams;
+    boost::split(vDeploymentParams, value, boost::is_any_of(":"));
+    if (vDeploymentParams.size() != 2) {
+        return "Network upgrade parameters malformed, expecting hexBranchId:activationHeight";
+    }
+    if (!ParseInt32(vDeploymentParams[1], &nActivationHeight)) {
+        return strprintf("Invalid nActivationHeight (%s)", vDeploymentParams[1]);
+    }
+    // Exclude Sprout from upgrades
+    for (auto i = Consensus::BASE_SPROUT + 1; i < Consensus::MAX_NETWORK_UPGRADES; ++i) {
+        if (vDeploymentParams[0].compare(HexInt(NetworkUpgradeInfo[i].nBranchId)) == 0) {
+            idx = Consensus::UpgradeIndex(i);
+            return std::nullopt;
+        }
+    }
+    return strprintf("Invalid network upgrade (%s)", vDeploymentParams[0]);
+}
+
+std::optional<std::string> ConfigureTestnetFromArgs()
+{
+    const bool fMagic = mapArgs.count("-testnetmagic") > 0;
+    const std::vector<std::string>& nuparams = mapMultiArgs["-nuparams"];
+    const bool fAllowUnshieldedCoinbase = mapArgs.count("-allowunshieldedcoinbase") > 0;
+
+    if (!fMagic) {
+        if (!nuparams.empty()) {
+            return "-nuparams on Testnet requires -testnetmagic.";
+        }
+        if (fAllowUnshieldedCoinbase) {
+            return "-allowunshieldedcoinbase requires -testnetmagic.";
+        }
+        testNetParams = CTestNetParams();
+        return std::nullopt;
+    }
+
+    const std::string& magicHex = mapArgs["-testnetmagic"];
+    if (magicHex.size() != 2 * CMessageHeader::MESSAGE_START_SIZE || !IsHex(magicHex)) {
+        return strprintf("-testnetmagic must be %d hex digits (got %s).",
+            2 * CMessageHeader::MESSAGE_START_SIZE, magicHex);
+    }
+    const std::vector<unsigned char> magicBytes = ParseHex(magicHex);
+    CMessageHeader::MessageStartChars magic;
+    std::copy(magicBytes.begin(), magicBytes.end(), magic);
+    // Zakura reserves the Mainnet and Regtest magics (ParametersBuilder::with_network_magic).
+    for (const CChainParams* reserved : {(const CChainParams*)&mainParams, (const CChainParams*)&regTestParams}) {
+        if (memcmp(magic, reserved->MessageStart(), CMessageHeader::MESSAGE_START_SIZE) == 0) {
+            return strprintf("-testnetmagic may not be the %s network magic.", reserved->NetworkIDString());
+        }
+    }
+
+    // Zakura overlays the configured heights on the public Testnet heights
+    // (ParametersBuilder::with_activation_height_overlay).
+    std::map<Consensus::UpgradeIndex, int> overrides;
+    for (const auto& value : nuparams) {
+        Consensus::UpgradeIndex idx;
+        int nActivationHeight;
+        if (auto error = ParseNetworkUpgradeParam(value, idx, nActivationHeight)) {
+            return error;
+        }
+        // Zakura has no test dummy upgrade and builds ZFuture only under zcash_unstable.
+        if (idx == Consensus::UPGRADE_TESTDUMMY || idx == Consensus::UPGRADE_ZFUTURE) {
+            return strprintf("Network upgrade %s cannot be scheduled on Testnet.", NetworkUpgradeInfo[idx].strName);
+        }
+        // Zakura rejects negative heights and height 0, which belongs to genesis.
+        if (nActivationHeight <= 0) {
+            return strprintf("Invalid nActivationHeight (%d) for %s on Testnet: must be positive.",
+                nActivationHeight, NetworkUpgradeInfo[idx].strName);
+        }
+        overrides[idx] = nActivationHeight;
+    }
+
+    // Zakura rejects upgrades out of order, and an overlay that gives two upgrades the
+    // same height.
+    const CTestNetParams publicTestnet;
+    std::optional<int> previousHeight;
+    std::string previousName;
+    for (int i = Consensus::UPGRADE_OVERWINTER; i < Consensus::UPGRADE_ZFUTURE; ++i) {
+        const auto idx = Consensus::UpgradeIndex(i);
+        const auto overridden = overrides.find(idx);
+        const int height = overridden != overrides.end()
+            ? overridden->second
+            : publicTestnet.GetConsensus().vUpgrades[idx].nActivationHeight;
+        if (height == Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT) {
+            continue;
+        }
+        if (previousHeight.has_value() && height <= *previousHeight) {
+            return strprintf("Network upgrade %s at height %d must activate after %s at height %d.",
+                NetworkUpgradeInfo[idx].strName, height, previousName, *previousHeight);
+        }
+        previousHeight = height;
+        previousName = NetworkUpgradeInfo[idx].strName;
+    }
+
+    CTestNetParams params(std::nullopt, overrides);
+    params.SetMessageStart(magic);
+    // Zakura's allow_unshielded_coinbase_spends (Transaction::coinbase_spend_restriction).
+    params.SetCoinbaseMustBeShielded(!GetBoolArg("-allowunshieldedcoinbase", false));
+    testNetParams = params;
+    return std::nullopt;
 }
 
 void UpdateFundingStreamParameters(Consensus::FundingStreamIndex idx, Consensus::FundingStream fs)

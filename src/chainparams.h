@@ -13,6 +13,8 @@
 #include "protocol.h"
 
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include <rust/bridge.h>
@@ -207,6 +209,30 @@ std::unique_ptr<CChainParams> CreateChainParamsWithNU7ForTesting(const std::stri
  * Allows modifying the network upgrade regtest parameters.
  */
 void UpdateNetworkUpgradeParameters(Consensus::UpgradeIndex idx, int nActivationHeight);
+
+/**
+ * Parses one -nuparams value, hexBranchId:activationHeight. Returns an error message,
+ * or sets idx and nActivationHeight and returns std::nullopt. Sprout is not an upgrade.
+ */
+std::optional<std::string> ParseNetworkUpgradeParam(
+    const std::string& value, Consensus::UpgradeIndex& idx, int& nActivationHeight);
+
+/**
+ * Applies the test-only configured-Testnet options to the Testnet parameters, as Zakura
+ * builds a configured Testnet (zakura-chain parameters/network/testnet.rs):
+ *
+ * - -testnetmagic=<8 hex digits> replaces the network magic. It may not be the Mainnet
+ *   or Regtest magic.
+ * - -nuparams=<hexBranchId>:<height> overlays activation heights on the public Testnet
+ *   heights. Heights must be positive and keep the upgrades in order.
+ * - -allowunshieldedcoinbase lets coinbase outputs be spent to transparent outputs.
+ *
+ * -nuparams and -allowunshieldedcoinbase require -testnetmagic, so a node on the public
+ * Testnet never changes its rules. Without any of these options the Testnet parameters
+ * are reset to the defaults. Call only while the Testnet is selected, before any other
+ * thread reads the parameters. Returns an error message, or std::nullopt on success.
+ */
+std::optional<std::string> ConfigureTestnetFromArgs();
 
 void UpdateRegtestPow(
     int64_t nPowMaxAdjustDown,
