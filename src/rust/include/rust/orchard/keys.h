@@ -250,8 +250,10 @@ OrchardSpendingKeyPtr* orchard_spending_key_clone(
 
 /**
  * Writes the 32-byte encoding of the given Orchard spending key to `out`.
+ *
+ * Returns `false` and leaves `out` unmodified if `key == nullptr` or `out == nullptr`.
  */
-void orchard_spending_key_to_bytes(
+bool orchard_spending_key_to_bytes(
     const OrchardSpendingKeyPtr* key,
     unsigned char* out);
 

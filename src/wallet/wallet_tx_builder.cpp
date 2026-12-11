@@ -10,6 +10,7 @@
 #include "script/sign.h"
 #include "util/moneystr.h"
 #include "support/cleanse.h"
+#include "zcash/Zcash.h"
 #include "zip317.h"
 
 #include <rust/bridge.h>
@@ -510,12 +511,14 @@ static size_t EstimateV7Size(const SpendableInputs& inputs, const Payments& paym
     if (!inputs.saplingNoteEntries.empty() || saplingOutputs > 0) {
         size += inputs.saplingNoteEntries.size() * 384 + std::max<size_t>(saplingOutputs, 2) * 948 + 100;
     }
-    // An Ironwood action is 820 bytes, its spend authorization signature 64 and its share of
-    // the proof 2,272; the bundle adds a 2,720-byte proof base, the anchor, the value
-    // balance, the flags and the binding signature. The builder pads to two actions.
+    // An Ironwood action is ZC_ZIP225_ORCHARD_MARGINAL_SIZE bytes (action, spend
+    // authorization signature, proof share); the bundle adds ZC_ZIP225_ORCHARD_BASE_SIZE
+    // bytes for the proof base, anchor, value balance, flags and binding signature. The
+    // builder pads to two actions.
     const size_t ironwoodActions = std::max(inputs.orchardNoteMetadata.size(), ironwoodOutputs);
     if (ironwoodActions > 0) {
-        size += std::max<size_t>(ironwoodActions, 2) * (820 + 64 + 2272) + 2720 + 32 + 8 + 1 + 64 + 10;
+        size += std::max<size_t>(ironwoodActions, 2) * ZC_ZIP225_ORCHARD_MARGINAL_SIZE
+            + ZC_ZIP225_ORCHARD_BASE_SIZE + 10;
     }
     return size;
 }
@@ -758,6 +761,7 @@ WalletTxBuilder::PrepareTransaction(
         selectable.saplingNoteEntries.clear();
         selectable.sproutNoteEntries.clear();
         selectable.utxos.clear();
+        selectable.pqCoins.clear();
         notes.erase(std::remove_if(notes.begin(), notes.end(), [&](const OrchardNoteMetadata& note) {
             return note.GetConfirmations() < static_cast<int>(std::max<uint32_t>(1, anchorConfirmations));
         }), notes.end());
@@ -909,12 +913,17 @@ WalletTxBuilder::PrepareTransaction(
     // outputs, so a transaction with more could never be mined. Change is among the
     // resolved payments, and the builder pads a bundle to two outputs.
     if (nu7Active) {
-        const auto ironwoodSpends = resolvedSelection.GetInputs().orchardNoteMetadata.size();
-        // Both supported flows create at most one shielded output. Beyond the
-        // two-action padding minimum, the payout's note count sets its size.
-        if (useIronwood && ironwoodSpends > ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT) {
+        const uint64_t ironwoodSpends = resolvedSelection.GetInputs().orchardNoteMetadata.size();
+        uint64_t ironwoodOutputs = 0;
+        for (const auto& payment : resolvedSelection.GetPayments().GetResolvedPayments()) {
+            if (std::holds_alternative<OrchardRawAddress>(payment.address)) {
+                ironwoodOutputs++;
+            }
+        }
+        const uint64_t ironwoodActions = std::max(ironwoodSpends, ironwoodOutputs);
+        if ((useIronwood || v7) && ironwoodActions > ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT) {
             return tl::make_unexpected(ExcessShieldedActionsError(
-                ironwoodSpends, ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT, true));
+                ironwoodActions, ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT, true));
         }
         uint64_t saplingSpends = resolvedSelection.GetInputs().saplingNoteEntries.size();
         uint64_t saplingOutputs = 0;
@@ -932,7 +941,7 @@ WalletTxBuilder::PrepareTransaction(
         }
     }
 
-    auto ovks = SelectOVKs(wallet, selector, useIronwood ? resolvedSelection.GetInputs() : spendable);
+    auto ovks = SelectOVKs(wallet, selector, (useIronwood || v7) ? resolvedSelection.GetInputs() : spendable);
 
     return TransactionEffects(
             anchorConfirmations,
@@ -1130,7 +1139,12 @@ WalletTxBuilder::IterateLimit(
             // Don’t want to generate a change address if we don’t need one (because it could be
             // fresh) and once we generate it, hold onto it. But we still don’t have a guarantee
             // that we won’t end up discarding it.
-            if (changeAmount > 0 && !changeAddr.has_value()) {
+            //
+            // With PQ inputs, `GetChangeAddress` is deterministic (the lowest spent PQ origin,
+            // or the account's internal Ironwood address when a PQ coinbase coin is selected)
+            // and allocates no fresh key, so always re-resolve it in case a later fee iteration
+            // pulls in a PQ coinbase coin or a lower-index PQ coin.
+            if (changeAmount > 0 && (!changeAddr.has_value() || spendableMut.HasPqInputs())) {
                 auto maybeChangeAddr = GetChangeAddress(
                         wallet,
                         selector,
@@ -1914,11 +1928,13 @@ TransactionBuilderResult TransactionEffects::BuildV7(
         // Ironwood notes: Rust takes each spend info and signs with the note's spending key.
         for (auto& [sk, spendInfo] : ironwoodSpendInfo) {
             const CAmount value = spendInfo.Value();
-            auto skBytes = sk.ToBytes();
+            struct CleansedKeyBytes {
+                std::array<uint8_t, 32> bytes;
+                ~CleansedKeyBytes() { memory_cleanse(bytes.data(), bytes.size()); }
+            } skBytes{sk.ToBytes()};
             builder->add_ironwood_spend(
                     spendInfo.Release(),
-                    rust::Slice<const uint8_t>(skBytes.data(), skBytes.size()));
-            memory_cleanse(skBytes.data(), skBytes.size());
+                    rust::Slice<const uint8_t>(skBytes.bytes.data(), skBytes.bytes.size()));
             totalSpend += value;
         }
 

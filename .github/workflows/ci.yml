@@ -495,7 +495,7 @@ jobs:
       # commit that qa/zcash/nu8-diff/run.sh pins (ZAKURA_REV).
       - name: Restore zakurad with NU8
         id: zakurad-nu8
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/zakura-nu8/bin
           key: zakurad-b613f680f920c3d5eea331705962a2d79ad4859a-ubuntu-24.04
@@ -506,13 +506,14 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: 1.97.1
         run: |
+          sudo apt-get -qq update
           sudo apt-get install -y --no-install-recommends protobuf-compiler
           rustup toolchain install 1.97.1 --profile minimal
           git init -q zakura-src
           git -C zakura-src fetch -q --depth 1 https://github.com/zakura-core/zakura.git \
             b613f680f920c3d5eea331705962a2d79ad4859a
           git -C zakura-src checkout -q FETCH_HEAD
-          cargo build --release --locked --manifest-path zakura-src/Cargo.toml -p zakurad --bin zakurad
+          cargo build --release --locked --manifest-path zakura-src/Cargo.toml -p zakura --bin zakurad
           mkdir -p zakura-nu8/bin
           cp zakura-src/target/release/zakurad zakura-nu8/bin/
       - name: Build PQ sends from every pool and check them in zakurad (case-184 to case-189, case-192)

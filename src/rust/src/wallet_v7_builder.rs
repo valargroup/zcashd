@@ -38,6 +38,7 @@ use zcash_protocol::{
     memo::MemoBytes,
     value::Zatoshis,
 };
+use zeroize::Zeroizing;
 
 use crate::{
     bridge::ffi::OrchardSpendInfoPtr, builder_ffi::OrchardSpendInfo, de_ct,
@@ -279,10 +280,12 @@ impl V7Builder {
         // and gives up its ownership.
         let spend_info = unsafe { Box::from_raw(spend_info as *mut OrchardSpendInfo) };
         guard_result("wallet_v7::Builder::add_ironwood_spend", move || {
-            let bytes: [u8; 32] = spending_key
-                .try_into()
-                .map_err(|_| "an Orchard spending key has 32 bytes".to_string())?;
-            let sk = Option::from(orchard::keys::SpendingKey::from_bytes(bytes))
+            let bytes: Zeroizing<[u8; 32]> = Zeroizing::new(
+                spending_key
+                    .try_into()
+                    .map_err(|_| "an Orchard spending key has 32 bytes".to_string())?,
+            );
+            let sk = Option::from(orchard::keys::SpendingKey::from_bytes(*bytes))
                 .ok_or_else(|| "invalid Orchard spending key".to_string())?;
             let (fvk, note, merkle_path) = spend_info.into_parts();
             self.builder

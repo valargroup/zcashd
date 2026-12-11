@@ -6191,9 +6191,15 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
         // although a payment to the same address prefers its Orchard receiver (case-192,
         // case-189; iw6-2).
         // A PQ receiver needs a Revision 2 address (ZIP 316), as the destination is.
+        // Preserve metadata items (such as ZIP 316 expiry metadata) so they are still checked.
         libzcash::UnifiedAddress pqOnly(destUa->GetRevision());
         if (!pqOnly.AddReceiver(destUa->GetPqReceiver().value())) {
             throw JSONRPCError(RPC_INTERNAL_ERROR, "Could not form the destination's PQ receiver.");
+        }
+        for (const auto& item : destUa->GetMetadataItems()) {
+            if (!pqOnly.AddMetadataItem(item)) {
+                throw JSONRPCError(RPC_INTERNAL_ERROR, "Could not preserve the destination's metadata.");
+            }
         }
         recipient.first = pqOnly;
         // A PQ merge pays a transparent receiver, so it leaves PQ coinbase coins out where

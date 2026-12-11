@@ -862,6 +862,7 @@ pub(crate) mod ffi {
             value: u64,
             script_pubkey: &[u8],
         ) -> Result<()>;
+        #[allow(clippy::too_many_arguments)]
         fn add_pq_input(
             self: &mut V7Builder,
             network: &str,
