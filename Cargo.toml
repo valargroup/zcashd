@@ -67,7 +67,8 @@ zcash_address = { version = "=7.0.0-alpha.5", package = "zakura-address" }
 zcash_encoding = "0.4"
 zcash_history = "0.5.0"
 zcash_note_encryption = { version = "=7.0.0-alpha.5", package = "zakura-note-encryption", features = ["pre-zip-212"] }
-zcash_primitives = { version = "=7.0.0-alpha.5", package = "zakura-primitives", features = ["temporary-zcashd", "transparent-inputs"] }
+# `non-standard-fees` lets the wallet's v7 builder pay the ZIP 317 fee that the C++ wallet computes.
+zcash_primitives = { version = "=7.0.0-alpha.5", package = "zakura-primitives", features = ["non-standard-fees", "temporary-zcashd", "transparent-inputs"] }
 zcash_proofs = { version = "=7.0.0-alpha.5", package = "zakura-proofs", features = ["directories"] }
 zcash_protocol = { version = "=7.0.0-alpha.5", package = "zakura-protocol", features = ["local-consensus"] }
 # Common's interpreter for the legacy inputs of v7 transactions (decision D-9).

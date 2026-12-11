@@ -272,6 +272,12 @@ bool CWalletDB::WritePqIssued(const PqKeyOrigin& origin, const PqIssuance& issua
     return Write(std::make_pair(std::string("pqissued"), origin), issuance);
 }
 
+bool CWalletDB::WritePqSigCount(const PqKeyOrigin& origin, const PqSigCount& count)
+{
+    nWalletDBUpdateCounter++;
+    return Write(std::make_pair(std::string("pqsigcount"), origin), count);
+}
+
 //
 //
 //
@@ -953,6 +959,14 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
                 return false;
             }
         }
+        else if (strType == "pqsigcount")
+        {
+            PqKeyOrigin origin;
+            PqSigCount count;
+            ssKey >> origin;
+            ssValue >> count;
+            pwallet->LoadPqSigCount(origin, count.count);
+        }
         else if (strType == "minversion")
         {
             int nMinVersion;
@@ -976,6 +990,7 @@ static bool IsKeyType(string strType)
     // serious as a lost key.
     return (strType== "key" || strType == "wkey" ||
             strType == "pqaccount" || strType == "pqkey" || strType == "pqissued" ||
+            strType == "pqsigcount" ||
             strType == "hdseed" || strType == "chdseed" ||
             strType == "mnemonicphrase" || strType == "cmnemonicphrase" ||
             strType == "mnemonichdchain" ||

@@ -172,7 +172,11 @@ pub extern "C" fn zcash_address_parse_unified(
         Some(net) => net,
         None => return false,
     };
-    let encoded = unsafe { CStr::from_ptr(encoded) }.to_str().unwrap();
+    // A string that is not UTF-8 is no address; the wallet fuzz entry point passes such strings.
+    let encoded = match unsafe { CStr::from_ptr(encoded) }.to_str() {
+        Ok(encoded) => encoded,
+        Err(_) => return false,
+    };
 
     let addr = match ZcashAddress::try_from_encoded(encoded) {
         Ok(addr) => addr,

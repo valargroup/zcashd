@@ -431,7 +431,7 @@ pub(crate) fn new_sapling_builder(
 pub(crate) fn build_sapling_bundle(
     builder: Box<SaplingBuilder>,
 ) -> Result<Box<SaplingUnauthorizedBundle>, String> {
-    builder.build().map(Box::new)
+    guard_result("sapling::build_bundle", || builder.build().map(Box::new))
 }
 
 impl SaplingBuilder {
@@ -493,7 +493,22 @@ impl SaplingBuilder {
         let bundle = builder
             .build::<StaticTxProver, StaticTxProver, _, ZatBalance>(&extsks, rng)
             .map_err(|e| format!("Failed to build Sapling bundle: {}", e))?
-            .map(|(bundle, _)| bundle.create_proofs(&prover, &prover, rng, ()));
+            .map(|(bundle, _)| {
+                if !bundle.shielded_spends().is_empty() && SAPLING_SPEND_PARAMS.get().is_none() {
+                    return Err(
+                        "Parameters not loaded: SAPLING_SPEND_PARAMS should have been initialized"
+                            .to_owned(),
+                    );
+                }
+                if !bundle.shielded_outputs().is_empty() && SAPLING_OUTPUT_PARAMS.get().is_none() {
+                    return Err(
+                        "Parameters not loaded: SAPLING_OUTPUT_PARAMS should have been initialized"
+                            .to_owned(),
+                    );
+                }
+                Ok(bundle.create_proofs(&prover, &prover, rng, ()))
+            })
+            .transpose()?;
         Ok(SaplingUnauthorizedBundle {
             bundle,
             signing_keys: extsks.into_iter().map(|extsk| extsk.expsk.ask).collect(),
@@ -511,11 +526,14 @@ pub(crate) struct SaplingUnauthorizedBundle {
     signing_keys: Vec<SpendAuthorizingKey>,
 }
 
+#[allow(clippy::boxed_local)]
 pub(crate) fn apply_sapling_bundle_signatures(
     bundle: Box<SaplingUnauthorizedBundle>,
     sighash_bytes: [u8; 32],
 ) -> Result<Box<crate::sapling::Bundle>, String> {
-    bundle.apply_signatures(sighash_bytes).map(Box::new)
+    guard_result("sapling::apply_bundle_signatures", || {
+        bundle.apply_signatures(sighash_bytes).map(Box::new)
+    })
 }
 
 impl SaplingUnauthorizedBundle {
@@ -818,4 +836,28 @@ pub(crate) fn bundle_heap_usage(
     bundle: &sapling::Bundle<sapling::bundle::Authorized, ZatBalance>,
 ) -> usize {
     mem::size_of_val(bundle.shielded_spends()) + mem::size_of_val(bundle.shielded_outputs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::network;
+
+    #[test]
+    fn build_sapling_bundle_returns_err_without_params() {
+        let net = network("regtest", 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 100).unwrap();
+        let mut builder = new_sapling_builder(&net, 10, [0u8; 32], false).unwrap();
+        let (_, addr) = ExtendedSpendingKey::master(&[1u8; 32]).default_address();
+        builder
+            .add_recipient([2u8; 32], addr.to_bytes(), 10_000, [0u8; 512])
+            .unwrap();
+        let err = build_sapling_bundle(builder)
+            .err()
+            .expect("building a Sapling bundle without parameters must return Err, not panic");
+        assert!(
+            err.contains("SAPLING_OUTPUT_PARAMS"),
+            "unexpected error: {}",
+            err
+        );
+    }
 }

@@ -45,6 +45,11 @@ impl OrchardSpendInfo {
             merkle_path,
         }
     }
+
+    /// The viewing key, the note and its Merkle path, for a builder that spends it.
+    pub(crate) fn into_parts(self) -> (FullViewingKey, Note, MerklePath) {
+        (self.fvk, self.note, self.merkle_path)
+    }
 }
 
 #[no_mangle]

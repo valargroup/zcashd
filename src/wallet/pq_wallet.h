@@ -5,6 +5,7 @@
 #ifndef ZCASH_WALLET_PQ_WALLET_H
 #define ZCASH_WALLET_PQ_WALLET_H
 
+#include "amount.h"
 #include "script/script.h"
 #include "serialize.h"
 #include "uint256.h"
@@ -50,6 +51,30 @@ static const int PQ_ISSUE_SETTLEMENT_DEPTH = 1000;
 
 /** The settlement depth of ZIP 333 "Window", at which the wallet watches (im-wallet-3). */
 static const int PQ_WATCH_SETTLEMENT_DEPTH = 100;
+
+/**
+ * The most signatures one key may make (ZIP 274 "Signing"): 2^21 in regular mode and 2^28
+ * in high-volume mode, counted across every copy and restore of the seed. Common's
+ * `SigningKey` keeps no count, so the wallet counts (decision wd-13).
+ */
+static const uint64_t PQ_REGULAR_SIGNATURE_BUDGET = uint64_t{1} << 21;
+static const uint64_t PQ_HIGH_VOLUME_SIGNATURE_BUDGET = uint64_t{1} << 28;
+
+/**
+ * The smallest PQ output the wallet pays (decision wd-12). Zakura's relay policy treats a
+ * smaller PQ output as dust (`zakura-chain/src/transparent/pq.rs:148-155`), so the wallet
+ * refuses a smaller payment and adds smaller change to the fee.
+ */
+static const CAmount PQ_WALLET_DUST_LIMIT = 57;
+
+/** The largest transaction Zakura's mempool admits (D-14; `mempool/config.rs:153`). */
+static const size_t PQ_WALLET_MAX_TX_BYTES = 320000;
+
+/**
+ * The most transactions in one mempool dependency group: a transaction, its unconfirmed
+ * parents and their other children (D-14; Zakura `MAX_MEMPOOL_PACKAGE_TRANSACTIONS`).
+ */
+static const size_t WALLET_MAX_PACKAGE_TRANSACTIONS = 3;
 
 /** The ZIP 274 key mode, which is also the second byte of the ZIP 333 path tag. */
 enum class PqKeyMode : uint8_t {
@@ -197,6 +222,42 @@ public:
             throw std::ios_base::failure("Invalid pqissued record");
         }
         ::Unserialize(s, withOrchard);
+    }
+};
+
+/** The signature budget of a key in `mode`. */
+inline uint64_t PqSignatureBudget(PqKeyMode mode) {
+    return mode == PqKeyMode::HighVolume ? PQ_HIGH_VOLUME_SIGNATURE_BUDGET : PQ_REGULAR_SIGNATURE_BUDGET;
+}
+
+/**
+ * The `pqsigcount` record value: how many signatures the wallet has published with one
+ * key (decision wd-13). The wallet writes it before it relays a transaction that signs
+ * with the key.
+ */
+class PqSigCount {
+public:
+    static const uint8_t VERSION = 1;
+
+    uint64_t count{0};
+
+    PqSigCount() {}
+    PqSigCount(uint64_t count) : count(count) {}
+
+    template<typename Stream>
+    void Serialize(Stream& s) const {
+        ::Serialize(s, VERSION);
+        ::Serialize(s, count);
+    }
+
+    template<typename Stream>
+    void Unserialize(Stream& s) {
+        uint8_t version;
+        ::Unserialize(s, version);
+        if (version != VERSION) {
+            throw std::ios_base::failure("Invalid pqsigcount record");
+        }
+        ::Unserialize(s, count);
     }
 };
 

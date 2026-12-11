@@ -78,6 +78,8 @@ zcash_gtest_SOURCES += \
 	wallet/gtest/test_paymentdisclosure.cpp \
 	wallet/gtest/test_pq_wallet.cpp \
 	wallet/gtest/test_pq_wallet_receive.cpp \
+	wallet/gtest/test_pq_wallet_spend.cpp \
+	wallet/gtest/test_wallet_build_entry.cpp \
 	wallet/gtest/test_wallet.cpp \
 	wallet/gtest/test_rpc_wallet.cpp \
 	wallet/gtest/test_wallet_nu8.cpp
