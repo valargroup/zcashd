@@ -56,8 +56,11 @@ unsigned int nOrchardActionLimit = DEFAULT_ORCHARD_ACTION_LIMIT;
 const char * DEFAULT_WALLET_DAT = "wallet.dat";
 
 std::set<ReceiverType> CWallet::DefaultReceiverTypes(int nHeight) {
-    // For now, just ignore the height information because the default
-    // is always the same.
+    // ZIP 219: from NU8 a wallet SHOULD NOT create new Unified Addresses with a Sapling
+    // receiver, because NU8 closes the Sapling pool to deposits.
+    if (Params().GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU8)) {
+        return {ReceiverType::P2PKH, ReceiverType::Orchard};
+    }
     return {ReceiverType::P2PKH, ReceiverType::Sapling, ReceiverType::Orchard};
 }
 
@@ -931,9 +934,13 @@ std::pair<PaymentAddress, RecipientType> CWallet::GetPaymentAddressForRecipient(
                 if (j.has_value()) {
                     // external addresses correspond to UAs.
                     if (j.value().second) {
+                        // The address held this Sapling receiver, even where the default
+                        // receiver types no longer include Sapling (NU8, ZIP 219).
+                        auto receiverTypes = CWallet::DefaultReceiverTypes(nHeight);
+                        receiverTypes.insert(ReceiverType::Sapling);
                         // std::get is safe here because we know we have a valid Sapling diversifier index
                         auto defaultUA = std::get<std::pair<UnifiedAddress, diversifier_index_t>>(
-                                ufvk->Address(j.value().first, CWallet::DefaultReceiverTypes(nHeight)));
+                                ufvk->Address(j.value().first, receiverTypes));
                         return std::make_pair(PaymentAddress{defaultUA.first}, RecipientType::WalletExternalAddress);
                     } else {
                         return std::make_pair(PaymentAddress{addr}, RecipientType::WalletInternalAddress);
@@ -961,7 +968,9 @@ std::pair<PaymentAddress, RecipientType> CWallet::GetPaymentAddressForRecipient(
                 auto j = orchardKey.DecryptDiversifier(addr);
                 if (j.has_value()) {
                     if (j.value().second) {
-                        // Attempt to reproduce the original unified address
+                        // Attempt to reproduce the original unified address. Without address
+                        // metadata the receiver types are unknown, so this guesses the
+                        // default at the transaction's height, which omits Sapling from NU8.
                         auto genResult = ufvk->Address(j.value().first, CWallet::DefaultReceiverTypes(nHeight));
                         auto defaultUA = std::get_if<std::pair<UnifiedAddress, diversifier_index_t>>(&genResult);
                         if (defaultUA != nullptr) {
@@ -1003,9 +1012,7 @@ bool CWallet::IsInternalRecipient(const libzcash::RecipientAddress& recipient) c
     auto self = this;
     return examine(recipient, match {
         [&](const CKeyID& addr) {
-            // we never send transparent change when sending to or from a
-            // unified address
-            return false;
+            return self->GetUFVKIdForInternalTransparentAddress(addr).has_value();
         },
         [&](const CScriptID& addr) {
             // we never use P2SH for change or shielding
@@ -1083,6 +1090,20 @@ bool CWallet::LoadCaches()
                         LogPrintf("%s: Error: Unable to generate a default internal address.\n",
                             __func__);
                         return false;
+                    }
+                }
+
+                // Restore internal transparent change address -> UFVK mapping if
+                // the account's internal transparent key is present in the wallet.
+                if (auto transparentKey = ufvk.value().GetTransparentKey(); transparentKey.has_value()) {
+                    auto internalChange = transparentKey.value().GetChangeAddress(diversifier_index_t(0));
+                    if (internalChange.has_value() && HaveKey(internalChange.value())) {
+                        if (!CCryptoKeyStore::AddInternalTransparentAddressForUFVK(
+                                ufvkId, internalChange.value())) {
+                            LogPrintf("%s: Error: Unable to add internal transparent address -> UFVK mapping.\n",
+                                __func__);
+                            return false;
+                        }
                     }
                 }
 
@@ -2052,6 +2073,8 @@ std::optional<libzcash::AccountId> CWallet::FindAccountForSelector(const ZTXOSel
             auto meta = self->GetUFVKMetadataForReceiver(addr);
             if (meta.has_value()) {
                 result = self->GetUnifiedAccountId(meta.value().GetUFVKId());
+            } else if (auto ufvkId = self->GetUFVKIdForInternalTransparentAddress(addr)) {
+                result = self->GetUnifiedAccountId(ufvkId.value());
             }
         },
         [&](const CScriptID& addr) {
@@ -2137,15 +2160,27 @@ bool CWallet::SelectorMatchesAddress(
         },
         [&](const libzcash::UnifiedFullViewingKey& ufvk) {
             auto meta = self->GetUFVKMetadataForAddress(address);
-            return (meta.has_value() && meta.value().GetUFVKId() == ufvk.GetKeyID(Params()));
+            if (meta.has_value()) {
+                return meta.value().GetUFVKId() == ufvk.GetKeyID(Params());
+            }
+            if (const auto* keyId = std::get_if<CKeyID>(&address)) {
+                auto internalUfvkId = self->GetUFVKIdForInternalTransparentAddress(*keyId);
+                return internalUfvkId.has_value() && internalUfvkId.value() == ufvk.GetKeyID(Params());
+            }
+            return false;
         },
         [&](const AccountZTXOPattern& acct) {
             if (acct.IncludesP2PKH() || acct.IncludesP2SH()) {
-                auto meta = self->GetUFVKMetadataForAddress(address);
-                if (meta.has_value()) {
+                std::optional<libzcash::UFVKId> ufvkId;
+                if (auto meta = self->GetUFVKMetadataForAddress(address)) {
+                    ufvkId = meta.value().GetUFVKId();
+                } else if (const auto* keyId = std::get_if<CKeyID>(&address)) {
+                    ufvkId = self->GetUFVKIdForInternalTransparentAddress(*keyId);
+                }
+                if (ufvkId.has_value()) {
                     // use the coin if the account id corresponding to the UFVK is
                     // the payment source account.
-                    return self->GetUnifiedAccountId(meta.value().GetUFVKId()) == std::optional(acct.GetAccountId());
+                    return self->GetUnifiedAccountId(ufvkId.value()) == std::optional(acct.GetAccountId());
                 } else {
                     // The legacy account is treated as a single pool of
                     // transparent funds, reproducing wallet behavior prior to
@@ -2253,12 +2288,55 @@ CWallet::GenerateChangeAddressForAccount(
                     changeAddr = ufvk.value().GetChangeAddress(SaplingChangeRequest());
                     break;
                 case OutputPool::Transparent:
-                    // UFVKs must have a shielded component, so we would only
-                    // reach this point if changeOptions contained no shielded
-                    // options. But we prefer to opportunistically shield funds
-                    // where possible, so we don't produce transparent change
-                    // addresses for accounts.
+                {
+                    // Transparent change is only reached when no shielded change pool is
+                    // permitted (e.g. from NU8 under ZIP 219 when spending non-Sapling
+                    // inputs and Orchard is disabled). Derive and persist the account's
+                    // BIP-44 internal key at index 0 so the wallet owns, recognizes, and
+                    // can spend the change output.
+                    auto transparentPub = ufvk.value().GetTransparentKey();
+                    if (!transparentPub.has_value()) {
+                        break;
+                    }
+                    auto expectedChangeKeyId =
+                        transparentPub.value().GetChangeAddress(diversifier_index_t(0));
+                    if (!expectedChangeKeyId.has_value()) {
+                        break;
+                    }
+                    if (HaveKey(expectedChangeKeyId.value())) {
+                        if (CCryptoKeyStore::AddInternalTransparentAddressForUFVK(
+                                ufvk.value().GetKeyID(), expectedChangeKeyId.value())) {
+                            changeAddr = expectedChangeKeyId.value();
+                        }
+                        break;
+                    }
+                    if (IsLocked()) {
+                        break;
+                    }
+                    auto seed = GetMnemonicSeed();
+                    if (!seed.has_value() || !mnemonicHDChain.has_value()) {
+                        break;
+                    }
+                    auto accountKey = transparent::AccountKey::ForAccount(
+                            seed.value(), BIP44CoinType(), accountId);
+                    if (!accountKey.has_value()) {
+                        break;
+                    }
+                    auto internalKey = accountKey.value().DeriveInternalSpendingKey(0);
+                    if (!internalKey.has_value()) {
+                        break;
+                    }
+                    auto pubkey = AddTransparentSecretKey(
+                            mnemonicHDChain.value().GetSeedFingerprint(),
+                            internalKey.value(),
+                            transparent::AccountKey::KeyPath(BIP44CoinType(), accountId, false, 0));
+                    assert(pubkey.GetID() == expectedChangeKeyId.value());
+                    if (CCryptoKeyStore::AddInternalTransparentAddressForUFVK(
+                            ufvk.value().GetKeyID(), pubkey.GetID())) {
+                        changeAddr = pubkey.GetID();
+                    }
                     break;
+                }
                 }
                 if (changeAddr.has_value()) {
                     return changeAddr.value();
@@ -7510,6 +7588,15 @@ PaymentAddressSource GetSourceForPaymentAddress::operator()(const CKeyID &addr) 
 {
     auto ufvkSource = this->GetUnifiedSource(addr);
     if (ufvkSource == PaymentAddressSource::AddressNotFound) {
+        if (auto internalUfvkId = m_wallet->GetUFVKIdForInternalTransparentAddress(addr)) {
+            auto hdChain = m_wallet->GetMnemonicHDChain();
+            for (const auto& [k, v] : m_wallet->mapUnifiedAccountKeys) {
+                if (v == internalUfvkId.value() && hdChain.has_value() && k.first == hdChain.value().GetSeedFingerprint()) {
+                    return PaymentAddressSource::MnemonicHDSeed;
+                }
+            }
+            return PaymentAddressSource::ImportedWatchOnly;
+        }
         auto keyMeta = pwalletMain->mapKeyMetadata[addr];
         auto account = libzcash::ParseHDKeypathAccount(44, Params().BIP44CoinType(), keyMeta.hdKeypath);
         if (account.has_value() && account.value() == ZCASH_LEGACY_ACCOUNT) {

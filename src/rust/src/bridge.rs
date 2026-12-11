@@ -597,6 +597,7 @@ pub(crate) mod ffi {
             coinbase_data: &[u8],
         );
         fn set_delta(self: &mut V7TestBuilder, bundle_type: u32, value: i64);
+        fn copy_shielded_bundles(self: &mut V7TestBuilder, tx: &[u8]) -> Result<()>;
         fn build(self: &V7TestBuilder) -> Result<Vec<u8>>;
     }
 
