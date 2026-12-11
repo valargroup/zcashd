@@ -166,8 +166,10 @@ pub(crate) fn test_only_replace_sapling_output_parts(
 /// transparent delta is the value of the spent legacy and PQ coins less the legacy and
 /// PQ outputs, the fee delta is the negated fee, and the NSM delta is the negated ZIP 233
 /// amount. A v7 coinbase transaction's coinbase delta is its subsidy less its deposits
-/// and the ZIP 235 contribution, its fee delta is the fees it collects, and it expires
-/// at its block height. `set_delta` overrides any of them, for invalid cases.
+/// and the ZIP 235 contribution, its fee delta is the fees it collects, and `set_coinbase`
+/// sets `expiry_height` to its block height (a later `set_header` overrides it, for
+/// invalid cases). `set_delta` and `set_bundle_flags` override deltas and Orchard-protocol
+/// flags, for invalid cases.
 ///
 /// Scripts are given as bytes, so a test can spend coins whose scripts need no
 /// signature. Shielded bundles have valid encodings and random contents: they parse,
@@ -190,6 +192,7 @@ pub(crate) struct V7TestBuilder {
     coinbase: Option<V7TestCoinbase>,
     miner_poll: Option<([u8; 16], Vec<u8>, Vec<u8>)>,
     delta_overrides: Vec<(u32, i64)>,
+    flag_overrides: Vec<(u32, u8)>,
 }
 
 struct V7TestCoinbase {
@@ -218,6 +221,7 @@ pub(crate) fn test_only_v7_builder() -> Box<V7TestBuilder> {
         coinbase: None,
         miner_poll: None,
         delta_overrides: vec![],
+        flag_overrides: vec![],
     })
 }
 
@@ -327,7 +331,7 @@ impl V7TestBuilder {
 
     /// Makes the transaction a v7 coinbase transaction for the block at `block_height`,
     /// which collects `fees` and deposits `deposit_values[i]` into lockbox
-    /// `deposit_ids[i]`.
+    /// `deposit_ids[i]`. Also sets `expiry_height` to `block_height`.
     pub(crate) fn set_coinbase(
         &mut self,
         block_height: u32,
@@ -337,6 +341,7 @@ impl V7TestBuilder {
         fees: u64,
         coinbase_data: &[u8],
     ) {
+        self.expiry_height = block_height;
         self.coinbase = Some(V7TestCoinbase {
             block_height,
             block_subsidy,
@@ -362,6 +367,12 @@ impl V7TestBuilder {
             signal_codes.to_vec(),
             levels_of_support.to_vec(),
         ));
+    }
+
+    /// Sets the Orchard-protocol flags byte of `bundle_type` (3 = Orchard, 4 = Ironwood),
+    /// overriding the default `0b011` (spends and outputs enabled).
+    pub(crate) fn set_bundle_flags(&mut self, bundle_type: u32, flags: u8) {
+        self.flag_overrides.push((bundle_type, flags));
     }
 
     /// Sets `mValuePoolDeltas[bundle_type]` to `value`, which 0 removes.
@@ -456,7 +467,7 @@ impl V7TestBuilder {
         let mut fields = V7Fields::default();
         fields.value_deltas.transparent = bal(spent as i64 - created as i64)?;
         fields.value_deltas.nsm = bal(-(self.zip233_amount as i64))?;
-        let mut expiry_height = self.expiry_height;
+        let expiry_height = self.expiry_height;
         if let Some(cb) = &self.coinbase {
             let deposits = cb
                 .deposits
@@ -504,7 +515,6 @@ impl V7TestBuilder {
             fields.value_deltas.coinbase =
                 bal(cb.block_subsidy as i64 - deposited as i64 - contribution as i64)?;
             fields.value_deltas.fee = bal(cb.fees as i64)?;
-            expiry_height = cb.block_height;
         } else {
             fields.value_deltas.fee = bal(-(self.fee as i64))?;
         }
@@ -520,6 +530,12 @@ impl V7TestBuilder {
                 0 => fields.value_deltas.transparent = bal(*value)?,
                 1 => fields.value_deltas.coinbase = bal(*value)?,
                 2..=4 => {
+                    if *bundle_type == 4 && self.ironwood_outputs.is_some() {
+                        return Err(
+                            "cannot override delta for bundle type 4 set via set_ironwood_outputs"
+                                .into(),
+                        );
+                    }
                     let balance = &mut balances[*bundle_type as usize - 2];
                     if balance.is_none() {
                         return Err(format!("bundle type {} has no bundle", bundle_type));
@@ -531,6 +547,36 @@ impl V7TestBuilder {
                 _ => {
                     return Err(format!(
                         "no value pool delta for bundle type {}",
+                        bundle_type
+                    ))
+                }
+            }
+        }
+
+        let mut flags = [0b011u8, 0b011u8];
+        for (bundle_type, value) in &self.flag_overrides {
+            match *bundle_type {
+                3 => {
+                    if self.orchard.is_none() {
+                        return Err("bundle type 3 has no bundle".into());
+                    }
+                    flags[0] = *value;
+                }
+                4 => {
+                    if self.ironwood_outputs.is_some() {
+                        return Err(
+                            "cannot override flags for bundle type 4 set via set_ironwood_outputs"
+                                .into(),
+                        );
+                    }
+                    if self.ironwood.is_none() {
+                        return Err("bundle type 4 has no bundle".into());
+                    }
+                    flags[1] = *value;
+                }
+                _ => {
+                    return Err(format!(
+                        "bundle type {} has no Orchard-protocol flags",
                         bundle_type
                     ))
                 }
@@ -557,6 +603,7 @@ impl V7TestBuilder {
                     &mut rng,
                     actions,
                     v,
+                    flags[0],
                     orchard_version(orchard::ValuePool::Orchard)?,
                 )
             })
@@ -576,6 +623,7 @@ impl V7TestBuilder {
                         &mut rng,
                         actions,
                         v,
+                        flags[1],
                         orchard_version(orchard::ValuePool::Ironwood)?,
                     )
                 })
@@ -631,11 +679,12 @@ fn share_first_anchor(
 }
 
 /// An Orchard-protocol bundle of `version` whose fields have valid encodings and random
-/// values, with spends and outputs enabled and cross-address transfers disabled.
+/// values, with the given flags byte.
 fn random_orchard_bundle<R: RngExt>(
     rng: &mut R,
     actions: usize,
     value_balance: i64,
+    flags: u8,
     version: orchard::bundle::BundleVersion,
 ) -> Result<orchard::Bundle<orchard::bundle::Authorized, ZatBalance>, String> {
     use group::ff::PrimeField;
@@ -676,7 +725,7 @@ fn random_orchard_bundle<R: RngExt>(
     let n = actions.len();
     orchard::Bundle::try_from_parts(
         actions,
-        orchard::bundle::Flags::from_byte(0b011, version).ok_or("flags")?,
+        orchard::bundle::Flags::from_byte(flags, version).ok_or("flags")?,
         ZatBalance::from_i64(value_balance).map_err(|_| "value balance")?,
         Anchor::from_bytes(base(rng)).unwrap(),
         orchard::bundle::Authorized::from_parts(
@@ -753,19 +802,70 @@ fn ironwood_output_bundle<R: RngExt>(
 /// Replaces the one occurrence of `from` in the encoded transaction `tx` with `to`, for
 /// encodings that Common never writes. Returns an error unless `from` occurs exactly once.
 pub(crate) fn test_only_v7_mutate(tx: &[u8], from: &[u8], to: &[u8]) -> Result<Vec<u8>, String> {
-    let at = |start: usize| {
-        tx.get(start..)
-            .and_then(|rest| rest.windows(from.len()).position(|w| w == from))
-            .map(|i| start + i)
-    };
-    match (from.is_empty(), at(0)) {
-        (false, Some(i)) if at(i + 1).is_none() => {
-            let mut out = tx[..i].to_vec();
-            out.extend_from_slice(to);
-            out.extend_from_slice(&tx[i + from.len()..]);
-            Ok(out)
+    crate::ffi_guard::guard_result("v7_test::mutate", || {
+        if from.is_empty() {
+            return Err("the pattern does not occur".into());
         }
-        (false, Some(_)) => Err("the pattern occurs more than once".into()),
-        _ => Err("the pattern does not occur".into()),
+        let at = |start: usize| {
+            tx.get(start..)
+                .and_then(|rest| rest.windows(from.len()).position(|w| w == from))
+                .map(|i| start + i)
+        };
+        match at(0) {
+            Some(i) if at(i + 1).is_none() => {
+                let mut out = tx[..i].to_vec();
+                out.extend_from_slice(to);
+                out.extend_from_slice(&tx[i + from.len()..]);
+                Ok::<_, String>(out)
+            }
+            Some(_) => Err("the pattern occurs more than once".into()),
+            None => Err("the pattern does not occur".into()),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{test_only_v7_builder, test_only_v7_mutate};
+
+    #[test]
+    fn v7_mutate_handles_empty_missing_single_and_duplicate_patterns() {
+        assert_eq!(
+            test_only_v7_mutate(b"abcdef", b"", b"x").unwrap_err(),
+            "the pattern does not occur"
+        );
+        assert_eq!(
+            test_only_v7_mutate(b"abcdef", b"zz", b"x").unwrap_err(),
+            "the pattern does not occur"
+        );
+        assert_eq!(
+            test_only_v7_mutate(b"abab", b"ab", b"x").unwrap_err(),
+            "the pattern occurs more than once"
+        );
+        assert_eq!(
+            test_only_v7_mutate(b"abcdef", b"cd", b"XY").unwrap(),
+            b"abXYef"
+        );
+    }
+
+    #[test]
+    fn v7_builder_rejects_delta_and_flag_overrides_on_ironwood_outputs() {
+        let mut delta = test_only_v7_builder();
+        delta.set_coinbase(20, 1000, &[], &[], 0, &[1; 8]);
+        delta.set_ironwood_outputs(&[1000], true);
+        delta.set_delta(4, -500);
+        assert_eq!(
+            delta.build().unwrap_err(),
+            "cannot override delta for bundle type 4 set via set_ironwood_outputs"
+        );
+
+        let mut flags = test_only_v7_builder();
+        flags.set_coinbase(20, 1000, &[], &[], 0, &[1; 8]);
+        flags.set_ironwood_outputs(&[1000], true);
+        flags.set_bundle_flags(4, 0);
+        assert_eq!(
+            flags.build().unwrap_err(),
+            "cannot override flags for bundle type 4 set via set_ironwood_outputs"
+        );
     }
 }

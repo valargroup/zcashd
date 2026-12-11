@@ -1101,8 +1101,8 @@ public:
         consensus.nTestNSMReissuanceHeight = nHeight;
     }
 
-    void SetRegTestZIP209Enabled() {
-        fZIP209Enabled = true;
+    void SetRegTestZIP209Enabled(bool enabled = true) {
+        fZIP209Enabled = enabled;
     }
 
     void SetRegTestAcceptUnvalidatedPow() {
@@ -1280,4 +1280,9 @@ void UpdateRegtestInitialNSMValueBalance(std::optional<CAmount> balance)
 void UpdateRegtestNSMReissuanceHeightForTesting(std::optional<int> nHeight)
 {
     regTestParams.UpdateTestNSMReissuanceHeight(nHeight);
+}
+
+void UpdateRegtestZIP209EnabledForTesting(bool enabled)
+{
+    regTestParams.SetRegTestZIP209Enabled(enabled);
 }
