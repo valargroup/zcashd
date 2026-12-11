@@ -22,6 +22,7 @@
 #include "script/standard.h"
 #include "streams.h"
 #include "test/data/zip0244.json.h"
+#include "test/nu8_pq_spend.h"
 #include "uint256.h"
 #include "util/strencodings.h"
 #include "util/time.h"
@@ -112,6 +113,13 @@ Heights CanopyHeights()
     return h;
 }
 
+Heights Nu8Heights()
+{
+    Heights h;
+    h.fill(1);
+    return h;
+}
+
 template <typename T>
 Bytes Serialize(const T& obj)
 {
@@ -189,6 +197,26 @@ TestCoin LegacyCoin(const uint256& txid, uint32_t index, int64_t value, const CS
 }
 
 const CScript OP_TRUE_SCRIPT = CScript() << OP_TRUE;
+
+nu8_pq::Spend MixedV7Spend()
+{
+    const uint256 funding = uint256S("ee");
+    const auto commitment = nu8_pq::CommitmentTo(OP_TRUE_SCRIPT);
+    const CScript pqSig = nu8_pq::InputScript({}, OP_TRUE_SCRIPT);
+    nu8_pq::Spend spend;
+    spend.legacy.push_back({COutPoint(funding, 0), CTxOut(5000, OP_TRUE_SCRIPT), CScript()});
+    spend.pq.push_back({COutPoint(funding, 1), nu8_pq::PqCoin(4000, commitment), pqSig});
+    spend.pq.push_back({COutPoint(funding, 3), nu8_pq::PqCoin(3000, commitment), pqSig});
+    spend.outputs = {nu8_pq::LegacyOutput(6000, OP_TRUE_SCRIPT), nu8_pq::PqOutput(5000, commitment)};
+    spend.fee = 1000;
+    spend.Build();
+    return spend;
+}
+
+TestCoin SpentCoin(const nu8_pq::Input& input, uint8_t kind)
+{
+    return {input.prevout.hash, input.prevout.n, kind, false, 1, input.coin.nValue, input.coin.scriptPubKey};
+}
 
 /** A v4 transaction that spends `prevouts` with empty scripts and pays `values` to
  *  OP_TRUE. */
@@ -306,6 +334,8 @@ TEST_F(NU8DiffAbi, ParseTx) {
     EXPECT_EQ(std::memcmp(v.wtxid + 32, v.auth_digest, 32), 0);
     EXPECT_EQ(v.version, 5);
     EXPECT_EQ(v.size, tx.size());
+    EXPECT_EQ(v.pq_inputs, 0u);
+    EXPECT_EQ(v.pq_outputs, 0u);
     EXPECT_EQ(Bytes(v.bytes, v.bytes + v.bytes_len), tx);
 
     // Trailing bytes are a parse failure.
@@ -321,6 +351,13 @@ TEST_F(NU8DiffAbi, ParseTx) {
     EXPECT_EQ(v.version, 7);
     EXPECT_EQ(TxidHex(v.txid), "f971fb5b7245d6bdbd70bc0422c005467144b888e9762a6137cea126936782ae");
     EXPECT_EQ(Bytes(v.bytes, v.bytes + v.bytes_len), v7);
+
+    const Bytes mixed = Serialize(MixedV7Spend().tx);
+    ASSERT_EQ(nu8diff_parse_tx(mixed.data(), mixed.size(), &v), NU8DIFF_STAGE_OK) << v.reason;
+    EXPECT_EQ(v.legacy_inputs, 1u);
+    EXPECT_EQ(v.legacy_outputs, 1u);
+    EXPECT_EQ(v.pq_inputs, 2u);
+    EXPECT_EQ(v.pq_outputs, 1u);
 }
 
 TEST_F(NU8DiffAbi, CheckTx) {
@@ -399,14 +436,63 @@ TEST_F(NU8DiffAbi, CheckInputs) {
     EXPECT_EQ(nu8diff_check_inputs(lockedTx.data(), lockedTx.size(), 10, 0, coins.data(), coins.size(), NU8DIFF_MODE_BLOCK, &v),
               NU8DIFF_STAGE_LOCK_TIME);
 
-    // Bad arguments, and PQ coins before coins-1.
+    // Bad arguments.
     EXPECT_EQ(nu8diff_check_inputs(tx.data(), tx.size(), 10, 0, coins.data(), coins.size(), 9, &v),
               NU8DIFF_STAGE_BAD_ARGUMENT);
     EXPECT_EQ(nu8diff_check_inputs(tx.data(), tx.size(), 10, 0, coins.data(), coins.size() - 1, NU8DIFF_MODE_BLOCK, &v),
               NU8DIFF_STAGE_BAD_ARGUMENT);
-    Bytes pq = EncodeCoins({{funding, 1, NU8DIFF_COIN_PQ, false, 1, 5000, CScript()}});
-    EXPECT_EQ(nu8diff_check_inputs(tx.data(), tx.size(), 10, 0, pq.data(), pq.size(), NU8DIFF_MODE_BLOCK, &v),
-              NU8DIFF_STAGE_UNAVAILABLE);
+}
+
+TEST_F(NU8DiffAbi, CheckV7Inputs) {
+    const Heights h = Nu8Heights();
+    ASSERT_EQ(Init(NU8DIFF_NETWORK_REGTEST, &h), NU8DIFF_STAGE_OK);
+    const auto spend = MixedV7Spend();
+    const Bytes tx = Serialize(spend.tx);
+    std::vector<TestCoin> spent = {
+        SpentCoin(spend.pq[1], NU8DIFF_COIN_PQ),
+        SpentCoin(spend.legacy[0], NU8DIFF_COIN_LEGACY),
+        SpentCoin(spend.pq[0], NU8DIFF_COIN_PQ),
+    };
+    const Bytes coins = EncodeCoins(spent);
+    nu8diff_verdict v;
+    for (uint32_t mode : {NU8DIFF_MODE_BLOCK, NU8DIFF_MODE_MEMPOOL}) {
+        ASSERT_EQ(nu8diff_check_inputs(tx.data(), tx.size(), 10, 0, coins.data(), coins.size(), mode, &v),
+                  NU8DIFF_STAGE_OK) << v.reason;
+        EXPECT_EQ(v.fee, spend.fee);
+        EXPECT_EQ(v.pq_inputs, 2u);
+    }
+
+    spent.back().kind = NU8DIFF_COIN_LEGACY;
+    const Bytes wrongKind = EncodeCoins(spent);
+    EXPECT_EQ(nu8diff_check_inputs(tx.data(), tx.size(), 10, 0, wrongKind.data(), wrongKind.size(),
+                                  NU8DIFF_MODE_BLOCK, &v), NU8DIFF_STAGE_INPUTS);
+    EXPECT_STREQ(v.reason, "bad-txns-pq-input-spends-legacy-coin");
+}
+
+TEST_F(NU8DiffAbi, V7PrecomputeErrors) {
+    const Heights h = Nu8Heights();
+    ASSERT_EQ(Init(NU8DIFF_NETWORK_REGTEST, &h), NU8DIFF_STAGE_OK);
+    const auto spend = MixedV7Spend();
+    const Bytes tx = Serialize(spend.tx);
+    std::vector<TestCoin> spent = {
+        SpentCoin(spend.legacy[0], NU8DIFF_COIN_LEGACY),
+        SpentCoin(spend.pq[0], NU8DIFF_COIN_PQ),
+        SpentCoin(spend.pq[1], NU8DIFF_COIN_PQ),
+    };
+    nu8diff_verdict v;
+    {
+        ArmedPanic panic("v7::precompute");
+        const Bytes coins = EncodeCoins(spent);
+        EXPECT_EQ(nu8diff_check_inputs(tx.data(), tx.size(), 10, 0, coins.data(), coins.size(),
+                                      NU8DIFF_MODE_BLOCK, &v), NU8DIFF_STAGE_FATAL);
+    }
+
+    // The coin list accepts a 32-bit script length. Common limits CompactSize to 32 MiB.
+    spent[0].script.resize((32u << 20) + 1);
+    const Bytes coins = EncodeCoins(spent);
+    EXPECT_EQ(nu8diff_check_inputs(tx.data(), tx.size(), 10, 0, coins.data(), coins.size(),
+                                  NU8DIFF_MODE_BLOCK, &v), NU8DIFF_STAGE_BRIDGE);
+    EXPECT_EQ(std::string(v.reason).find("Invalid legacy_spent:"), 0u) << v.reason;
 }
 
 TEST_F(NU8DiffAbi, Sigops) {
@@ -489,6 +575,51 @@ TEST_F(NU8DiffAbi, Coins) {
 
     Bytes genesisCoin = EncodeCoins({LegacyCoin(funding, 0, 5000, OP_TRUE_SCRIPT, 0)});
     EXPECT_EQ(nu8diff_coins_reset(genesisCoin.data(), genesisCoin.size(), &r), NU8DIFF_STAGE_BAD_ARGUMENT);
+}
+
+TEST_F(NU8DiffAbi, CoinsV7) {
+    const auto spend = MixedV7Spend();
+    const Bytes tx = Serialize(spend.tx);
+    const TestCoin pqOnly = {uint256S("ef"), 0, NU8DIFF_COIN_PQ, false, 1, 2000, spend.pq[0].coin.scriptPubKey};
+    const std::vector<TestCoin> funding = {
+        SpentCoin(spend.pq[1], NU8DIFF_COIN_PQ),
+        SpentCoin(spend.legacy[0], NU8DIFF_COIN_LEGACY),
+        SpentCoin(spend.pq[0], NU8DIFF_COIN_PQ),
+        pqOnly,
+    };
+    const std::set<TestCoin> original(funding.begin(), funding.end());
+    const Bytes coins = EncodeCoins(funding);
+    nu8diff_coins_result r;
+    ASSERT_EQ(nu8diff_coins_reset(coins.data(), coins.size(), &r), NU8DIFF_STAGE_OK) << r.reason;
+    EXPECT_EQ(DecodeCoins(r.coins, r.coins_len), original);
+
+    ASSERT_EQ(nu8diff_coins_apply(tx.data(), tx.size(), 7, &r), NU8DIFF_STAGE_OK) << r.reason;
+    EXPECT_EQ(r.undo_depth, 1u);
+    const auto txid = spend.tx.GetHash();
+    const auto pqOutput = nu8_pq::PqCoin(spend.outputs[1].value, spend.outputs[1].commitment);
+    const std::set<TestCoin> applied = {
+        pqOnly,
+        LegacyCoin(txid, 0, spend.outputs[0].value, OP_TRUE_SCRIPT, 7),
+        {txid, 1, NU8DIFF_COIN_PQ, false, 7, pqOutput.nValue, pqOutput.scriptPubKey},
+    };
+    EXPECT_EQ(DecodeCoins(r.coins, r.coins_len), applied);
+
+    auto outOfOrder = funding;
+    outOfOrder[1].index = 2;
+    const Bytes badCoins = EncodeCoins(outOfOrder);
+    EXPECT_EQ(nu8diff_coins_reset(badCoins.data(), badCoins.size(), &r), NU8DIFF_STAGE_BAD_ARGUMENT);
+
+    Bytes undo{0}; // A serialized undo with zero spent outputs.
+    ASSERT_TRUE(nu8diff::SwapUndoForTesting(undo));
+    EXPECT_EQ(nu8diff_coins_undo(&r), NU8DIFF_STAGE_EXCEPTION);
+    EXPECT_STREQ(r.reason, "transaction and undo data inconsistent");
+    ASSERT_TRUE(nu8diff::SwapUndoForTesting(undo));
+    EXPECT_EQ(nu8diff_coins_apply(tx.data(), tx.size(), 7, &r), NU8DIFF_STAGE_INPUTS);
+    EXPECT_STREQ(r.reason, "bad-txns-BIP30");
+
+    ASSERT_EQ(nu8diff_coins_undo(&r), NU8DIFF_STAGE_OK) << r.reason;
+    EXPECT_EQ(r.undo_depth, 0u);
+    EXPECT_EQ(DecodeCoins(r.coins, r.coins_len), original);
 }
 
 TEST_F(NU8DiffAbi, CheckCoinbase) {
@@ -582,6 +713,35 @@ TEST_F(NU8DiffAbi, Policy) {
     ASSERT_GT(bigTx.size(), MAX_MEMPOOL_TX_SIZE);
     EXPECT_EQ(nu8diff_policy(bigTx.data(), bigTx.size(), 10, 0, &v), NU8DIFF_STAGE_POLICY);
     EXPECT_STREQ(v.reason, "tx-size");
+}
+
+TEST_F(NU8DiffAbi, PolicyV7Dust) {
+    const Heights h = Nu8Heights();
+    ASSERT_EQ(Init(NU8DIFF_NETWORK_REGTEST, &h), NU8DIFF_STAGE_OK);
+    auto spend = MixedV7Spend();
+    const CScript p2pkh = GetScriptForDestination(CKeyID(uint160(std::vector<unsigned char>(20, 0x11))));
+    const CAmount threshold = CTxOut::GetPqDustThreshold();
+    spend.outputs[0].scriptPubKey = p2pkh;
+    spend.outputs[1].value = threshold;
+    spend.Build();
+    Bytes tx = Serialize(spend.tx);
+    nu8diff_verdict v;
+    ASSERT_EQ(nu8diff_policy(tx.data(), tx.size(), 10, spend.fee, &v), NU8DIFF_STAGE_OK) << v.reason;
+    EXPECT_EQ(v.dust_outputs, 0u);
+
+    spend.outputs[1].value = threshold - 1;
+    spend.Build();
+    tx = Serialize(spend.tx);
+    EXPECT_EQ(nu8diff_policy(tx.data(), tx.size(), 10, spend.fee, &v), NU8DIFF_STAGE_POLICY);
+    EXPECT_STREQ(v.reason, "dust");
+    EXPECT_EQ(v.dust_outputs, 1u);
+
+    spend.outputs[0].value = 1;
+    spend.Build();
+    tx = Serialize(spend.tx);
+    EXPECT_EQ(nu8diff_policy(tx.data(), tx.size(), 10, spend.fee, &v), NU8DIFF_STAGE_POLICY);
+    EXPECT_STREQ(v.reason, "dust");
+    EXPECT_EQ(v.dust_outputs, 2u);
 }
 
 TEST_F(NU8DiffAbi, WalletBuild) {

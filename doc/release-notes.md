@@ -101,7 +101,7 @@ Wallet changes from NU8:
   addresses by default.
 - `z_shieldcoinbase` and other sends to a Sapling-only address fail, because
   ZIP 219 forbids new Sapling deposits. Pools that shield coinbase to Sapling
-  must switch to Orchard or Ironwood.
+  must switch to Ironwood using a Unified Address with an Orchard receiver.
 - **PQ addresses (ZIP 333, ZIP 316 Revision 2).** `z_getaddressforaccount`
   accepts the receiver type `"pq"`. It derives a post-quantum (PQ) transparent
   key and returns a Revision 2 Unified Address that holds its PQ receiver, and
@@ -126,12 +126,12 @@ Wallet changes from NU8:
   and Orchard receivers pays the Orchard receiver in Ironwood. Change from a PQ
   coinbase coin goes to the account's Ironwood address, and `z_shieldcoinbase`
   shields PQ coinbase into Ironwood. The wallet builds a v7 transaction only
-  when a send has a PQ input or output; every other send stays v5 or v6. `wallet.dat` counts the signatures of each PQ key and
-  refuses to sign past the ZIP 274 limit (2^21 regular, 2^28 high-volume). The
-  wallet refuses a PQ payment below 57 zatoshis and pays PQ change below 57
-  zatoshis to the fee. Every send, v5 and v6 included, is refused above 320,000
-  bytes or as a fourth chained unconfirmed transaction, because Zakura's
-  mempool would refuse it.
+  when a send has a PQ input or output. Every other send stays v5 or v6.
+  `wallet.dat` counts the signatures of each PQ key. The wallet refuses to sign
+  past the ZIP 274 limit (2^21 regular, 2^28 high-volume). The wallet refuses
+  a PQ payment below 57 zatoshis and adds PQ change below 57 zatoshis to the
+  fee. Zakura's mempool refuses transactions above 320,000 bytes or a fourth
+  chained unconfirmed transaction. The wallet applies both limits to all sends.
 - **A PQ wallet needs this release.** The first PQ key raises the wallet's
   minimum version to this release, so older releases, including v6.20.1, refuse
   to open the wallet (`DB_TOO_NEW`) instead of hiding its PQ funds. Back up
@@ -380,11 +380,11 @@ Ironwood notes). A payout with many recipients or many small input notes can
 reach different limits. From NU7, a block can contain at most 330 Ironwood
 actions. Check the returned operation result before retrying a batch.
 
-Ironwood transfers the wallet supports from NU6.3
--------------------------------------------------
+v6 Ironwood transfers from NU6.3
+--------------------------------
 
-From NU6.3, v1.3.5 and this release create Ironwood transactions for exactly
-three kinds of transfer:
+From NU6.3, the wallet supports three kinds of v6 Ironwood transfer. From NU8,
+it also supports the v7 transfers under “Wallet changes from NU8” above.
 
 - `z_shieldcoinbase` from mature transparent mining rewards into the pool,
   addressed to one of this wallet's Unified Addresses with an Orchard receiver.
@@ -394,17 +394,16 @@ three kinds of transfer:
 - `z_sendmany` from this wallet's Ironwood funds to transparent recipients,
   one or many per call.
 
-The wallet refuses any other transfer that would create an Orchard output or
-spend Ironwood funds, with zcashd's own error:
+For v6, the wallet refuses any other transfer that would pay an Orchard
+receiver or spend Ironwood funds and reports this error:
 
 ```
 This transfer to an Orchard receiver is unsupported from NU6.3. For Ironwood, use z_shieldcoinbase to shield rewards, z_sendmany from transparent funds to one of this wallet's Unified Addresses with transparent change, or z_sendmany to pay transparent recipients.
 ```
 
-In particular, paying a shielded or Unified Address outside this wallet from
-its Ironwood funds is refused this way. To move Ironwood funds out of the
-wallet, pay a transparent address. Spending Orchard notes received before NU6.3
-fails with "Historical Orchard notes cannot be spent from NU6.3."
+To send Ironwood funds to another wallet in a v6 transaction, pay a
+transparent address. The wallet refuses to spend Orchard notes received before
+NU6.3 with "Historical Orchard notes cannot be spent from NU6.3."
 
 A mainnet test on 2026-11-27 with a fresh v1.3.5 wallet mined every supported
 transfer above at 1,000 zatoshis per logical action.
