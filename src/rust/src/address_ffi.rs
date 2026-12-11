@@ -392,5 +392,7 @@ pub extern "C" fn zcash_address_encode_pq_lookup(
 
 #[no_mangle]
 pub extern "C" fn zcash_address_string_free(encoded: *mut c_char) {
-    let _ = unsafe { CString::from_raw(encoded) };
+    if !encoded.is_null() {
+        let _ = unsafe { CString::from_raw(encoded) };
+    }
 }

@@ -68,6 +68,8 @@ const char* ScriptErrorString(const ScriptError serror)
             return "NOPx reserved for soft-fork upgrades";
         case SCRIPT_ERR_PUBKEYTYPE:
             return "Public key is neither compressed or uncompressed";
+        case SCRIPT_ERR_CLEANSTACK:
+            return "Stack size must be exactly one after execution";
         case SCRIPT_ERR_PQ_COMMITMENT:
             return "PQ input script does not match the commitment of the spent coin";
         case SCRIPT_ERR_PQ_NO_BODY:

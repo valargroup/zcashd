@@ -8,7 +8,10 @@
 #include "chainparams.h"
 #include "consensus/funding.h"
 #include "consensus/params.h"
+#include "key_io.h"
 #include "main.h"
+#include "script/script.h"
+#include "script/standard.h"
 
 #include <map>
 #include <optional>
@@ -16,6 +19,14 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+extern bool ComputeLockboxDeltas(
+    const CChainParams& chainparams,
+    int nHeight,
+    CAmount blockSubsidy,
+    const char* corruptionHint,
+    CAmount& lockboxValue,
+    CAmount& fdldfValue);
 
 // Lane pools-1: the ZIP 237 numerator and bonus per network, the funding streams over the
 // reissuance bonus, and the ZIP 1018 FDLDF stream. Expected values come from Zakura's
@@ -271,4 +282,119 @@ TEST(NU8Lockbox, ParseNamesEitherLockbox) {
     EXPECT_FALSE(Consensus::Lockbox(0) == Consensus::Lockbox(1));
     EXPECT_TRUE(Consensus::Lockbox(0) < Consensus::Lockbox(1));
     EXPECT_TRUE(Consensus::Lockbox() == Consensus::Lockbox(Consensus::Lockbox::DEFERRED_POOL));
+}
+
+// AddZIP1018GrantsStreams boundary cases: A <= startHeight sends the entire range to
+// FS_FDLDF_H3 (omitting FS_FPF_ZCG_H3), and A == endHeight leaves FS_FPF_ZCG_H3 intact
+// (omitting FS_FDLDF_H3).
+TEST(NU8Lockbox, AddZIP1018GrantsStreamsBoundaryCases) {
+    const auto& keys = Params(CBaseChainParams::REGTEST);
+    const std::string addr = KeyIO(keys).EncodeDestination(CScriptID(CScript() << OP_TRUE));
+    const std::vector<std::string> addresses(64, addr);
+    const int startHeight = 10;
+    const int endHeight = 50;
+
+    for (int nu8Height : {startHeight - 5, startHeight}) {
+        Consensus::Params params = Nu7Regtest(1);
+        params.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight = nu8Height;
+        params.AddZIP1018GrantsStreams(keys, startHeight, endHeight, addresses);
+
+        EXPECT_FALSE(params.vFundingStreams[Consensus::FS_FPF_ZCG_H3].has_value()) << nu8Height;
+        const auto& fdldf = params.vFundingStreams[Consensus::FS_FDLDF_H3];
+        ASSERT_TRUE(fdldf.has_value()) << nu8Height;
+        EXPECT_EQ(fdldf->GetStartHeight(), startHeight) << nu8Height;
+        EXPECT_EQ(fdldf->GetEndHeight(), endHeight) << nu8Height;
+        for (const auto& recipient : fdldf->GetRecipients()) {
+            EXPECT_TRUE(
+                recipient == Consensus::FundingStreamRecipient(Consensus::Lockbox(Consensus::Lockbox::FDLDF_POOL)))
+                << nu8Height;
+        }
+    }
+
+    {
+        Consensus::Params params = Nu7Regtest(1);
+        params.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight = endHeight;
+        params.AddZIP1018GrantsStreams(keys, startHeight, endHeight, addresses);
+
+        EXPECT_FALSE(params.vFundingStreams[Consensus::FS_FDLDF_H3].has_value());
+        const auto& grants = params.vFundingStreams[Consensus::FS_FPF_ZCG_H3];
+        ASSERT_TRUE(grants.has_value());
+        EXPECT_EQ(grants->GetStartHeight(), startHeight);
+        EXPECT_EQ(grants->GetEndHeight(), endHeight);
+    }
+
+    // On Testnet with A == E (4,497,948), FDLDF is omitted and grants run to E.
+    const auto atEnd = CreateTestnetParamsWithNU8ForTesting(4497948);
+    EXPECT_EQ(atEnd->GetConsensus().HeightForHalving(3).value(), 4497948);
+    EXPECT_FALSE(atEnd->GetConsensus().vFundingStreams[Consensus::FS_FDLDF_H3].has_value());
+    ASSERT_TRUE(atEnd->GetConsensus().vFundingStreams[Consensus::FS_FPF_ZCG_H3].has_value());
+    EXPECT_EQ(atEnd->GetConsensus().vFundingStreams[Consensus::FS_FPF_ZCG_H3]->GetEndHeight(), 4497948);
+}
+
+// Two active regtest funding streams targeting the same lockbox ID with identical amounts
+// must sum rather than deduplicate in both GetV7CoinbaseIssuance and ComputeLockboxDeltas,
+// and an unknown lockbox ID must fail ComputeLockboxDeltas cleanly.
+TEST(NU8Lockbox, SameLockboxStreamsSumWithoutDeduplication) {
+    struct ScopedRegtestStreams {
+        std::vector<int> savedUpgrades;
+        std::vector<std::pair<Consensus::FundingStreamIndex, std::optional<Consensus::FundingStream>>> savedStreams;
+
+        ScopedRegtestStreams() {
+            SelectParams(CBaseChainParams::REGTEST);
+            const auto& consensus = Params().GetConsensus();
+            for (int i = Consensus::BASE_SPROUT; i < Consensus::MAX_NETWORK_UPGRADES; i++) {
+                savedUpgrades.push_back(consensus.vUpgrades[i].nActivationHeight);
+            }
+            for (int i = Consensus::UPGRADE_OVERWINTER; i <= Consensus::UPGRADE_NU8; i++) {
+                UpdateNetworkUpgradeParameters(Consensus::UpgradeIndex(i), 1);
+            }
+            for (auto idx : {Consensus::FS_DEFERRED, Consensus::FS_CCF_H3,
+                             Consensus::FS_FPF_ZCG_H3, Consensus::FS_FDLDF_H3}) {
+                savedStreams.emplace_back(idx, consensus.vFundingStreams[idx]);
+            }
+        }
+        ~ScopedRegtestStreams() {
+            for (const auto& [idx, fs] : savedStreams) {
+                UpdateFundingStreamParameters(idx, fs);
+            }
+            for (int i = Consensus::BASE_SPROUT + 1; i < Consensus::MAX_NETWORK_UPGRADES; i++) {
+                UpdateNetworkUpgradeParameters(Consensus::UpgradeIndex(i), savedUpgrades[i]);
+            }
+        }
+    } guard;
+
+    const auto& consensus = Params().GetConsensus();
+    auto makeStream = [&](const std::string& name) {
+        return Consensus::FundingStream::ParseFundingStream(
+            consensus, Params(), 1, 100, std::vector<std::string>(64, name), true);
+    };
+
+    // Both FS_DEFERRED and FS_CCF_H3 take 12%; both FS_FPF_ZCG_H3 and FS_FDLDF_H3 take 8%.
+    UpdateFundingStreamParameters(Consensus::FS_DEFERRED, makeStream("DEFERRED_POOL"));
+    UpdateFundingStreamParameters(Consensus::FS_CCF_H3, makeStream("DEFERRED_POOL"));
+    UpdateFundingStreamParameters(Consensus::FS_FPF_ZCG_H3, makeStream("FDLDF_POOL"));
+    UpdateFundingStreamParameters(Consensus::FS_FDLDF_H3, makeStream("FDLDF_POOL"));
+
+    const int height = 10;
+    const CAmount subsidy = 100000000;
+    const CAmount expectedDeferred = 2 * (subsidy * 12 / 100);
+    const CAmount expectedFdldf = 2 * (subsidy * 8 / 100);
+
+    const auto issuance = GetV7CoinbaseIssuance(consensus, height, subsidy, 0);
+    EXPECT_EQ(issuance.lockboxDeposits,
+              (std::vector<std::pair<uint32_t, CAmount>>{{0, expectedDeferred}, {1, expectedFdldf}}));
+    EXPECT_EQ(issuance.CoinbaseDelta(), subsidy - expectedDeferred - expectedFdldf);
+
+    CAmount lockboxValue = -1;
+    CAmount fdldfValue = -1;
+    ASSERT_TRUE(ComputeLockboxDeltas(Params(), height, subsidy, "", lockboxValue, fdldfValue));
+    EXPECT_EQ(lockboxValue, expectedDeferred);
+    EXPECT_EQ(fdldfValue, expectedFdldf);
+
+    // An unknown lockbox ID must fail cleanly rather than falling through to DEFERRED_POOL.
+    const auto unknownStream = Consensus::FundingStream::ValidateFundingStream(
+        consensus, 1, 100, std::vector<Consensus::FundingStreamRecipient>(64, Consensus::Lockbox(2)));
+    ASSERT_TRUE(std::holds_alternative<Consensus::FundingStream>(unknownStream));
+    UpdateFundingStreamParameters(Consensus::FS_DEFERRED, std::get<Consensus::FundingStream>(unknownStream));
+    EXPECT_FALSE(ComputeLockboxDeltas(Params(), height, subsidy, "", lockboxValue, fdldfValue));
 }

@@ -38,6 +38,7 @@ use zcash_protocol::{
     memo::MemoBytes,
     value::Zatoshis,
 };
+use zeroize::Zeroizing;
 
 use crate::{
     bridge::ffi::OrchardSpendInfoPtr, builder_ffi::OrchardSpendInfo, de_ct,
@@ -77,7 +78,8 @@ fn network_type(network: &str) -> Result<NetworkType, String> {
     }
 }
 
-/// Starts a v7 transaction for the block at `target_height`, the next block.
+/// Starts a v7 transaction for the block at `target_height`, the next block, with
+/// `expiry_height`.
 ///
 /// An empty anchor leaves out the pool's builder. Common signs with the sighash variant
 /// of the branch at `target_height`, so the wallet never signs for an upgrade that is
@@ -85,6 +87,7 @@ fn network_type(network: &str) -> Result<NetworkType, String> {
 pub(crate) fn new_v7_wallet_builder(
     network: &Network,
     target_height: u32,
+    expiry_height: u32,
     sapling_anchor: &[u8],
     ironwood_anchor: &[u8],
 ) -> Result<Box<V7Builder>, String> {
@@ -111,7 +114,8 @@ pub(crate) fn new_v7_wallet_builder(
                 orchard_padding: BundlePadding::DEFAULT,
                 ironwood_padding: BundlePadding::DEFAULT,
             },
-        );
+        )
+        .with_expiry_height(BlockHeight::from_u32(expiry_height));
         Ok::<_, String>(Box::new(V7Builder {
             builder,
             legacy_keys: TransparentSigningSet::new(),
@@ -121,9 +125,9 @@ pub(crate) fn new_v7_wallet_builder(
     })
 }
 
-/// The serialized size of the input that spends a single-key coin under `scheme`, as
-/// ZIP 317 counts it: the previous output, the sequence number, the `sighashInfo` and the
-/// `scriptSig` (ZIP 273 "Fees"; Zakura `zip317.rs`). 7,903 bytes for Bonsai.
+/// The `scriptSig` length in bytes of an input that spends a single-key coin under `scheme`
+/// (ZIP 273 "Fees"; 7,858 bytes for Bonsai). C++ adds `PQ_INPUT_FIXED_SIZE` and the
+/// `CompactSize` length prefix to obtain the full ZIP 317 input size (7,903 bytes).
 pub(crate) fn pq_single_key_script_size(scheme: u8) -> Result<u64, String> {
     guard_result("wallet_v7::pq_single_key_script_size", || {
         let parameters = parameters(scheme)?;
@@ -167,10 +171,12 @@ impl V7Builder {
         script_pubkey: &[u8],
     ) -> Result<(), String> {
         guard_result("wallet_v7::Builder::add_legacy_input", || {
-            let secret: [u8; 32] = secret_key
-                .try_into()
-                .map_err(|_| "a secp256k1 secret key has 32 bytes".to_string())?;
-            let secret = secp256k1::SecretKey::from_secret_bytes(secret)
+            let secret: Zeroizing<[u8; 32]> = Zeroizing::new(
+                secret_key
+                    .try_into()
+                    .map_err(|_| "a secp256k1 secret key has 32 bytes".to_string())?,
+            );
+            let secret = secp256k1::SecretKey::from_secret_bytes(*secret)
                 .map_err(|e| format!("invalid secp256k1 secret key: {e}"))?;
             let public_key = self.legacy_keys.add_key(secret);
             let coin = TxOut::new(
@@ -279,10 +285,12 @@ impl V7Builder {
         // and gives up its ownership.
         let spend_info = unsafe { Box::from_raw(spend_info as *mut OrchardSpendInfo) };
         guard_result("wallet_v7::Builder::add_ironwood_spend", move || {
-            let bytes: [u8; 32] = spending_key
-                .try_into()
-                .map_err(|_| "an Orchard spending key has 32 bytes".to_string())?;
-            let sk = Option::from(orchard::keys::SpendingKey::from_bytes(bytes))
+            let bytes: Zeroizing<[u8; 32]> = Zeroizing::new(
+                spending_key
+                    .try_into()
+                    .map_err(|_| "an Orchard spending key has 32 bytes".to_string())?,
+            );
+            let sk = Option::from(orchard::keys::SpendingKey::from_bytes(*bytes))
                 .ok_or_else(|| "invalid Orchard spending key".to_string())?;
             let (fvk, note, merkle_path) = spend_info.into_parts();
             self.builder
@@ -507,7 +515,7 @@ mod tests {
     /// script is 7,858 bytes and the input 7,903, so ZIP 317 counts 53 actions.
     #[test]
     fn pq_coin_to_p2pkh_verifies() {
-        let mut b = new_v7_wallet_builder(&regtest(), 10, &[], &[]).unwrap();
+        let mut b = new_v7_wallet_builder(&regtest(), 10, 130, &[], &[]).unwrap();
         add_pq(&mut b, 0, 3, 100_000);
         b.add_legacy_output(0, [9; 20], 20_000).unwrap();
         b.add_pq_output(1, commitment(0), 27_000).unwrap();
@@ -517,6 +525,7 @@ mod tests {
         assert_eq!(parts.inputs().len(), 1);
         assert_eq!(parts.inputs()[0].sequence(), u32::MAX);
         assert_eq!(tx.lock_time(), 0);
+        assert_eq!(tx.expiry_height(), BlockHeight::from_u32(130));
         assert_eq!(parts.outputs()[0].commitment(), &commitment(0));
         assert_eq!(pq_single_key_script_size(1).unwrap(), 7_858);
     }
@@ -528,7 +537,7 @@ mod tests {
         let (secret, coin) = legacy_key();
         let txid = [0x42; 32];
 
-        let mut b = new_v7_wallet_builder(&regtest(), 10, &[], &[]).unwrap();
+        let mut b = new_v7_wallet_builder(&regtest(), 10, 130, &[], &[]).unwrap();
         b.add_legacy_input(&secret, txid, 0, 200_000, &coin.script_pubkey().0 .0)
             .unwrap();
         b.add_pq_output(1, commitment(5), 150_000).unwrap();
@@ -537,7 +546,7 @@ mod tests {
         let tx = check(&bytes, std::slice::from_ref(&coin), &[]);
         assert_eq!(tx.pq_parts().unwrap().outputs().len(), 1);
 
-        let mut b = new_v7_wallet_builder(&regtest(), 10, &[], &[]).unwrap();
+        let mut b = new_v7_wallet_builder(&regtest(), 10, 130, &[], &[]).unwrap();
         b.add_legacy_input(&secret, txid, 0, 200_000, &coin.script_pubkey().0 .0)
             .unwrap();
         add_pq(&mut b, 0, 1, 100_000);
@@ -549,7 +558,7 @@ mod tests {
     /// case-192: four PQ coins of two keys merge into one PQ output.
     #[test]
     fn many_pq_inputs_verify() {
-        let mut b = new_v7_wallet_builder(&regtest(), 10, &[], &[]).unwrap();
+        let mut b = new_v7_wallet_builder(&regtest(), 10, 130, &[], &[]).unwrap();
         let mut spent = vec![];
         for i in 0..4 {
             add_pq(&mut b, i % 2, i, 10_000 + u64::from(i));
@@ -565,7 +574,7 @@ mod tests {
     /// transaction whose inputs do not pay exactly the outputs and the fee.
     #[test]
     fn refusals() {
-        let mut b = new_v7_wallet_builder(&regtest(), 10, &[], &[]).unwrap();
+        let mut b = new_v7_wallet_builder(&regtest(), 10, 130, &[], &[]).unwrap();
         assert!(b
             .add_pq_input(
                 "regtest",
@@ -591,12 +600,12 @@ mod tests {
     #[test]
     fn refuses_before_nu8() {
         let net = regtest_nu8_at(20);
-        let mut b = new_v7_wallet_builder(&net, 19, &[], &[]).unwrap();
+        let mut b = new_v7_wallet_builder(&net, 19, 139, &[], &[]).unwrap();
         add_pq(&mut b, 0, 0, 100_000);
         b.add_legacy_output(0, [3; 20], 47_000).unwrap();
         assert!(build_v7_wallet_tx(b, 53_000, &[]).is_err());
 
-        let mut b = new_v7_wallet_builder(&net, 20, &[], &[]).unwrap();
+        let mut b = new_v7_wallet_builder(&net, 20, 140, &[], &[]).unwrap();
         add_pq(&mut b, 0, 0, 100_000);
         b.add_legacy_output(0, [3; 20], 47_000).unwrap();
         let bytes = build_v7_wallet_tx(b, 53_000, &[]).unwrap();
@@ -604,11 +613,22 @@ mod tests {
         assert_eq!(tx.consensus_branch_id(), BranchId::Nu8);
     }
 
+    /// The builder honours the explicit expiry height passed from C++.
+    #[test]
+    fn respects_expiry_height() {
+        let mut b = new_v7_wallet_builder(&regtest(), 10, 42, &[], &[]).unwrap();
+        add_pq(&mut b, 0, 0, 100_000);
+        b.add_legacy_output(0, [3; 20], 47_000).unwrap();
+        let bytes = build_v7_wallet_tx(b, 53_000, &[5; 32]).unwrap();
+        let tx = check(&bytes, &[], &[pq_coin(0, 100_000)]);
+        assert_eq!(tx.expiry_height(), BlockHeight::from_u32(42));
+    }
+
     /// One RNG seed gives one transaction, for the fuzz entry point.
     #[test]
     fn seeded_builds_repeat() {
         let one = || {
-            let mut b = new_v7_wallet_builder(&regtest(), 10, &[], &[]).unwrap();
+            let mut b = new_v7_wallet_builder(&regtest(), 10, 130, &[], &[]).unwrap();
             add_pq(&mut b, 0, 0, 100_000);
             b.add_legacy_output(0, [3; 20], 47_000).unwrap();
             build_v7_wallet_tx(b, 53_000, &[5; 32]).unwrap()

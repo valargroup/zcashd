@@ -36,9 +36,9 @@
 struct COrphanTx {
     CTransaction tx;
     NodeId fromPeer;
+    int64_t nTimeExpire;
 };
-extern std::map<uint256, COrphanTx> mapOrphanTransactions;
-extern void EraseOrphansFor(NodeId peer);
+extern std::map<uint256, COrphanTx> mapOrphanTransactions GUARDED_BY(cs_main);
 
 namespace {
 
@@ -144,11 +144,27 @@ int Misbehavior(const CNode& node)
     return stats.nMisbehavior;
 }
 
+bool HasOrphanTx(const uint256& hash)
+{
+    LOCK(cs_main);
+    return mapOrphanTransactions.count(hash) == 1;
+}
+
+/** Runs SendMessages for `node` under cs_sendProcessing, matching ThreadMessageHandler. */
+bool Send(CNode& node)
+{
+    LOCK(node.cs_sendProcessing);
+    return SendMessages(Params().GetConsensus(), &node);
+}
+
 /** Processes the queued messages from `node`, then runs SendMessages for it. */
 void Process(CNode& node)
 {
-    ProcessMessages(Params(), &node);
-    SendMessages(Params().GetConsensus(), &node);
+    {
+        LOCK(node.cs_vRecvMsg);
+        ProcessMessages(Params(), &node);
+    }
+    Send(node);
 }
 
 /** A transaction that spends a coin nobody has, so the mempool keeps it as an orphan. */
@@ -223,32 +239,6 @@ struct ActivationGuard {
     void Set(int height) { UpdateNetworkUpgradeParameters(idx, height); }
 };
 
-#ifdef ENABLE_MINING
-/** The next block after the tip, with time `nTime` if given, solved but not processed. */
-CBlock NextBlock(std::optional<uint32_t> nTime = std::nullopt)
-{
-    boost::shared_ptr<CReserveScript> script(new CReserveScript());
-    script->reserveScript = CScript() << OP_TRUE;
-    std::unique_ptr<CBlockTemplate> tmpl(BlockAssembler(Params()).CreateNewBlock(script));
-    unsigned int extraNonce = 0;
-    IncrementExtraNonce(tmpl.get(), chainActive.Tip(), extraNonce, Params().GetConsensus());
-    if (nTime.has_value()) {
-        tmpl->block.nTime = nTime.value();
-    }
-    Nu8ChainSetup::Solve(tmpl->block);
-    return tmpl->block;
-}
-
-/** Sends `block` from `peer` in a `block` message, followed by `extra` zero bytes. */
-void SendBlock(CNode& peer, const CBlock& block, size_t extra = 0)
-{
-    CDataStream payload(SER_NETWORK, PROTOCOL_VERSION);
-    payload << block;
-    payload.insert(payload.end(), extra, 0);
-    ReceiveRawMessage(peer, "block", payload);
-    Process(peer);
-}
-
 /** Fixes the clock at the current time until it goes out of scope. */
 struct MockTimeGuard {
     MockTimeGuard()
@@ -300,6 +290,31 @@ std::vector<uint256> RequestedBlocks(CNode& node)
     return blocks;
 }
 
+/** A `getheaders` message queued to send. */
+struct GetHeadersMsg {
+    CBlockLocator locator;
+    uint256 hashStop;
+};
+
+/** The `getheaders` messages queued to send to `node`, in send order. */
+std::vector<GetHeadersMsg> SentGetHeaders(CNode& node)
+{
+    std::vector<GetHeadersMsg> msgs;
+    LOCK(node.cs_vSend);
+    for (const CSerializeData& msg : node.vSendMsg) {
+        CDataStream ss(msg, SER_NETWORK, PROTOCOL_VERSION);
+        CMessageHeader hdr(Params().MessageStart());
+        ss >> hdr;
+        if (hdr.GetCommand() != "getheaders") {
+            continue;
+        }
+        GetHeadersMsg req;
+        ss >> req.locator >> req.hashStop;
+        msgs.push_back(std::move(req));
+    }
+    return msgs;
+}
+
 /** How a liveness timeout left a peer: whether it was disconnected, and the requests sent. */
 struct TimeoutOutcome {
     bool disconnected;
@@ -315,13 +330,52 @@ TimeoutOutcome HeadersTimeout(const std::string& dest)
 {
     MockTimeGuard clock;
     auto peer = MakePeer(0xa0b0c001, dest);
-    BOOST_REQUIRE(SendMessages(Params().GetConsensus(), peer.get()));
+    BOOST_REQUIRE(Send(*peer));
     BOOST_REQUIRE_EQUAL(CountOutbound(*peer, "getheaders"), 1u);
     for (int i = 0; i <= MAX_HEADERS_SYNC_RETRIES && !peer->fDisconnect; i++) {
         clock.Advance(HEADERS_RESPONSE_TIMEOUT + 1);
-        SendMessages(Params().GetConsensus(), peer.get());
+        Send(*peer);
     }
     return {peer->fDisconnect, CountOutbound(*peer, "getheaders"), RequestedBlocks(*peer)};
+}
+
+#ifdef ENABLE_MINING
+/** The next block after the tip, with time `nTime` if given, solved but not processed. */
+CBlock NextBlock(std::optional<uint32_t> nTime = std::nullopt)
+{
+    boost::shared_ptr<CReserveScript> script(new CReserveScript());
+    script->reserveScript = CScript() << OP_TRUE;
+    std::unique_ptr<CBlockTemplate> tmpl(BlockAssembler(Params()).CreateNewBlock(script));
+    unsigned int extraNonce = 0;
+    IncrementExtraNonce(tmpl.get(), chainActive.Tip(), extraNonce, Params().GetConsensus());
+    if (nTime.has_value()) {
+        tmpl->block.nTime = nTime.value();
+    }
+    Nu8ChainSetup::Solve(tmpl->block);
+    return tmpl->block;
+}
+
+/** Sends `block` from `peer` in a `block` message, followed by `extra` zero bytes. */
+void SendBlock(CNode& peer, const CBlock& block, size_t extra = 0)
+{
+    CDataStream payload(SER_NETWORK, PROTOCOL_VERSION);
+    payload << block;
+    payload.insert(payload.end(), extra, 0);
+    ReceiveRawMessage(peer, "block", payload);
+    Process(peer);
+}
+
+/** Sends the headers of `blocks` from `peer` in a `headers` message. */
+void SendHeaders(CNode& peer, const std::vector<CBlock>& blocks)
+{
+    CDataStream payload(SER_NETWORK, PROTOCOL_VERSION);
+    WriteCompactSize(payload, blocks.size());
+    for (const CBlock& block : blocks) {
+        payload << block.GetBlockHeader();
+        WriteCompactSize(payload, 0);
+    }
+    ReceiveRawMessage(peer, "headers", payload);
+    Process(peer);
 }
 
 /**
@@ -338,14 +392,7 @@ TimeoutOutcome BlockTimeout(const std::string& dest, bool stall)
     second.nTime = first.nTime + 1;
     Nu8ChainSetup::Solve(second);
     auto peer = MakePeer(0xa0b0c001, dest);
-    CDataStream payload(SER_NETWORK, PROTOCOL_VERSION);
-    WriteCompactSize(payload, 2);
-    for (const CBlock* block : {&first, static_cast<const CBlock*>(&second)}) {
-        payload << block->GetBlockHeader();
-        WriteCompactSize(payload, 0);
-    }
-    ReceiveRawMessage(*peer, "headers", payload);
-    Process(*peer);
+    SendHeaders(*peer, {first, second});
     BOOST_REQUIRE(RequestedBlocks(*peer) == std::vector<uint256>({first.GetHash(), second.GetHash()}));
 
     if (stall) {
@@ -355,9 +402,10 @@ TimeoutOutcome BlockTimeout(const std::string& dest, bool stall)
         // spacings, and the second block more.
         clock.Advance(2 * Params().GetConsensus().PoWTargetSpacing(1) + 1);
     }
-    SendMessages(Params().GetConsensus(), peer.get());
-    // The re-request restarts the timers, so the next round sends nothing new.
-    SendMessages(Params().GetConsensus(), peer.get());
+    Send(*peer);
+    // The re-request rotates `first` to the back with a fresh timeout and clears stalling,
+    // while `second` has not timed out yet, so the next round sends nothing new.
+    Send(*peer);
     return {peer->fDisconnect, CountOutbound(*peer, "getheaders"), RequestedBlocks(*peer)};
 }
 
@@ -562,6 +610,105 @@ BOOST_AUTO_TEST_CASE(advertises_no_zakura_only_service_bits)
     const uint64_t zakuraOnly = (uint64_t(1) << 24) | (uint64_t(1) << 25) | (uint64_t(1) << 26);
     BOOST_CHECK_EQUAL(nLocalServices & zakuraOnly, 0u);
     BOOST_CHECK(nLocalServices & NODE_NETWORK);
+
+    auto sidecar = MakePeer(0xa0b0c001, SIDECAR, 0);
+    sidecar->PushVersion();
+    bool sawVersion = false;
+    {
+        LOCK(sidecar->cs_vSend);
+        for (const CSerializeData& msg : sidecar->vSendMsg) {
+            CDataStream ss(msg, SER_NETWORK, INIT_PROTO_VERSION);
+            CMessageHeader hdr(Params().MessageStart());
+            ss >> hdr;
+            if (hdr.GetCommand() != "version") {
+                continue;
+            }
+            int32_t wireVersion = 0;
+            uint64_t wireServices = 0;
+            int64_t wireTime = 0;
+            CAddress wireAddrYou;
+            CAddress wireAddrMe;
+            ss >> wireVersion >> wireServices >> wireTime >> wireAddrYou >> wireAddrMe;
+            BOOST_CHECK_EQUAL(wireVersion, PROTOCOL_VERSION);
+            BOOST_CHECK_EQUAL(wireServices & zakuraOnly, 0u);
+            BOOST_CHECK(wireServices & NODE_NETWORK);
+            BOOST_CHECK_EQUAL(wireAddrMe.nServices & zakuraOnly, 0u);
+            sawVersion = true;
+        }
+    }
+    BOOST_CHECK(sawVersion);
+}
+
+BOOST_AUTO_TEST_CASE(old_sidecar_skips_wtx_inv_relay)
+{
+    // Because EpochFloorDisconnects keeps the sidecar peer connected even below
+    // CINV_WTX_VERSION, SendMessages must skip MSG_WTX inventory for it instead of
+    // aborting on assert(pto->nVersion >= CINV_WTX_VERSION) or throwing on serialization.
+    ActivationGuard nu8(Consensus::UPGRADE_NU8, Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
+    struct MempoolGuard {
+        ~MempoolGuard()
+        {
+            LOCK(cs_main);
+            mempool.clear();
+        }
+    } clearMempool;
+
+    const uint32_t branchId = NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId;
+    CMutableTransaction mtx;
+    mtx.fOverwintered = true;
+    mtx.nVersion = ZIP225_TX_VERSION;
+    mtx.nVersionGroupId = ZIP225_VERSION_GROUP_ID;
+    mtx.nConsensusBranchId = branchId;
+    mtx.nExpiryHeight = 0;
+    mtx.vin.resize(1);
+    mtx.vin[0].prevout = COutPoint(GetRandHash(), 0);
+    mtx.vin[0].scriptSig = CScript() << OP_1;
+    mtx.vout.resize(1);
+    mtx.vout[0].nValue = 1000;
+    mtx.vout[0].scriptPubKey = CScript() << OP_1;
+    const uint256 txid = mtx.GetHash();
+    {
+        LOCK(cs_main);
+        TestMemPoolEntryHelper entry;
+        mempool.addUnchecked(
+            txid,
+            entry.Fee(10000).Time(GetTime()).BranchId(branchId).FromTx(mtx));
+    }
+
+    auto oldSidecar = MakePeer(0xa0b0c001, SIDECAR, 0);
+    auto capableRelay = MakePeer(0xa0b0c002, SIDECAR, 0);
+    auto capableMempool = MakePeer(0xa0b0c003, SIDECAR, 0);
+    SendVersion(*oldSidecar, CINV_WTX_VERSION - 1);
+    SendVersion(*capableRelay, CINV_WTX_VERSION);
+    SendVersion(*capableMempool, CINV_WTX_VERSION);
+    BOOST_REQUIRE_EQUAL(oldSidecar->nVersion, CINV_WTX_VERSION - 1);
+    BOOST_REQUIRE(!oldSidecar->fDisconnect);
+    BOOST_REQUIRE(!capableRelay->fDisconnect);
+    BOOST_REQUIRE(!capableMempool->fDisconnect);
+
+    // Tx inv relay path.
+    for (CNode* peer : {oldSidecar.get(), capableRelay.get()}) {
+        {
+            LOCK(peer->cs_inventory);
+            peer->setInventoryTxToSend.insert(txid);
+        }
+        BOOST_CHECK_NO_THROW(Send(*peer));
+    }
+    BOOST_CHECK(!oldSidecar->fDisconnect);
+    BOOST_CHECK_EQUAL(CountOutbound(*oldSidecar, "inv"), 0u);
+    BOOST_CHECK(!capableRelay->fDisconnect);
+    BOOST_CHECK_EQUAL(CountOutbound(*capableRelay, "inv"), 1u);
+
+    // BIP35 mempool response path.
+    for (CNode* peer : {oldSidecar.get(), capableMempool.get()}) {
+        CDataStream empty(SER_NETWORK, PROTOCOL_VERSION);
+        ReceiveRawMessage(*peer, "mempool", empty);
+        BOOST_CHECK_NO_THROW(Process(*peer));
+    }
+    BOOST_CHECK(!oldSidecar->fDisconnect);
+    BOOST_CHECK_EQUAL(CountOutbound(*oldSidecar, "inv"), 0u);
+    BOOST_CHECK(!capableMempool->fDisconnect);
+    BOOST_CHECK_EQUAL(CountOutbound(*capableMempool, "inv"), 1u);
 }
 
 BOOST_AUTO_TEST_CASE(sidecar_keeps_its_treatment_whatever_zakura_advertises)
@@ -624,7 +771,7 @@ BOOST_AUTO_TEST_CASE(trailing_bytes_after_tx_and_block)
         payload.insert(payload.end(), extra, 0);
         ReceiveRawMessage(*sidecar, "tx", payload);
         Process(*sidecar);
-        BOOST_CHECK(mapOrphanTransactions.count(tx.GetHash()) == 1);
+        BOOST_CHECK(HasOrphanTx(tx.GetHash()));
     }
 #ifdef ENABLE_MINING
     // The same for a `block` message: the block connects.
@@ -637,10 +784,8 @@ BOOST_AUTO_TEST_CASE(trailing_bytes_after_tx_and_block)
     BOOST_CHECK(Rejects(*sidecar).empty());
     BOOST_CHECK_EQUAL(Misbehavior(*sidecar), 0);
     BOOST_CHECK(!sidecar->fDisconnect);
-    EraseOrphansFor(sidecar->GetId());
 }
 
-#ifdef ENABLE_MINING
 BOOST_AUTO_TEST_CASE(sidecar_survives_headers_timeout)
 {
     // The sidecar peer that never answers getheaders stays connected. zcashd-compat keeps
@@ -650,25 +795,174 @@ BOOST_AUTO_TEST_CASE(sidecar_survives_headers_timeout)
     BOOST_CHECK_EQUAL(outcome.getheaders, size_t(MAX_HEADERS_SYNC_RETRIES + 2));
 }
 
+#ifdef ENABLE_MINING
+BOOST_AUTO_TEST_CASE(sidecar_recovers_inv_getheaders_timeout)
+{
+    // An inv-triggered getheaders uses a locator at pindexBestHeader and a non-null
+    // hashStop. If the sidecar omits an empty headers reply (e.g. Zakura at tip or after a
+    // reorg), after MAX_HEADERS_SYNC_RETRIES the sidecar stays connected and resets
+    // pendingGetHeaders/fDeferredGetHeaders to a fresh locator from pindexBestHeader->pprev
+    // with a null hashStop.
+    MockTimeGuard clock;
+    CBlock b1 = NextBlock();
+    {
+        CValidationState state;
+        BOOST_REQUIRE(ProcessNewBlock(state, Params(), NULL, &b1, true, NULL));
+    }
+    CBlock b2 = NextBlock();
+    {
+        CValidationState state;
+        BOOST_REQUIRE(ProcessNewBlock(state, Params(), NULL, &b2, true, NULL));
+    }
+    BOOST_REQUIRE_EQUAL(chainActive.Height(), 2);
+
+    auto sidecar = MakePeer(0xa0b0c001, SIDECAR);
+    BOOST_REQUIRE(Send(*sidecar));
+    BOOST_REQUIRE_EQUAL(SentGetHeaders(*sidecar).size(), 1u);
+    // Answer the initial getheaders (locator starts at b1) with header b2 so
+    // pendingGetHeaders clears.
+    SendHeaders(*sidecar, {b2});
+    BOOST_REQUIRE_EQUAL(SentGetHeaders(*sidecar).size(), 1u);
+
+    // An inv for an unknown block triggers getheaders at pindexBestHeader (b2) with a
+    // non-null hashStop.
+    const uint256 unknown1 = GetRandHash();
+    {
+        CDataStream payload(SER_NETWORK, PROTOCOL_VERSION);
+        payload << std::vector<CInv>{CInv(MSG_BLOCK, unknown1)};
+        ReceiveRawMessage(*sidecar, "inv", payload);
+        Process(*sidecar);
+    }
+    auto msgs = SentGetHeaders(*sidecar);
+    BOOST_REQUIRE_EQUAL(msgs.size(), 2u);
+    BOOST_REQUIRE(!msgs.back().locator.vHave.empty());
+    BOOST_CHECK(msgs.back().locator.vHave.front() == b2.GetHash());
+    BOOST_CHECK(msgs.back().hashStop == unknown1);
+
+    // A second inv while pending sets fDeferredGetHeaders.
+    {
+        CDataStream payload(SER_NETWORK, PROTOCOL_VERSION);
+        payload << std::vector<CInv>{CInv(MSG_BLOCK, GetRandHash())};
+        ReceiveRawMessage(*sidecar, "inv", payload);
+        Process(*sidecar);
+    }
+    BOOST_REQUIRE_EQUAL(SentGetHeaders(*sidecar).size(), 2u);
+
+    // Retries 1..MAX_HEADERS_SYNC_RETRIES resend the original inv-triggered request.
+    for (int i = 0; i < MAX_HEADERS_SYNC_RETRIES; i++) {
+        clock.Advance(HEADERS_RESPONSE_TIMEOUT + 1);
+        Send(*sidecar);
+        BOOST_CHECK(!sidecar->fDisconnect);
+        msgs = SentGetHeaders(*sidecar);
+        BOOST_REQUIRE_EQUAL(msgs.size(), size_t(3 + i));
+        BOOST_REQUIRE(!msgs.back().locator.vHave.empty());
+        BOOST_CHECK(msgs.back().locator.vHave.front() == b2.GetHash());
+        BOOST_CHECK(msgs.back().hashStop == unknown1);
+    }
+
+    // Past MAX_HEADERS_SYNC_RETRIES, the sidecar recovers in place: fresh locator from
+    // pindexBestHeader->pprev (b1) and null hashStop.
+    clock.Advance(HEADERS_RESPONSE_TIMEOUT + 1);
+    Send(*sidecar);
+    BOOST_CHECK(!sidecar->fDisconnect);
+    msgs = SentGetHeaders(*sidecar);
+    BOOST_REQUIRE_EQUAL(msgs.size(), size_t(3 + MAX_HEADERS_SYNC_RETRIES));
+    BOOST_REQUIRE(!msgs.back().locator.vHave.empty());
+    BOOST_CHECK(msgs.back().locator.vHave.front() == b1.GetHash());
+    BOOST_CHECK(msgs.back().hashStop.IsNull());
+
+    // Answering the restarted getheaders with b2 clears pendingGetHeaders cleanly without
+    // triggering a stale deferred getheaders.
+    const size_t totalBeforeReply = msgs.size();
+    SendHeaders(*sidecar, {b2});
+    BOOST_CHECK_EQUAL(SentGetHeaders(*sidecar).size(), totalBeforeReply);
+    clock.Advance(HEADERS_RESPONSE_TIMEOUT + 1);
+    Send(*sidecar);
+    BOOST_CHECK_EQUAL(SentGetHeaders(*sidecar).size(), totalBeforeReply);
+}
+
 BOOST_AUTO_TEST_CASE(sidecar_survives_block_download_timeout)
 {
-    // After the block download timeout the sidecar peer stays connected, and zcashd-compat
-    // requests the oldest block in flight from it again. It does not re-request the newer
-    // block, which would queue a duplicate behind the one it waits for.
+    // After the block download timeout the sidecar peer stays connected, evicts the oldest
+    // block in flight, and immediately re-requests it via FindNextBlocksToDownload (moving it
+    // to the back of vBlocksInFlight) without re-requesting the newer block.
     const auto outcome = BlockTimeout(SIDECAR, false);
     BOOST_CHECK(!outcome.disconnected);
     BOOST_REQUIRE_EQUAL(outcome.blocks.size(), 3u);
     BOOST_CHECK(outcome.blocks[2] == outcome.blocks[0]);
 }
 
+BOOST_AUTO_TEST_CASE(sidecar_evicts_orphaned_block_in_flight)
+{
+    // An orphaned fork block that is never delivered is evicted on timeout rather than
+    // pinned at vBlocksInFlight.front() forever: its in-flight slot is reclaimed and newer
+    // active-chain blocks queued behind it are not head-of-line stalled.
+    MockTimeGuard clock;
+    const int64_t spacing = Params().GetConsensus().PoWTargetSpacing(1);
+    const CBlock a1 = NextBlock();
+    const CBlock b1 = NextBlock(a1.nTime + 1);
+    BOOST_REQUIRE(a1.GetHash() != b1.GetHash());
+
+    auto sidecar = MakePeer(0xa0b0c001, SIDECAR);
+    // Sidecar announces fork header A1 and never delivers block A1.
+    SendHeaders(*sidecar, {a1});
+    BOOST_REQUIRE(RequestedBlocks(*sidecar) == std::vector<uint256>({a1.GetHash()}));
+
+    // A longer chain B1 -> B2 arrives and connects.
+    SendHeaders(*sidecar, {b1});
+    SendBlock(*sidecar, b1);
+    BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == b1.GetHash());
+    const CBlock b2 = NextBlock();
+    SendHeaders(*sidecar, {b2});
+    SendBlock(*sidecar, b2);
+    BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == b2.GetHash());
+
+    // Sidecar announces active-chain header B3 (height 3) and drops the block.
+    const CBlock b3 = NextBlock();
+    SendHeaders(*sidecar, {b3});
+    const std::vector<uint256> expectedBeforeTimeout{
+        a1.GetHash(), b1.GetHash(), b2.GetHash(), b3.GetHash()};
+    BOOST_REQUIRE(RequestedBlocks(*sidecar) == expectedBeforeTimeout);
+    CNodeStateStats stats;
+    BOOST_REQUIRE(GetNodeStateStats(sidecar->GetId(), stats));
+    BOOST_REQUIRE(stats.vHeightInFlight == std::vector<int>({1, 3}));
+
+    // After A1's timeout passes, A1 is evicted and not re-requested; its slot is reclaimed.
+    clock.Advance(2 * spacing + 1);
+    Send(*sidecar);
+    BOOST_CHECK(!sidecar->fDisconnect);
+    BOOST_CHECK(RequestedBlocks(*sidecar) == expectedBeforeTimeout);
+    stats = CNodeStateStats{};
+    BOOST_REQUIRE(GetNodeStateStats(sidecar->GetId(), stats));
+    BOOST_CHECK(stats.vHeightInFlight == std::vector<int>({3}));
+
+    // After B3's timeout passes, B3 (now at the front) is re-requested rather than starved
+    // behind A1.
+    clock.Advance(spacing);
+    Send(*sidecar);
+    BOOST_CHECK(!sidecar->fDisconnect);
+    std::vector<uint256> expectedAfterB3Timeout = expectedBeforeTimeout;
+    expectedAfterB3Timeout.push_back(b3.GetHash());
+    BOOST_CHECK(RequestedBlocks(*sidecar) == expectedAfterB3Timeout);
+}
+
 BOOST_AUTO_TEST_CASE(sidecar_survives_stalling)
 {
-    // A sidecar peer that stalls block download stays connected, and zcashd-compat
-    // requests the oldest block in flight from it again.
+    // A sidecar peer that stalls block download stays connected, evicts the oldest block in
+    // flight, and requests it again without disconnecting.
     const auto outcome = BlockTimeout(SIDECAR, true);
     BOOST_CHECK(!outcome.disconnected);
     BOOST_REQUIRE_EQUAL(outcome.blocks.size(), 3u);
     BOOST_CHECK(outcome.blocks[2] == outcome.blocks[0]);
+
+    // When stalling fires with no blocks in flight, the sidecar stays connected, clears the
+    // stall timer, and requests nothing.
+    MockTimeGuard clock;
+    auto emptySidecar = MakePeer(0xa0b0c002, SIDECAR);
+    TestSetStallingSince(emptySidecar->GetId(), GetTimeMicros() - 1000000 * (BLOCK_STALLING_TIMEOUT + 1));
+    Send(*emptySidecar);
+    BOOST_CHECK(!emptySidecar->fDisconnect);
+    BOOST_CHECK(RequestedBlocks(*emptySidecar).empty());
 }
 
 BOOST_AUTO_TEST_CASE(other_peers_are_still_dropped_on_timeouts)
@@ -762,7 +1056,7 @@ BOOST_FIXTURE_TEST_CASE(v7_trailing_bytes_after_tx_and_block, Nu8LinkSetup)
     for (size_t extra : {size_t(1), size_t(32)}) {
         const auto bytes = V7Bytes(COutPoint(GetRandHash(), 0), 1000);
         SendTxBytes(*sidecar, bytes, extra);
-        BOOST_CHECK(mapOrphanTransactions.count(ParseTx(bytes).GetHash()) == 1);
+        BOOST_CHECK(HasOrphanTx(ParseTx(bytes).GetHash()));
     }
 
     for (uint32_t n : {0u, 1u}) {
@@ -774,7 +1068,6 @@ BOOST_FIXTURE_TEST_CASE(v7_trailing_bytes_after_tx_and_block, Nu8LinkSetup)
     BOOST_CHECK(Rejects(*sidecar).empty());
     BOOST_CHECK_EQUAL(Misbehavior(*sidecar), 0);
     BOOST_CHECK(!sidecar->fDisconnect);
-    EraseOrphansFor(sidecar->GetId());
 }
 
 BOOST_FIXTURE_TEST_CASE(v7_decode_error_adds_no_score, Nu8LinkSetup)

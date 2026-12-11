@@ -79,10 +79,13 @@ pub extern "C" fn unified_full_viewing_key_parse(
                 }
                 Box::into_raw(Box::new(fvk))
             }
-            // The C++ wallet stores UFVKs as Revision 0 encodings. Refuse Revision 2 keys
+            // The C++ wallet stores UFVKs as Revision 0 encodings. Refuse non-R0 keys
             // until the wallet supports them, as zcashd did before Common decoded them.
-            Ok((parsed_network, Revision::R2, _)) if parsed_network == network => {
-                error!("Revision 2 unified full viewing keys are not supported");
+            Ok((parsed_network, rev, _)) if parsed_network == network => {
+                error!(
+                    "Revision {} unified full viewing keys are not supported",
+                    rev
+                );
                 std::ptr::null_mut()
             }
             Ok((parsed_network, _, _)) => {
@@ -147,6 +150,10 @@ fn inspect_unified_viewing_key(
 /// for `network`, so that an RPC that refuses the key can name its revision (wd-15).
 /// `unified_full_viewing_key_parse` returns no key for a Revision 2 UFVK, and nothing in
 /// zcashd parses a UIVK.
+///
+/// Returns `false` if any pointer argument is null. Otherwise, `network` and `encoded`
+/// must point to valid NUL-terminated C strings, and `is_full_ret`, `revision_ret`, and
+/// `has_pq_item_ret` must be valid, aligned, writable pointers.
 #[no_mangle]
 pub extern "C" fn unified_viewing_key_inspect(
     network: *const c_char,
@@ -155,6 +162,14 @@ pub extern "C" fn unified_viewing_key_inspect(
     revision_ret: *mut u8,
     has_pq_item_ret: *mut bool,
 ) -> bool {
+    if network.is_null()
+        || encoded.is_null()
+        || is_full_ret.is_null()
+        || revision_ret.is_null()
+        || has_pq_item_ret.is_null()
+    {
+        return false;
+    }
     let result = guard("unified_viewing_key_inspect", || {
         let network = network_from_cstr(network)?;
         let encoded = unsafe { CStr::from_ptr(encoded) }.to_str().ok()?;
@@ -304,12 +319,15 @@ pub extern "C" fn transparent_key_ovks(
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CString;
+    use std::ptr;
+
     use zcash_address::unified::{
         Encoding, Fvk, Ivk, MetadataItem, Revision, Ufvk, Uitem, Uivk, PQ_FORMAT_0_TYPECODE,
     };
     use zcash_protocol::consensus::NetworkType;
 
-    use super::{inspect_unified_viewing_key, UnifiedViewingKeyInfo};
+    use super::{inspect_unified_viewing_key, unified_viewing_key_inspect, UnifiedViewingKeyInfo};
 
     const P2PKH_KEY: [u8; 65] = [7; 65];
 
@@ -386,5 +404,65 @@ mod tests {
             inspect_unified_viewing_key(NetworkType::Regtest, "not a key"),
             None
         );
+    }
+
+    #[test]
+    fn ffi_inspect_rejects_null_pointers() {
+        let net = CString::new("regtest").unwrap();
+        let key = CString::new(uivk(Revision::R2, true, false)).unwrap();
+
+        let mut is_full = true;
+        let mut revision = 99u8;
+        let mut has_pq_item = false;
+
+        assert!(!unified_viewing_key_inspect(
+            ptr::null(),
+            key.as_ptr(),
+            &mut is_full,
+            &mut revision,
+            &mut has_pq_item,
+        ));
+        assert!(!unified_viewing_key_inspect(
+            net.as_ptr(),
+            ptr::null(),
+            &mut is_full,
+            &mut revision,
+            &mut has_pq_item,
+        ));
+        assert!(!unified_viewing_key_inspect(
+            net.as_ptr(),
+            key.as_ptr(),
+            ptr::null_mut(),
+            &mut revision,
+            &mut has_pq_item,
+        ));
+        assert!(!unified_viewing_key_inspect(
+            net.as_ptr(),
+            key.as_ptr(),
+            &mut is_full,
+            ptr::null_mut(),
+            &mut has_pq_item,
+        ));
+        assert!(!unified_viewing_key_inspect(
+            net.as_ptr(),
+            key.as_ptr(),
+            &mut is_full,
+            &mut revision,
+            ptr::null_mut(),
+        ));
+        assert!(is_full);
+        assert_eq!(revision, 99);
+        assert!(!has_pq_item);
+
+        assert!(unified_viewing_key_inspect(
+            net.as_ptr(),
+            key.as_ptr(),
+            &mut is_full,
+            &mut revision,
+            &mut has_pq_item,
+        ));
+        assert!(!is_full);
+        assert_eq!(revision, 2);
+        assert!(has_pq_item);
     }
 }

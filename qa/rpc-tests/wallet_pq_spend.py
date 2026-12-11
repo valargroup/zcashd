@@ -242,7 +242,7 @@ def exercise(args, root):
         # so their PQ addresses hold only the PQ receiver; B's holds PQ and Orchard
         # (case-201).
         a_pq, a_lookup, a_types = pq_address(pair, keys["a"])
-        b_pq, _, b_types = pq_address(pair, keys["b"])
+        b_pq, b_lookup, b_types = pq_address(pair, keys["b"])
         c_pq, c_lookup, c_types = pq_address(pair, keys["c"])
         assert_equal(a_types, {"pq"})
         assert_equal(c_types, {"pq"})
@@ -262,6 +262,8 @@ def exercise(args, root):
         tx = pair.tx(txid)
         assert_equal(tx["version"], 7)
         assert_equal(tx["vin"], [])
+        assert len(tx["ironwood"]["actions"]) >= 2, tx["ironwood"]
+        assert tx["ironwood"]["valueBalanceZat"] > 0, tx["ironwood"]
         assert_equal(pair.pq_balance(keys["c"]), zats("0.2"))
 
         # case-186: Sapling notes to a PQ receiver. v7 with Sapling spends and one PQ output.
@@ -304,6 +306,20 @@ def exercise(args, root):
         txid = pair.confirm(merged["opid"])
         assert_equal(len(pair.pq_coins(c_pq)), 1)
         assert_equal(pair.pq_balance(keys["c"]), zats("0.4") - pair.fee(txid))
+
+        # Merging PQ coins into a UA with both PQ and Orchard receivers keeps them in the
+        # PQ pool rather than routing them into Ironwood.
+        b_ironwood = pair.wallet("z_getbalanceforaccount", keys["b"])["pools"]["ironwood"]["valueZat"]
+        pair.send(a_pq, [{"address": b_lookup, "amount": Decimal("0.05")}])
+        pair.send(a_pq, [{"address": b_lookup, "amount": Decimal("0.05")}])
+        assert_equal(len(pair.pq_coins(b_pq)), 2)
+        merged_b = pair.wallet("z_mergetoaddress", [b_pq], b_pq, None, 0, 0, None, POLICY)
+        assert_equal(merged_b["mergingPqCoins"], 2)
+        txid = pair.confirm(merged_b["opid"])
+        assert_equal(len(pair.pq_coins(b_pq)), 1)
+        assert_equal(pair.pq_balance(keys["b"]), zats("0.1") - pair.fee(txid))
+        pools = pair.wallet("z_getbalanceforaccount", keys["b"])["pools"]
+        assert_equal(pools["ironwood"]["valueZat"], b_ironwood)
 
         # A PQ-only send from Ironwood notes at minconf 0 needs a confirmed anchor.
         pair.refused(keys["a_orchard"], [{"address": c_pq, "amount": Decimal("0.01")}],

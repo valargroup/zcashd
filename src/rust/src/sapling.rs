@@ -161,20 +161,24 @@ impl Bundle {
         writer: &mut CppStream<'_>,
         has_sapling: bool,
     ) -> Result<(), String> {
-        sapling_serialization::temporary_zcashd_write_v4_components(
-            writer,
-            self.0.as_ref(),
-            has_sapling,
-        )
-        .map_err(|e| format!("{}", e))
+        guard_result("sapling::serialize_v4_components", || {
+            sapling_serialization::temporary_zcashd_write_v4_components(
+                writer,
+                self.0.as_ref(),
+                has_sapling,
+            )
+            .map_err(|e| format!("{}", e))
+        })
     }
 
     /// Serializes an authorized Sapling bundle to the given stream.
     ///
     /// If `bundle == None`, this serializes `nSpendsSapling = nOutputsSapling = 0`.
     pub(crate) fn serialize_v5(&self, writer: &mut CppStream<'_>) -> Result<(), String> {
-        Transaction::temporary_zcashd_write_v5_sapling(self.inner(), writer)
-            .map_err(|e| format!("Failed to serialize Sapling bundle: {}", e))
+        guard_result("sapling::serialize_v5", || {
+            Transaction::temporary_zcashd_write_v5_sapling(self.inner(), writer)
+                .map_err(|e| format!("Failed to serialize Sapling bundle: {}", e))
+        })
     }
 
     pub(crate) fn inner(
@@ -316,15 +320,17 @@ impl BundleAssembler {
 pub(crate) fn finish_bundle_assembly(
     assembler: Box<BundleAssembler>,
     binding_sig: [u8; 64],
-) -> Box<Bundle> {
-    let binding_sig = redjubjub::Signature::from(binding_sig);
+) -> Result<Box<Bundle>, String> {
+    guard("sapling::finish_bundle_assembly", || {
+        let binding_sig = redjubjub::Signature::from(binding_sig);
 
-    Box::new(Bundle(sapling::Bundle::from_parts(
-        assembler.shielded_spends,
-        assembler.shielded_outputs,
-        assembler.value_balance,
-        sapling::bundle::Authorized { binding_sig },
-    )))
+        Box::new(Bundle(sapling::Bundle::from_parts(
+            assembler.shielded_spends,
+            assembler.shielded_outputs,
+            assembler.value_balance,
+            sapling::bundle::Authorized { binding_sig },
+        )))
+    })
 }
 
 pub(crate) struct StaticTxProver;
@@ -425,7 +431,7 @@ pub(crate) fn new_sapling_builder(
 pub(crate) fn build_sapling_bundle(
     builder: Box<SaplingBuilder>,
 ) -> Result<Box<SaplingUnauthorizedBundle>, String> {
-    builder.build().map(Box::new)
+    guard_result("sapling::build_bundle", || builder.build().map(Box::new))
 }
 
 impl SaplingBuilder {
@@ -487,7 +493,22 @@ impl SaplingBuilder {
         let bundle = builder
             .build::<StaticTxProver, StaticTxProver, _, ZatBalance>(&extsks, rng)
             .map_err(|e| format!("Failed to build Sapling bundle: {}", e))?
-            .map(|(bundle, _)| bundle.create_proofs(&prover, &prover, rng, ()));
+            .map(|(bundle, _)| {
+                if !bundle.shielded_spends().is_empty() && SAPLING_SPEND_PARAMS.get().is_none() {
+                    return Err(
+                        "Parameters not loaded: SAPLING_SPEND_PARAMS should have been initialized"
+                            .to_owned(),
+                    );
+                }
+                if !bundle.shielded_outputs().is_empty() && SAPLING_OUTPUT_PARAMS.get().is_none() {
+                    return Err(
+                        "Parameters not loaded: SAPLING_OUTPUT_PARAMS should have been initialized"
+                            .to_owned(),
+                    );
+                }
+                Ok(bundle.create_proofs(&prover, &prover, rng, ()))
+            })
+            .transpose()?;
         Ok(SaplingUnauthorizedBundle {
             bundle,
             signing_keys: extsks.into_iter().map(|extsk| extsk.expsk.ask).collect(),
@@ -505,11 +526,14 @@ pub(crate) struct SaplingUnauthorizedBundle {
     signing_keys: Vec<SpendAuthorizingKey>,
 }
 
+#[allow(clippy::boxed_local)]
 pub(crate) fn apply_sapling_bundle_signatures(
     bundle: Box<SaplingUnauthorizedBundle>,
     sighash_bytes: [u8; 32],
 ) -> Result<Box<crate::sapling::Bundle>, String> {
-    bundle.apply_signatures(sighash_bytes).map(Box::new)
+    guard_result("sapling::apply_bundle_signatures", || {
+        bundle.apply_signatures(sighash_bytes).map(Box::new)
+    })
 }
 
 impl SaplingUnauthorizedBundle {
@@ -808,6 +832,32 @@ impl BatchValidator {
 /// the estimate the removed implementation made: each `Vec` allocates one element per
 /// description, and the descriptions hold their proofs inline, so they allocate nothing
 /// further. Parsed bundles allocate their `Vec`s at exact capacity.
-fn bundle_heap_usage(bundle: &sapling::Bundle<sapling::bundle::Authorized, ZatBalance>) -> usize {
+pub(crate) fn bundle_heap_usage(
+    bundle: &sapling::Bundle<sapling::bundle::Authorized, ZatBalance>,
+) -> usize {
     mem::size_of_val(bundle.shielded_spends()) + mem::size_of_val(bundle.shielded_outputs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::network;
+
+    #[test]
+    fn build_sapling_bundle_returns_err_without_params() {
+        let net = network("regtest", 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 100).unwrap();
+        let mut builder = new_sapling_builder(&net, 10, [0u8; 32], false).unwrap();
+        let (_, addr) = ExtendedSpendingKey::master(&[1u8; 32]).default_address();
+        builder
+            .add_recipient([2u8; 32], addr.to_bytes(), 10_000, [0u8; 512])
+            .unwrap();
+        let err = build_sapling_bundle(builder)
+            .err()
+            .expect("building a Sapling bundle without parameters must return Err, not panic");
+        assert!(
+            err.contains("SAPLING_OUTPUT_PARAMS"),
+            "unexpected error: {}",
+            err
+        );
+    }
 }

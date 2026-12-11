@@ -10,6 +10,7 @@
 #include "script/sign.h"
 #include "util/moneystr.h"
 #include "support/cleanse.h"
+#include "zcash/Zcash.h"
 #include "zip317.h"
 
 #include <rust/bridge.h>
@@ -155,17 +156,6 @@ CalcZIP317Fee(
     return CalculateConventionalFee(logicalActionCount);
 }
 
-/** Returns true if `consensusBranchId` is the branch of NU8 or of a later upgrade. */
-static bool BranchFromNU8(uint32_t consensusBranchId)
-{
-    for (int idx = Consensus::UPGRADE_NU8; idx < Consensus::MAX_NETWORK_UPGRADES; idx++) {
-        if (NetworkUpgradeInfo[idx].nBranchId == consensusBranchId) {
-            return true;
-        }
-    }
-    return false;
-}
-
 /**
  * Returns true if the v7 builder can spend every input of `spendable`: no Sprout notes, no
  * Orchard notes from before NU6.3, and only P2PKH coins of compressed keys. It spends
@@ -203,17 +193,18 @@ static bool V7CanSpend(const CWallet& wallet, const SpendableInputs& spendable)
  * that also hold legacy coins or notes, selection may drop every PQ coin and leave an
  * Orchard payment that only the v7 builder can make. Such a send pays the PQ receiver.
  */
-static bool PaysIronwoodFromPq(const SpendableInputs& spendable, bool afterNU5, uint32_t consensusBranchId)
+static bool PaysIronwoodFromPq(const SpendableInputs& spendable, bool afterNU5, bool nu8Active)
 {
-    return afterNU5 && BranchFromNU8(consensusBranchId) && spendable.HasPqInputs()
+    return afterNU5 && nu8Active && spendable.HasPqInputs()
         && spendable.utxos.empty() && spendable.sproutNoteEntries.empty()
         && spendable.saplingNoteEntries.empty() && spendable.orchardNoteMetadata.empty();
 }
 
 /**
- * `avoidSapling` is set from NU8 when the inputs can include non-Sapling inputs. ZIP 219
- * then forbids a Sapling output, so a Unified Address resolves to its PQ or transparent
- * receiver when the strategy reveals recipients.
+ * `avoidSapling` is set from NU8 when non-Sapling inputs are required. ZIP 219 then
+ * forbids a Sapling output, so a Unified Address without a user-supplied memo resolves
+ * to its PQ or transparent receiver when the strategy reveals recipients. Payments
+ * carrying a memo stay Sapling rather than silently discarding the memo.
  *
  * `pqActive` is set when NU8 is active at the next height. A Unified Address then resolves
  * to its PQ receiver after its shielded receivers and before its legacy transparent ones
@@ -297,6 +288,7 @@ ResolvePayment(
             if (ua.GetSaplingReceiver().has_value()
                 && (strategy.AllowRevealedAmounts() || payment.GetAmount() <= maxSaplingAvailable)
                 && !(avoidSapling && strategy.AllowRevealedRecipients()
+                     && !payment.GetMemo().has_value()
                      && (ua.GetP2SHReceiver().has_value() || ua.GetP2PKHReceiver().has_value()
                          || pqPayable))
                 ) {
@@ -320,13 +312,13 @@ ResolvePayment(
                             return tl::make_unexpected(PqSendError::PaymentBelowDust);
                         }
                         // A PQ output copies the receiver's scheme and commitment (ZIP 273).
-                        return {{ua, pq.value(), payment.GetAmount(), std::nullopt, false}};
+                        return {{ua, pq.value(), payment.GetAmount(), payment.GetMemo(), false}};
                     } else if (ua.GetP2SHReceiver().has_value()) {
                         return {{
-                            ua, ua.GetP2SHReceiver().value(), payment.GetAmount(), std::nullopt, false}};
+                            ua, ua.GetP2SHReceiver().value(), payment.GetAmount(), payment.GetMemo(), false}};
                     } else if (ua.GetP2PKHReceiver().has_value()) {
                         return {{
-                            ua, ua.GetP2PKHReceiver().value(), payment.GetAmount(), std::nullopt, false}};
+                            ua, ua.GetP2PKHReceiver().value(), payment.GetAmount(), payment.GetMemo(), false}};
                     } else {
                         // This should only occur when we have
                         // • an Orchard-only UA,
@@ -390,18 +382,19 @@ ResolveNetPayment(
         const TransactionStrategy& strategy,
         bool afterNU5,
         bool allowOrchard,
+        bool nu8Active,
         uint32_t consensusBranchId)
 {
     bool orchardCompatible = afterNU5 && !selector.SelectsSprout();
+    const bool avoidSapling =
+        nu8Active && spendable.HasNonSaplingInputs() && !spendable.HasTransparentCoinbase();
     CAmount maxSaplingAvailable = spendable.GetSaplingTotal();
     CAmount maxOrchardAvailable = spendable.GetOrchardTotal();
     uint32_t orchardOutputs{0};
-    // A net payment keeps its Sapling receiver; ZIP 219 refusals come from PrepareTransaction.
-    const bool avoidSapling = false;
-    const bool pqActive = BranchFromNU8(consensusBranchId);
+    const bool pqActive = nu8Active;
     const bool v7Spendable = V7CanSpend(wallet, spendable);
     // A send from PQ coins pays an Orchard receiver into Ironwood through the v7 builder.
-    const bool allowOrchardRecipient = allowOrchard || PaysIronwoodFromPq(spendable, afterNU5, consensusBranchId);
+    const bool allowOrchardRecipient = allowOrchard || PaysIronwoodFromPq(spendable, afterNU5, nu8Active);
 
     // We initially resolve the payment with `MINIMUM_FEE` so that we can use the payment to
     // calculate the actual fee.
@@ -510,12 +503,14 @@ static size_t EstimateV7Size(const SpendableInputs& inputs, const Payments& paym
     if (!inputs.saplingNoteEntries.empty() || saplingOutputs > 0) {
         size += inputs.saplingNoteEntries.size() * 384 + std::max<size_t>(saplingOutputs, 2) * 948 + 100;
     }
-    // An Ironwood action is 820 bytes, its spend authorization signature 64 and its share of
-    // the proof 2,272; the bundle adds a 2,720-byte proof base, the anchor, the value
-    // balance, the flags and the binding signature. The builder pads to two actions.
+    // An Ironwood action is ZC_ZIP225_ORCHARD_MARGINAL_SIZE bytes (action, spend
+    // authorization signature, proof share); the bundle adds ZC_ZIP225_ORCHARD_BASE_SIZE
+    // bytes for the proof base, anchor, value balance, flags and binding signature. The
+    // builder pads to two actions.
     const size_t ironwoodActions = std::max(inputs.orchardNoteMetadata.size(), ironwoodOutputs);
     if (ironwoodActions > 0) {
-        size += std::max<size_t>(ironwoodActions, 2) * (820 + 64 + 2272) + 2720 + 32 + 8 + 1 + 64 + 10;
+        size += std::max<size_t>(ironwoodActions, 2) * ZC_ZIP225_ORCHARD_MARGINAL_SIZE
+            + ZC_ZIP225_ORCHARD_BASE_SIZE + 10;
     }
     return size;
 }
@@ -529,7 +524,7 @@ WalletTxBuilder::GetChangeAddress(
         const TransactionStrategy& strategy,
         bool afterNU5,
         bool allowOrchard,
-        uint32_t consensusBranchId) const
+        bool nu8Active) const
 {
     // Determine the account we're sending from.
     auto sendFromAccount = wallet.FindAccountForSelector(selector).value_or(ZCASH_LEGACY_ACCOUNT);
@@ -562,8 +557,7 @@ WalletTxBuilder::GetChangeAddress(
     // ZIP 219: from NU8, change goes to Sapling only when every input is a Sapling note.
     // Without another change pool, Sapling change stays, and PrepareTransaction refuses
     // the transaction with Zip219SaplingOutputError.
-    bool dropSaplingChange =
-        BranchFromNU8(consensusBranchId) && spendable.HasNonSaplingInputs();
+    bool dropSaplingChange = nu8Active && spendable.HasNonSaplingInputs();
 
     auto getAllowedChangePools = [&](const std::set<ReceiverType>& receiverTypes) {
         std::set<OutputPool> result{resolvedPayments.GetRecipientPools()};
@@ -591,7 +585,7 @@ WalletTxBuilder::GetChangeAddress(
                     }
                     break;
                 case ReceiverType::PQ:
-                    // The wallet sends no PQ change yet (im-wallet-4).
+                    // PQ change is handled by the spendable.HasPqInputs() early return above.
                     break;
             }
         }
@@ -599,6 +593,25 @@ WalletTxBuilder::GetChangeAddress(
             result.erase(OutputPool::Sapling);
         }
         return result;
+    };
+
+    auto generateAccountChangeAddress = [&](
+            libzcash::AccountId accountId,
+            const std::set<ReceiverType>& receiverTypes)
+        -> tl::expected<ChangeAddress, AddressResolutionError> {
+        return wallet.GenerateChangeAddressForAccount(
+                accountId,
+                getAllowedChangePools(receiverTypes))
+            .map_error([](auto err) {
+                switch (err) {
+                    case AccountChangeAddressFailure::DisjointReceivers:
+                        return AddressResolutionError::CouldNotResolveReceiver;
+                    case AccountChangeAddressFailure::TransparentChangeNotPermitted:
+                        return AddressResolutionError::TransparentChangeNotAllowed;
+                    case AccountChangeAddressFailure::NoSuchAccount:
+                        throw std::runtime_error("Selector account doesn’t exist.");
+                }
+            });
     };
 
     auto changeAddressForTransparentSelector = [&](const std::set<ReceiverType>& receiverTypes)
@@ -614,18 +627,14 @@ WalletTxBuilder::GetChangeAddress(
     };
 
     auto changeAddressForSaplingAddress = [&](const libzcash::SaplingPaymentAddress& addr)
-        -> RecipientAddress {
+        -> tl::expected<ChangeAddress, AddressResolutionError> {
         // for Sapling, if using a legacy address, return change to the
         // originating address; otherwise return it to the Sapling internal
         // address corresponding to the UFVK.
         if (sendFromAccount == ZCASH_LEGACY_ACCOUNT) {
             return addr;
         } else {
-            auto addr = wallet.GenerateChangeAddressForAccount(
-                    sendFromAccount,
-                    getAllowedChangePools({ReceiverType::Sapling}));
-            assert(addr.has_value());
-            return addr.value();
+            return generateAccountChangeAddress(sendFromAccount, {ReceiverType::Sapling});
         }
     };
 
@@ -633,10 +642,13 @@ WalletTxBuilder::GetChangeAddress(
             const ZcashdUnifiedFullViewingKey& zufvk,
             const std::set<ReceiverType>& receiverTypes)
         -> tl::expected<ChangeAddress, AddressResolutionError> {
-        auto addr = zufvk.GetChangeAddress(getAllowedChangePools(receiverTypes));
+        auto allowedPools = getAllowedChangePools(receiverTypes);
+        // Never emit a transparent change address from a viewing key that is not backed
+        // by a wallet account with a spending key; the wallet would neither own nor
+        // track that transparent key.
+        allowedPools.erase(OutputPool::Transparent);
+        auto addr = zufvk.GetChangeAddress(allowedPools);
         if (!addr.has_value()) {
-            // Only without Sapling change, which the caller then restores.
-            assert(dropSaplingChange);
             return tl::make_unexpected(AddressResolutionError::CouldNotResolveReceiver);
         }
         return addr.value();
@@ -669,40 +681,24 @@ WalletTxBuilder::GetChangeAddress(
         },
         [&](const libzcash::UnifiedAddress& ua)
             -> tl::expected<ChangeAddress, AddressResolutionError> {
+            if (sendFromAccount != ZCASH_LEGACY_ACCOUNT) {
+                return generateAccountChangeAddress(sendFromAccount, ua.GetKnownReceiverTypes());
+            }
             auto zufvk = wallet.GetUFVKForAddress(ua);
             assert(zufvk.has_value());
             return changeAddressForZUFVK(zufvk.value(), ua.GetKnownReceiverTypes());
         },
         [&](const libzcash::UnifiedFullViewingKey& fvk)
             -> tl::expected<ChangeAddress, AddressResolutionError> {
+            if (sendFromAccount != ZCASH_LEGACY_ACCOUNT) {
+                return generateAccountChangeAddress(sendFromAccount, fvk.GetKnownReceiverTypes());
+            }
             return changeAddressForZUFVK(
                     ZcashdUnifiedFullViewingKey::FromUnifiedFullViewingKey(params, fvk),
                     fvk.GetKnownReceiverTypes());
         },
         [&](const AccountZTXOPattern& acct) -> tl::expected<ChangeAddress, AddressResolutionError> {
-            // An account gives no transparent change, preferring to shield it. When ZIP 219
-            // forbids Sapling change, the account's transparent change address is the
-            // fallback if the strategy reveals recipients.
-            if (dropSaplingChange) {
-                auto zufvk = wallet.GetUnifiedFullViewingKeyByAccount(acct.GetAccountId());
-                if (zufvk.has_value()) {
-                    return changeAddressForZUFVK(zufvk.value(), acct.GetReceiverTypes());
-                }
-            }
-            return wallet.GenerateChangeAddressForAccount(
-                    acct.GetAccountId(),
-                    getAllowedChangePools(acct.GetReceiverTypes()))
-                .map_error([](auto err) {
-                    switch (err) {
-                        case AccountChangeAddressFailure::DisjointReceivers:
-                            return AddressResolutionError::CouldNotResolveReceiver;
-                        case AccountChangeAddressFailure::TransparentChangeNotPermitted:
-                            return AddressResolutionError::TransparentChangeNotAllowed;
-                        case AccountChangeAddressFailure::NoSuchAccount:
-                            throw std::runtime_error("Selector account doesn’t exist.");
-                    }
-                });
-
+            return generateAccountChangeAddress(acct.GetAccountId(), acct.GetReceiverTypes());
         }
     }); };
 
@@ -740,6 +736,7 @@ WalletTxBuilder::PrepareTransaction(
     if (nu7Active && selector.SelectsSprout()) {
         return tl::make_unexpected(SproutUnsupportedError());
     }
+    const bool nu8Active = consensus.NetworkUpgradeActive(chain.Height() + 1, Consensus::UPGRADE_NU8);
     int anchorHeight = GetAnchorHeight(chain, anchorConfirmations);
     const bool afterNU63 = consensus.NetworkUpgradeActive(chain.Height() + 1, Consensus::UPGRADE_NU6_3);
     // Common proves Orchard only with the NU6.3 circuit (zakura-core/common #553), so
@@ -758,6 +755,7 @@ WalletTxBuilder::PrepareTransaction(
         selectable.saplingNoteEntries.clear();
         selectable.sproutNoteEntries.clear();
         selectable.utxos.clear();
+        selectable.pqCoins.clear();
         notes.erase(std::remove_if(notes.begin(), notes.end(), [&](const OrchardNoteMetadata& note) {
             return note.GetConfirmations() < static_cast<int>(std::max<uint32_t>(1, anchorConfirmations));
         }), notes.end());
@@ -774,6 +772,7 @@ WalletTxBuilder::PrepareTransaction(
                         fee,
                         afterNU5,
                         allowOrchard,
+                        nu8Active,
                         consensusBranchId);
             },
             [&](const NetAmountRecipient& netRecipient) {
@@ -786,6 +785,7 @@ WalletTxBuilder::PrepareTransaction(
                         strategy,
                         afterNU5,
                         allowOrchard,
+                        nu8Active,
                         consensusBranchId)
                     .map([&](const auto& pair) {
                         const auto& [payment, finalFee] = pair;
@@ -862,7 +862,7 @@ WalletTxBuilder::PrepareTransaction(
     // ZIP 219: from NU8 a wallet MUST NOT create a transaction with Sapling outputs and any
     // input from outside the Sapling pool. Change is among the resolved payments. The
     // builder's padding outputs carry no value, so they do not count.
-    if (consensus.NetworkUpgradeActive(chain.Height() + 1, Consensus::UPGRADE_NU8)
+    if (nu8Active
         && resolvedSelection.GetPayments().HasSaplingRecipient()
         && resolvedSelection.GetInputs().HasNonSaplingInputs())
     {
@@ -909,12 +909,17 @@ WalletTxBuilder::PrepareTransaction(
     // outputs, so a transaction with more could never be mined. Change is among the
     // resolved payments, and the builder pads a bundle to two outputs.
     if (nu7Active) {
-        const auto ironwoodSpends = resolvedSelection.GetInputs().orchardNoteMetadata.size();
-        // Both supported flows create at most one shielded output. Beyond the
-        // two-action padding minimum, the payout's note count sets its size.
-        if (useIronwood && ironwoodSpends > ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT) {
+        const uint64_t ironwoodSpends = resolvedSelection.GetInputs().orchardNoteMetadata.size();
+        uint64_t ironwoodOutputs = 0;
+        for (const auto& payment : resolvedSelection.GetPayments().GetResolvedPayments()) {
+            if (std::holds_alternative<OrchardRawAddress>(payment.address)) {
+                ironwoodOutputs++;
+            }
+        }
+        const uint64_t ironwoodActions = std::max(ironwoodSpends, ironwoodOutputs);
+        if ((useIronwood || v7) && ironwoodActions > ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT) {
             return tl::make_unexpected(ExcessShieldedActionsError(
-                ironwoodSpends, ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT, true));
+                ironwoodActions, ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT, true));
         }
         uint64_t saplingSpends = resolvedSelection.GetInputs().saplingNoteEntries.size();
         uint64_t saplingOutputs = 0;
@@ -932,7 +937,7 @@ WalletTxBuilder::PrepareTransaction(
         }
     }
 
-    auto ovks = SelectOVKs(wallet, selector, useIronwood ? resolvedSelection.GetInputs() : spendable);
+    auto ovks = SelectOVKs(wallet, selector, (useIronwood || v7) ? resolvedSelection.GetInputs() : spendable);
 
     return TransactionEffects(
             anchorConfirmations,
@@ -1062,8 +1067,9 @@ SelectWithinUnpaidActionLimit(
     if (fee <= 0) {
         return std::nullopt;
     }
-    // The same count as CTxMemPoolEntry::GetUnpaidActionCount: the conventional fee is
-    // MARGINAL_FEE per logical action, with at least GRACE_ACTIONS.
+    // Unpaid actions at the wallet's MARGINAL_FEE (1,000 zatoshis per logical action,
+    // with at least GRACE_ACTIONS). Because MARGINAL_FEE >= MEMPOOL_MARGINAL_FEE (400),
+    // staying within nTxUnpaidActionLimit here also satisfies CTxMemPoolEntry::GetUnpaidActionCount.
     CAmount conventionalFee =
         GetConstrainedFee(wallet, selected, resolved.GetResolvedPayments(), std::nullopt, consensusBranchId);
     if (fee >= conventionalFee) {
@@ -1097,8 +1103,10 @@ WalletTxBuilder::IterateLimit(
         Payments& resolved,
         bool afterNU5,
         bool allowOrchard,
+        bool nu8Active,
         uint32_t consensusBranchId) const
 {
+    SpendableInputs spendablePool = spendable;
     SpendableInputs spendableMut;
 
     auto previousFee = MINIMUM_FEE;
@@ -1110,87 +1118,111 @@ WalletTxBuilder::IterateLimit(
     CAmount changeAmount{0};
     CAmount targetAmount{0};
 
-    do {
-        // NB: This makes a fresh copy so that we start from the full set of notes when we re-limit.
-        spendableMut = spendable;
+    using LimitResult = std::tuple<SpendableInputs, CAmount, std::optional<ChangeAddress>>;
+    auto converge = [&]() -> tl::expected<std::optional<LimitResult>, InputSelectionError> {
+        do {
+            // NB: This makes a fresh copy so that we start from the full set of notes when we re-limit.
+            spendableMut = spendablePool;
 
-        targetAmount = sendAmount + updatedFee;
+            targetAmount = sendAmount + updatedFee;
 
-        // TODO: the set of recipient pools is not quite sufficient information here; we should
-        // probably perform note selection at the same time as we're performing resolved payment
-        // construction above.
-        bool foundSufficientFunds =
-            spendableMut.LimitToAmount(
-                    targetAmount + bumpTargetAmount,
-                    dustThreshold,
-                    resolved.GetRecipientPools(),
-                    allowOrchard);
-        changeAmount = spendableMut.Total() - targetAmount;
-        if (foundSufficientFunds) {
-            // Don’t want to generate a change address if we don’t need one (because it could be
-            // fresh) and once we generate it, hold onto it. But we still don’t have a guarantee
-            // that we won’t end up discarding it.
-            if (changeAmount > 0 && !changeAddr.has_value()) {
-                auto maybeChangeAddr = GetChangeAddress(
-                        wallet,
-                        selector,
-                        spendableMut,
-                        resolved,
-                        strategy,
-                        afterNU5,
-                        allowOrchard,
-                        consensusBranchId);
-
-                if (maybeChangeAddr.has_value()) {
-                    changeAddr = maybeChangeAddr.value();
-                } else {
-                    return tl::make_unexpected(maybeChangeAddr.error());
+            // TODO: the set of recipient pools is not quite sufficient information here; we should
+            // probably perform note selection at the same time as we're performing resolved payment
+            // construction above.
+            bool foundSufficientFunds =
+                spendableMut.LimitToAmount(
+                        targetAmount + bumpTargetAmount,
+                        dustThreshold,
+                        resolved.GetRecipientPools(),
+                        allowOrchard);
+            changeAmount = spendableMut.Total() - targetAmount;
+            if (foundSufficientFunds) {
+                if (spendableMut.HasPqInputs()) {
+                    // Once notes could not cover the required amount and PQ coins were selected,
+                    // keep notes excluded so a lower PQ fee cannot oscillate back to notes.
+                    spendablePool.sproutNoteEntries.clear();
+                    spendablePool.saplingNoteEntries.clear();
+                    spendablePool.orchardNoteMetadata.clear();
                 }
-            }
-            previousFee = updatedFee;
-            updatedFee = GetConstrainedFee(
-                    wallet,
-                    spendableMut,
-                    resolved.GetResolvedPayments(),
-                    changeAmount > 0 ? changeAddr : std::nullopt,
-                    consensusBranchId);
-        } else {
-            if (auto underpaid = SelectWithinUnpaidActionLimit(
-                    wallet, spendable, resolved, sendAmount, dustThreshold, allowOrchard, consensusBranchId)) {
-                return underpaid.value();
-            }
-            return tl::make_unexpected(
-                    ReportInvalidFunds(
+                // Don’t want to generate a change address if we don’t need one (because it could be
+                // fresh) and once we generate it, hold onto it. But we still don’t have a guarantee
+                // that we won’t end up discarding it.
+                //
+                // With PQ inputs, `GetChangeAddress` is deterministic (the lowest spent PQ origin,
+                // or the account's internal Ironwood address when a PQ coinbase coin is selected)
+                // and allocates no fresh key, so always re-resolve it in case a later fee iteration
+                // transitions from notes to PQ or pulls in a PQ coinbase coin or a lower-index PQ coin.
+                if (changeAmount > 0 && (!changeAddr.has_value() || spendableMut.HasPqInputs())) {
+                    auto maybeChangeAddr = GetChangeAddress(
+                            wallet,
+                            selector,
                             spendableMut,
-                            bumpTargetAmount != 0,
-                            previousFee,
-                            dustThreshold,
-                            targetAmount,
-                            changeAmount));
-        }
-        // This happens when we have exactly `MARGINAL_FEE` change, then add a change output that
-        // causes the conventional fee to consume that change, leaving us with no change, which then
-        // lowers the fee.
-        if (updatedFee < previousFee) {
-            // Bump the updated fee so that we don’t exit the loop, but should force us to take an
-            // extra note (or fail) in the next `LimitToAmount`.
-            bumpTargetAmount = 1;
-        }
-    } while (updatedFee != previousFee);
+                            resolved,
+                            strategy,
+                            afterNU5,
+                            allowOrchard,
+                            nu8Active);
+
+                    if (maybeChangeAddr.has_value()) {
+                        changeAddr = maybeChangeAddr.value();
+                    } else {
+                        return tl::make_unexpected(maybeChangeAddr.error());
+                    }
+                }
+                previousFee = updatedFee;
+                updatedFee = GetConstrainedFee(
+                        wallet,
+                        spendableMut,
+                        resolved.GetResolvedPayments(),
+                        changeAmount > 0 ? changeAddr : std::nullopt,
+                        consensusBranchId);
+            } else {
+                if (auto underpaid = SelectWithinUnpaidActionLimit(
+                        wallet, spendable, resolved, sendAmount, dustThreshold, allowOrchard, consensusBranchId)) {
+                    return underpaid;
+                }
+                return tl::make_unexpected(
+                        ReportInvalidFunds(
+                                spendableMut,
+                                bumpTargetAmount != 0,
+                                previousFee,
+                                dustThreshold,
+                                targetAmount,
+                                changeAmount));
+            }
+            // This happens when we have exactly `MARGINAL_FEE` change, then add a change output that
+            // causes the conventional fee to consume that change, leaving us with no change, which then
+            // lowers the fee.
+            if (updatedFee < previousFee) {
+                // Bump the updated fee so that we don’t exit the loop, but should force us to take an
+                // extra note (or fail) in the next `LimitToAmount`.
+                bumpTargetAmount = 1;
+            }
+        } while (updatedFee != previousFee);
+        return std::nullopt;
+    };
+
+    auto firstPass = converge();
+    if (!firstPass.has_value()) {
+        return tl::make_unexpected(firstPass.error());
+    }
+    if (firstPass.value().has_value()) {
+        return firstPass.value().value();
+    }
 
     // ZIP 219: the loop keeps the change address of its first iteration with change. If
     // that was Sapling change and the inputs later gained a non-Sapling input, choose the
-    // change address again for the final inputs. Doing this inside the loop can make the
-    // selection alternate between pools without end.
+    // change address again for the final inputs. Pinning a non-Sapling change address once
+    // (monotonically) avoids pool oscillation while letting fee increases re-converge.
     auto isSaplingChange = [](const ChangeAddress& addr) {
         auto recipient = std::get_if<RecipientAddress>(&addr);
         return recipient != nullptr && std::holds_alternative<SaplingPaymentAddress>(*recipient);
     };
-    if (changeAmount > 0 && BranchFromNU8(consensusBranchId)
+    if (changeAmount > 0 && nu8Active
         && spendableMut.HasNonSaplingInputs() && isSaplingChange(changeAddr.value())) {
         auto otherChange = GetChangeAddress(
                 wallet, selector, spendableMut, resolved, strategy, afterNU5, allowOrchard,
-                consensusBranchId);
+                nu8Active);
         if (otherChange.has_value() && !isSaplingChange(otherChange.value())) {
             auto otherFee = GetConstrainedFee(
                     wallet, spendableMut, resolved.GetResolvedPayments(), otherChange.value(),
@@ -1201,6 +1233,20 @@ WalletTxBuilder::IterateLimit(
                 updatedFee = otherFee;
                 targetAmount = sendAmount + otherFee;
                 changeAmount = otherChangeAmount;
+            } else {
+                // Switching pools raised the fee enough to push change to or below
+                // `dustThreshold`. Pin the non-Sapling change address and re-run input
+                // selection / fee convergence from `otherFee`.
+                changeAddr = otherChange.value();
+                updatedFee = otherFee;
+                bumpTargetAmount = 0;
+                auto secondPass = converge();
+                if (!secondPass.has_value()) {
+                    return tl::make_unexpected(secondPass.error());
+                }
+                if (secondPass.value().has_value()) {
+                    return secondPass.value().value();
+                }
             }
         }
     }
@@ -1220,9 +1266,11 @@ WalletTxBuilder::IterateLimit(
         if (!changeRes.has_value()) {
             return tl::make_unexpected(changeRes.error());
         }
+    } else {
+        changeAddr = std::nullopt;
     }
 
-    return std::make_tuple(spendableMut, updatedFee, changeAddr);
+    return std::make_tuple(spendableMut, updatedFee, changeAmount > 0 ? changeAddr : std::nullopt);
 }
 
 tl::expected<InputSelection, InputSelectionError>
@@ -1235,6 +1283,7 @@ WalletTxBuilder::ResolveInputsAndPayments(
         const std::optional<CAmount>& fee,
         bool afterNU5,
         bool allowOrchard,
+        bool nu8Active,
         uint32_t consensusBranchId) const
 {
     LOCK2(cs_main, wallet.cs_wallet);
@@ -1244,37 +1293,11 @@ WalletTxBuilder::ResolveInputsAndPayments(
     // as possible.  This will also perform opportunistic shielding if the
     // transaction strategy permits.
 
-    CAmount maxSaplingAvailable = spendable.GetSaplingTotal();
-    CAmount maxOrchardAvailable = spendable.GetOrchardTotal();
-    uint32_t orchardOutputs{0};
-
     // we can only select Orchard addresses if we’re not sending from Sprout, since there is no tx
     // version where both Sprout and Orchard are valid.
     bool orchardCompatible = afterNU5 && !selector.SelectsSprout();
-    std::vector<ResolvedPayment> resolvedPayments;
-    std::optional<AddressResolutionError> resolutionError;
-    const bool avoidSapling = BranchFromNU8(consensusBranchId) && spendable.HasNonSaplingInputs();
     const bool v7Spendable = V7CanSpend(wallet, spendable);
-    const bool allowOrchardRecipient = allowOrchard || PaysIronwoodFromPq(spendable, afterNU5, consensusBranchId);
-    for (const auto& payment : payments) {
-        auto res = ResolvePayment(
-                payment, orchardCompatible, allowOrchardRecipient, strategy,
-                maxSaplingAvailable, maxOrchardAvailable, orchardOutputs, avoidSapling,
-                BranchFromNU8(consensusBranchId), v7Spendable);
-        (void)res.map([&](const ResolvedPayment& rpayment) { resolvedPayments.emplace_back(rpayment); });
-        if (!res.has_value()) {
-            return tl::make_unexpected(res.error());
-        }
-    }
-    auto resolved = Payments(resolvedPayments);
-
-    if (orchardOutputs > this->maxOrchardActions) {
-        return tl::make_unexpected(
-                ExcessOrchardActionsError(
-                        ActionSide::Output,
-                        orchardOutputs,
-                        this->maxOrchardActions));
-    }
+    const bool allowOrchardRecipient = allowOrchard || PaysIronwoodFromPq(spendable, afterNU5, nu8Active);
 
     // Set the dust threshold so that we can select enough inputs to avoid
     // creating dust change amounts.
@@ -1286,111 +1309,205 @@ WalletTxBuilder::ResolveInputsAndPayments(
         sendAmount += payment.GetAmount();
     }
 
-    SpendableInputs spendableMut;
-    CAmount finalFee;
-    CAmount targetAmount;
-    std::optional<ChangeAddress> changeAddr;
-    if (fee.has_value()) {
-        spendableMut = spendable;
-        finalFee = fee.value();
-        targetAmount = sendAmount + finalFee;
-        // TODO: the set of recipient pools is not quite sufficient information here; we should
-        // probably perform note selection at the same time as we're performing resolved payment
-        // construction above.
-        bool foundSufficientFunds = spendableMut.LimitToAmount(
-                targetAmount,
-                dustThreshold,
-                resolved.GetRecipientPools(),
-                allowOrchard);
-        CAmount changeAmount{spendableMut.Total() - targetAmount};
-        if (!foundSufficientFunds) {
-            return tl::make_unexpected(
-                    ReportInvalidFunds(
-                            spendableMut,
-                            false,
-                            finalFee,
-                            dustThreshold,
-                            targetAmount,
-                            changeAmount));
+    auto resolveAndSelect = [&](bool avoidSapling) -> tl::expected<InputSelection, InputSelectionError> {
+        CAmount maxSaplingAvailable = spendable.GetSaplingTotal();
+        CAmount maxOrchardAvailable = spendable.GetOrchardTotal();
+        uint32_t orchardOutputs{0};
+        std::vector<ResolvedPayment> resolvedPayments;
+        for (const auto& payment : payments) {
+            auto res = ResolvePayment(
+                    payment, orchardCompatible, allowOrchardRecipient, strategy,
+                    maxSaplingAvailable, maxOrchardAvailable, orchardOutputs, avoidSapling,
+                    nu8Active, v7Spendable);
+            if (!res.has_value()) {
+                return tl::make_unexpected(res.error());
+            }
+            resolvedPayments.emplace_back(res.value());
         }
-        if (changeAmount > 0) {
-            auto maybeChangeAddr = GetChangeAddress(
-                    wallet,
-                    selector,
-                    spendableMut,
-                    resolved,
-                    strategy,
-                    afterNU5,
-                    allowOrchard,
-                    consensusBranchId);
+        auto resolved = Payments(resolvedPayments);
 
-            if (maybeChangeAddr.has_value()) {
-                changeAddr = maybeChangeAddr.value();
-            } else {
-                return tl::make_unexpected(maybeChangeAddr.error());
-            }
+        if (orchardOutputs > this->maxOrchardActions) {
+            return tl::make_unexpected(
+                    ExcessOrchardActionsError(
+                            ActionSide::Output,
+                            orchardOutputs,
+                            this->maxOrchardActions));
+        }
 
-            // TODO: This duplicates the check in the `else` branch of the containing `if`. Until we
-            //       can add Sprout change to `Payments` (#5660), we need to check this before
-            //       adding the change payment. We can remove this check and make the later one
-            //       unconditional once that’s fixed.
-            auto conventionalFee =
-                CalcZIP317Fee(wallet, spendableMut, resolved.GetResolvedPayments(), changeAddr, consensusBranchId);
-            if (finalFee > EXPLICIT_FEE_RATIO_CAP * conventionalFee) {
-                return tl::make_unexpected(AbsurdFeeError(conventionalFee, finalFee));
+        SpendableInputs spendableMut;
+        CAmount finalFee;
+        CAmount targetAmount;
+        std::optional<ChangeAddress> changeAddr;
+        if (fee.has_value()) {
+            spendableMut = spendable;
+            finalFee = fee.value();
+            targetAmount = sendAmount + finalFee;
+            // TODO: the set of recipient pools is not quite sufficient information here; we should
+            // probably perform note selection at the same time as we're performing resolved payment
+            // construction above.
+            bool foundSufficientFunds = spendableMut.LimitToAmount(
+                    targetAmount,
+                    dustThreshold,
+                    resolved.GetRecipientPools(),
+                    allowOrchard);
+            CAmount changeAmount{spendableMut.Total() - targetAmount};
+            if (!foundSufficientFunds) {
+                return tl::make_unexpected(
+                        ReportInvalidFunds(
+                                spendableMut,
+                                false,
+                                finalFee,
+                                dustThreshold,
+                                targetAmount,
+                                changeAmount));
             }
-            if (IsPqChange(changeAddr) && changeAmount < PQ_WALLET_DUST_LIMIT) {
-                // PQ change below the PQ dust limit goes to the fee (wd-12).
-                finalFee += changeAmount;
-                changeAddr = std::nullopt;
+            if (changeAmount > 0) {
+                auto maybeChangeAddr = GetChangeAddress(
+                        wallet,
+                        selector,
+                        spendableMut,
+                        resolved,
+                        strategy,
+                        afterNU5,
+                        allowOrchard,
+                        nu8Active);
+
+                if (maybeChangeAddr.has_value()) {
+                    changeAddr = maybeChangeAddr.value();
+                } else {
+                    return tl::make_unexpected(maybeChangeAddr.error());
+                }
+
+                // TODO: This duplicates the check in the `else` branch of the containing `if`. Until we
+                //       can add Sprout change to `Payments` (#5660), we need to check this before
+                //       adding the change payment. We can remove this check and make the later one
+                //       unconditional once that’s fixed.
+                auto conventionalFee =
+                    CalcZIP317Fee(wallet, spendableMut, resolved.GetResolvedPayments(), changeAddr, consensusBranchId);
+                if (finalFee > EXPLICIT_FEE_RATIO_CAP * conventionalFee) {
+                    return tl::make_unexpected(AbsurdFeeError(conventionalFee, finalFee));
+                }
+                if (IsPqChange(changeAddr) && changeAmount < PQ_WALLET_DUST_LIMIT) {
+                    // PQ change below the PQ dust limit goes to the fee (wd-12).
+                    finalFee += changeAmount;
+                    changeAddr = std::nullopt;
+                } else {
+                    auto changeRes =
+                        AddChangePayment(spendableMut, resolved, changeAddr.value(), changeAmount, targetAmount);
+                    if (!changeRes.has_value()) {
+                        return tl::make_unexpected(changeRes.error());
+                    }
+                }
             } else {
-                auto changeRes =
-                    AddChangePayment(spendableMut, resolved, changeAddr.value(), changeAmount, targetAmount);
-                if (!changeRes.has_value()) {
-                    return tl::make_unexpected(changeRes.error());
+                auto conventionalFee =
+                    CalcZIP317Fee(wallet, spendableMut, resolved.GetResolvedPayments(), std::nullopt, consensusBranchId);
+                if (finalFee > EXPLICIT_FEE_RATIO_CAP * conventionalFee) {
+                    return tl::make_unexpected(AbsurdFeeError(conventionalFee, finalFee));
                 }
             }
         } else {
-            auto conventionalFee =
-                CalcZIP317Fee(wallet, spendableMut, resolved.GetResolvedPayments(), std::nullopt, consensusBranchId);
-            if (finalFee > EXPLICIT_FEE_RATIO_CAP * conventionalFee) {
-                return tl::make_unexpected(AbsurdFeeError(conventionalFee, finalFee));
+            auto limitResult = IterateLimit(
+                    wallet,
+                    selector,
+                    strategy,
+                    sendAmount,
+                    dustThreshold,
+                    spendable,
+                    resolved,
+                    afterNU5,
+                    allowOrchard,
+                    nu8Active,
+                    consensusBranchId);
+            if (limitResult.has_value()) {
+                std::tie(spendableMut, finalFee, changeAddr) = limitResult.value();
+                targetAmount = sendAmount + finalFee;
+            } else {
+                return tl::make_unexpected(limitResult.error());
             }
         }
-    } else {
-        auto limitResult = IterateLimit(
-                wallet,
-                selector,
-                strategy,
-                sendAmount,
-                dustThreshold,
-                spendable,
-                resolved,
-                afterNU5,
-                allowOrchard,
-                consensusBranchId);
-        if (limitResult.has_value()) {
-            std::tie(spendableMut, finalFee, changeAddr) = limitResult.value();
-            targetAmount = sendAmount + finalFee;
-        } else {
-            return tl::make_unexpected(limitResult.error());
+
+        // When spending transparent coinbase outputs they may only be sent to shielded recipients.
+        if (spendableMut.HasTransparentCoinbase() && resolved.HasTransparentRecipient()) {
+            return tl::make_unexpected(AddressResolutionError::TransparentRecipientNotAllowed);
+        }
+
+        if (spendableMut.orchardNoteMetadata.size() > this->maxOrchardActions) {
+            return tl::make_unexpected(
+                    ExcessOrchardActionsError(
+                            ActionSide::Input,
+                            spendableMut.orchardNoteMetadata.size(),
+                            this->maxOrchardActions));
+        }
+
+        return InputSelection(spendableMut, resolved, finalFee, changeAddr);
+    };
+
+    auto hasPayableNonSaplingReceiver = [&](const UnifiedAddress& ua) {
+        auto pq = ua.GetPqReceiver();
+        const bool pqPayable = nu8Active && pq.has_value() && pq->scheme == PQ_SCHEME_BONSAI;
+        return ua.GetP2SHReceiver().has_value() || ua.GetP2PKHReceiver().has_value() || pqPayable;
+    };
+
+    auto hasRedirectableSaplingUA = [&](const Payments& resolved) {
+        if (!strategy.AllowRevealedRecipients()) {
+            return false;
+        }
+        for (const auto& r : resolved.GetResolvedPayments()) {
+            if (!r.isInternal
+                && std::holds_alternative<SaplingPaymentAddress>(r.address)
+                && !r.memo.has_value()
+                && r.ua.has_value()
+                && hasPayableNonSaplingReceiver(r.ua.value()))
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto hasCandidateSaplingUA = [&]() {
+        if (!strategy.AllowRevealedRecipients()) {
+            return false;
+        }
+        for (const auto& p : payments) {
+            if (p.GetMemo().has_value()) {
+                continue;
+            }
+            const auto* ua = std::get_if<UnifiedAddress>(&p.GetAddress());
+            if (ua != nullptr
+                && !(orchardCompatible && allowOrchardRecipient && ua->GetOrchardReceiver().has_value())
+                && ua->GetSaplingReceiver().has_value()
+                && hasPayableNonSaplingReceiver(*ua))
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Resolve with `avoidSapling = false` first so that Sapling-fundable UA sends stay
+    // shielded even if unselected transparent coins exist in `spendable`. Only re-resolve
+    // with `avoidSapling = true` if non-Sapling inputs are actually required and a UA
+    // recipient without a memo can move to transparent.
+    auto selection = resolveAndSelect(false);
+    if (nu8Active) {
+        if (selection.has_value()) {
+            if (selection->GetInputs().HasNonSaplingInputs()
+                && !selection->GetInputs().HasTransparentCoinbase()
+                && hasRedirectableSaplingUA(selection->GetPayments()))
+            {
+                return resolveAndSelect(true);
+            }
+        } else if (std::holds_alternative<InvalidFundsError>(selection.error())
+            && spendable.HasNonSaplingInputs()
+            && !spendable.HasTransparentCoinbase()
+            && hasCandidateSaplingUA())
+        {
+            return resolveAndSelect(true);
         }
     }
 
-    // When spending transparent coinbase outputs they may only be sent to shielded recipients.
-    if (spendableMut.HasTransparentCoinbase() && resolved.HasTransparentRecipient()) {
-        return tl::make_unexpected(AddressResolutionError::TransparentRecipientNotAllowed);
-    }
-
-    if (spendableMut.orchardNoteMetadata.size() > this->maxOrchardActions) {
-        return tl::make_unexpected(
-                ExcessOrchardActionsError(
-                        ActionSide::Input,
-                        spendableMut.orchardNoteMetadata.size(),
-                        this->maxOrchardActions));
-    }
-
-    return InputSelection(spendableMut, resolved, finalFee, changeAddr);
+    return selection;
 }
 
 std::pair<uint256, uint256>
@@ -1550,7 +1667,11 @@ TransactionBuilderResult TransactionEffects::ApproveAndBuild(
         return BuildV7(params, wallet, chain);
     }
 
-    int nextBlockHeight = chain.Height() + 1;
+    int nextBlockHeight;
+    {
+        LOCK(cs_main);
+        nextBlockHeight = chain.Height() + 1;
+    }
     if (useIronwood && InvolvesOrchard() && anchorConfirmations == 0) {
         return TransactionBuilderResult("Ironwood payouts require a confirmed anchor (minconf at least 1).");
     }
@@ -1558,6 +1679,12 @@ TransactionBuilderResult TransactionEffects::ApproveAndBuild(
         params.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU6_3))
     {
         return TransactionBuilderResult("The target height crossed NU6.3 during transaction construction. Retry the operation.");
+    }
+    if (params.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU8)
+        && payments.HasSaplingRecipient()
+        && spendable.HasNonSaplingInputs())
+    {
+        return TransactionBuilderResult("The target height crossed NU8 during transaction construction. Retry the operation.");
     }
 
     // Allow Orchard recipients by setting an Orchard anchor.
@@ -1832,21 +1959,24 @@ TransactionBuilderResult TransactionEffects::BuildV7(
         return TransactionBuilderResult("Ironwood payouts require a confirmed anchor (minconf at least 1).");
     }
 
-    // The PQ signing keys come from the mnemonic seed, which a locked wallet does not hold.
+    // Signing any input requires access to spending keys (or the mnemonic seed for PQ keys),
+    // which a locked wallet does not hold.
     std::optional<MnemonicSeed> seed;
-    if (spendable.HasPqInputs()) {
+    if (!spendable.utxos.empty() || spendable.HasPqInputs() || !spendable.saplingNoteEntries.empty()) {
         LOCK(wallet.cs_wallet);
         if (wallet.IsLocked()) {
             return TransactionBuilderResult(
                 "Error: Please enter the wallet passphrase with walletpassphrase first.");
         }
-        seed = wallet.GetMnemonicSeed();
-        if (!seed.has_value()) {
-            return TransactionBuilderResult("The wallet has no mnemonic seed to derive its PQ keys from.");
-        }
-        auto budget = wallet.CheckPqSignatureBudget(spendable.pqCoins);
-        if (budget.has_value()) {
-            return TransactionBuilderResult(budget.value());
+        if (spendable.HasPqInputs()) {
+            seed = wallet.GetMnemonicSeed();
+            if (!seed.has_value()) {
+                return TransactionBuilderResult("The wallet has no mnemonic seed to derive its PQ keys from.");
+            }
+            auto budget = wallet.CheckPqSignatureBudget(spendable.pqCoins);
+            if (budget.has_value()) {
+                return TransactionBuilderResult(budget.value());
+            }
         }
     }
 
@@ -1899,12 +2029,20 @@ TransactionBuilderResult TransactionEffects::BuildV7(
         }
     }
 
+    uint32_t expiryHeight;
+    try {
+        expiryHeight = CreateNewContextualCMutableTransaction(consensus, nextBlockHeight, false).nExpiryHeight;
+    } catch (const std::runtime_error& e) {
+        return TransactionBuilderResult(e.what());
+    }
+
     try {
         auto anchorBytes = saplingAnchor.GetRawBytes();
         auto ironwoodAnchorBytes = ironwoodAnchor.GetRawBytes();
         auto builder = wallet_v7::new_builder(
                 *params.RustNetwork(),
                 nextBlockHeight,
+                expiryHeight,
                 sapling ? rust::Slice<const uint8_t>(anchorBytes.data(), anchorBytes.size())
                         : rust::Slice<const uint8_t>(),
                 ironwood ? rust::Slice<const uint8_t>(ironwoodAnchorBytes.data(), ironwoodAnchorBytes.size())
@@ -1914,11 +2052,13 @@ TransactionBuilderResult TransactionEffects::BuildV7(
         // Ironwood notes: Rust takes each spend info and signs with the note's spending key.
         for (auto& [sk, spendInfo] : ironwoodSpendInfo) {
             const CAmount value = spendInfo.Value();
-            auto skBytes = sk.ToBytes();
+            struct CleansedKeyBytes {
+                std::array<uint8_t, 32> bytes;
+                ~CleansedKeyBytes() { memory_cleanse(bytes.data(), bytes.size()); }
+            } skBytes{sk.ToBytes()};
             builder->add_ironwood_spend(
                     spendInfo.Release(),
-                    rust::Slice<const uint8_t>(skBytes.data(), skBytes.size()));
-            memory_cleanse(skBytes.data(), skBytes.size());
+                    rust::Slice<const uint8_t>(skBytes.bytes.data(), skBytes.bytes.size()));
             totalSpend += value;
         }
 
@@ -2110,6 +2250,12 @@ void TransactionEffects::LockSpendable(CWallet& wallet) const
         if (note.IsIronwood() && (wallet.IsIronwoodNoteLocked(note.GetOutPoint()) ||
                                  wallet.IsOrchardSpent(note.GetOutPoint(), std::nullopt, true))) {
             throw std::runtime_error("An Ironwood note selected for this payout is already spent or reserved.");
+        }
+    }
+    for (const auto& coin : spendable.pqCoins) {
+        if (wallet.IsLockedCoin(coin.outpoint.hash, coin.outpoint.n) ||
+            wallet.IsSpent(coin.outpoint.hash, coin.outpoint.n, std::nullopt)) {
+            throw std::runtime_error("A PQ coin selected for this transaction is already spent or reserved.");
         }
     }
     for (const auto& note : spendable.orchardNoteMetadata) {

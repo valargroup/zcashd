@@ -854,7 +854,7 @@ TEST(WalletTests, GetConflictedOrchardNotes) {
 
     // A transaction containing output note A.
     CTransaction tx;
-    DecodeHexTx(tx, txdataOrchardDepositNU5);
+    ASSERT_NO_THROW(DecodeHexTx(tx, txdataOrchardDepositNU5));
     CWalletTx wtx {&wallet, tx};
 
     // Fake-mine the transaction
@@ -902,10 +902,10 @@ TEST(WalletTests, GetConflictedOrchardNotes) {
 
     // Two stored transactions that spend note A.
     CTransaction tx2;
-    DecodeHexTx(tx2, txdataOrchardSpendANU5);
+    ASSERT_NO_THROW(DecodeHexTx(tx2, txdataOrchardSpendANU5));
     CWalletTx wtx2 {&wallet, tx2};
     CTransaction tx3;
-    DecodeHexTx(tx3, txdataOrchardSpendBNU5);
+    ASSERT_NO_THROW(DecodeHexTx(tx3, txdataOrchardSpendBNU5));
     CWalletTx wtx3 {&wallet, tx3};
 
     auto hash2 = wtx2.GetHash();

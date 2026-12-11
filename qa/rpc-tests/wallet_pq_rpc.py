@@ -17,7 +17,6 @@ Zakura. Like wallet_pq_addresses.py, the test runs zcashd directly with an unans
 -connect peer.
 """
 import argparse
-from contextlib import ExitStack
 from pathlib import Path
 import struct
 import tempfile
@@ -130,84 +129,82 @@ def exercise(args, root):
     def node(method, *params):
         return rpc(wallet_port, method, *params, auth=cookie)
 
-    stack = ExitStack()
     cmd = [str(args.zcashd), "-regtest", f"-datadir={datadir}", f"-rpcport={wallet_port}",
            f"-connect=127.0.0.1:{peer}", "-listen=0", "-walletrequirebackup=0", "-maxtipage=3153600000", *flags]
-    proc = stack.enter_context(node_process(cmd, log))
-    ready(proc, node, log)
+    with node_process(cmd, log) as proc:
+        ready(proc, node, log)
 
-    # case-210: a wallet without PQ keys keeps today's output.
-    account = node("z_getnewaccount")["account"]
-    orchard = node("z_getaddressforaccount", account, ["orchard"])["address"]
-    total = node("z_gettotalbalance")
-    assert_equal(list(total), ["transparent", "private", "total"])
-    assert_equal(node("z_getbalanceforaccount", account), {"pools": {}, "minimum_confirmations": 1})
-    assert_equal(node("z_listunspent"), [])
-    assert_equal(node("listunspent"), [])
-    assert_equal(node("getbalance"), 0)
+        # case-210: a wallet without PQ keys keeps today's output.
+        account = node("z_getnewaccount")["account"]
+        orchard = node("z_getaddressforaccount", account, ["orchard"])["address"]
+        total = node("z_gettotalbalance")
+        assert_equal(list(total), ["transparent", "private", "total"])
+        assert_equal(node("z_getbalanceforaccount", account), {"pools": {}, "minimum_confirmations": 1})
+        assert_equal(node("z_listunspent"), [])
+        assert_equal(node("listunspent"), [])
+        assert_equal(node("getbalance"), 0)
 
-    # A wallet with a PQ key gains the "pq" field; a zero balance shows no "pq" pool.
-    pq = node("z_getaddressforaccount", account, ["pq"])["address"]
-    total = node("z_gettotalbalance")
-    assert_equal(list(total), ["transparent", "private", "total", "pq"])
-    assert_equal(total["pq"], "0.00")
-    assert_equal(node("z_getbalanceforaccount", account), {"pools": {}, "minimum_confirmations": 1})
-    assert_equal(node("z_listunspent", 0, 9999999, False, [pq]), [])
+        # A wallet with a PQ key gains the "pq" field; a zero balance shows no "pq" pool.
+        pq = node("z_getaddressforaccount", account, ["pq"])["address"]
+        total = node("z_gettotalbalance")
+        assert_equal(list(total), ["transparent", "private", "total", "pq"])
+        assert_equal(total["pq"], "0.00")
+        assert_equal(node("z_getbalanceforaccount", account), {"pools": {}, "minimum_confirmations": 1})
+        assert_equal(node("z_listunspent", 0, 9999999, False, [pq]), [])
 
-    # z_validateaddress answers as Zakura's does (zakura-rpc `z_validate_address`): a
-    # Revision 2 address with a PQ receiver is a valid "unified" address, with or without
-    # Orchard or expiry metadata; an unknown receiver or a PQ receiver under `zu` is not.
-    pq2 = node("z_getaddressforaccount", node("z_getnewaccount")["account"], ["pq", "orchard"])["address"]
-    for address, mine in (
-        (pq, True),
-        (pq2, True),
-        (node("z_listunifiedreceivers", pq2)["pq"], True),
-        (encode_ua(R2_TI_HRP, [PQ]), False),
-        (encode_ua(R2_TI_HRP, [PQ, EXPIRY_HEIGHT]), False),
-    ):
-        assert_equal(node("z_validateaddress", address),
-                     {"isvalid": True, "address": address, "address_type": "unified", "ismine": mine})
-    for address in (encode_ua(R2_TI_HRP, [PQ, item(0x50, bytes(10))]), encode_ua(R2_HRP, [PQ])):
-        assert_equal(node("z_validateaddress", address), {"isvalid": False})
+        # z_validateaddress answers as Zakura's does (zakura-rpc `z_validate_address`): a
+        # Revision 2 address with a PQ receiver is a valid "unified" address, with or without
+        # Orchard or expiry metadata; an unknown receiver or a PQ receiver under `zu` is not.
+        pq2 = node("z_getaddressforaccount", node("z_getnewaccount")["account"], ["pq", "orchard"])["address"]
+        for address, mine in (
+            (pq, True),
+            (pq2, True),
+            (node("z_listunifiedreceivers", pq2)["pq"], True),
+            (encode_ua(R2_TI_HRP, [PQ]), False),
+            (encode_ua(R2_TI_HRP, [PQ, EXPIRY_HEIGHT]), False),
+        ):
+            assert_equal(node("z_validateaddress", address),
+                         {"isvalid": True, "address": address, "address_type": "unified", "ismine": mine})
+        for address in (encode_ua(R2_TI_HRP, [PQ, item(0x50, bytes(10))]), encode_ua(R2_HRP, [PQ])):
+            assert_equal(node("z_validateaddress", address), {"isvalid": False})
 
-    # case-215: the export for a PQ address is the account's Revision 0 UFVK, without a
-    # PQ item (typecode 0x04).
-    exported = node("z_exportviewingkey", pq)
-    assert_equal(node("z_exportviewingkey", orchard), exported)
-    hrp, typecodes = unified_typecodes(exported)
-    assert_equal(hrp, R0_UFVK_HRP)
-    assert 0x04 not in typecodes, typecodes
+        # case-215: the export for a PQ address is the account's Revision 0 UFVK, without a
+        # PQ item (typecode 0x04).
+        exported = node("z_exportviewingkey", pq)
+        assert_equal(node("z_exportviewingkey", orchard), exported)
+        hrp, typecodes = unified_typecodes(exported)
+        assert_equal(hrp, R0_UFVK_HRP)
+        assert 0x04 not in typecodes, typecodes
 
-    # z_importviewingkey refuses every unified viewing key and names its revision.
-    def refused(kind, revision, key):
-        assert_raises_message(
-            f"Unified {kind} viewing key import is not yet supported (ZIP 316 Revision {revision} key)",
-            node, "z_importviewingkey", key, "no")
+        # z_importviewingkey refuses every unified viewing key and names its revision.
+        def refused(kind, revision, key):
+            assert_raises_message(
+                f"Unified {kind} viewing key import is not yet supported (ZIP 316 Revision {revision} key)",
+                node, "z_importviewingkey", key, "no")
 
-    refused("full", 0, exported)
-    for items in (
-        [P2PKH_KEY],
-        [P2PKH_KEY, PQ_ITEM],
-        [P2PKH_KEY, EXPIRY_HEIGHT, EXPIRY_TIME],
-        [P2PKH_KEY, PQ_ITEM, EXPIRY_HEIGHT, EXPIRY_TIME],
-    ):
-        refused("incoming", 2, encode_ua(R2_UIVK_HRP, items))
-    refused("incoming", 0, encode_ua(R0_UIVK_HRP, [SAPLING_IVK]))
-    refused("full", 2, encode_ua(R2_UFVK_HRP, [P2PKH_KEY]))
-    # nu8-245: Common ignores the derivation metadata of a Revision 2 UFVK.
-    refused("full", 2, encode_ua(R2_UFVK_HRP, [P2PKH_KEY, SEED_FINGERPRINT, DERIVATION_PATHS]))
-    # nu8-246 and nu8-192: Common refuses a malformed P2SH item and a PQ item in a UFVK.
-    for items in ([P2SH_GARBAGE], [P2PKH_KEY, PQ_ITEM]):
+        refused("full", 0, exported)
+        for items in (
+            [P2PKH_KEY],
+            [P2PKH_KEY, PQ_ITEM],
+            [P2PKH_KEY, EXPIRY_HEIGHT, EXPIRY_TIME],
+            [P2PKH_KEY, PQ_ITEM, EXPIRY_HEIGHT, EXPIRY_TIME],
+        ):
+            refused("incoming", 2, encode_ua(R2_UIVK_HRP, items))
+        refused("incoming", 0, encode_ua(R0_UIVK_HRP, [SAPLING_IVK]))
+        refused("full", 2, encode_ua(R2_UFVK_HRP, [P2PKH_KEY]))
+        # nu8-245: Common ignores the derivation metadata of a Revision 2 UFVK.
+        refused("full", 2, encode_ua(R2_UFVK_HRP, [P2PKH_KEY, SEED_FINGERPRINT, DERIVATION_PATHS]))
+        # nu8-246 and nu8-192: Common refuses a malformed P2SH item and a PQ item in a UFVK.
+        for items in ([P2SH_GARBAGE], [P2PKH_KEY, PQ_ITEM]):
+            assert_raises_message("Invalid viewing key", node, "z_importviewingkey",
+                                  encode_ua(R2_UFVK_HRP, items), "no")
+        # A key for another network is no key here.
         assert_raises_message("Invalid viewing key", node, "z_importviewingkey",
-                              encode_ua(R2_UFVK_HRP, items), "no")
-    # A key for another network is no key here.
-    assert_raises_message("Invalid viewing key", node, "z_importviewingkey",
-                          encode_ua(R2_UIVK_TESTNET_HRP, [P2PKH_KEY]), "no")
+                              encode_ua(R2_UIVK_TESTNET_HRP, [P2PKH_KEY]), "no")
 
-    # Nothing was imported, so the views are unchanged.
-    assert_equal(node("z_exportviewingkey", pq), exported)
-    assert_equal(node("z_listunspent"), [])
-    stack.close()
+        # Nothing was imported, so the views are unchanged.
+        assert_equal(node("z_exportviewingkey", pq), exported)
+        assert_equal(node("z_listunspent"), [])
 
 
 def main(argv=None):

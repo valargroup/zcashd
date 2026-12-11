@@ -201,7 +201,7 @@ pub(crate) mod ffi {
         fn finish_bundle_assembly(
             assembler: Box<SaplingBundleAssembler>,
             binding_sig: [u8; 64],
-        ) -> Box<SaplingBundle>;
+        ) -> Result<Box<SaplingBundle>>;
 
         #[cxx_name = "Builder"]
         type SaplingBuilder;
@@ -329,8 +329,8 @@ pub(crate) mod ffi {
         fn anchor(self: &Bundle) -> [u8; 32];
         fn proof(self: &Bundle) -> Vec<u8>;
         fn binding_sig(self: &Bundle) -> [u8; 64];
-        fn validate_action_encodings(self: &Bundle) -> bool;
-        fn coinbase_outputs_are_valid(self: &Bundle) -> bool;
+        fn validate_action_encodings(self: &Bundle) -> Result<bool>;
+        fn coinbase_outputs_are_valid(self: &Bundle) -> Result<bool>;
     }
 
     #[namespace = "orchard"]
@@ -425,7 +425,7 @@ pub(crate) mod ffi {
         fn orchard_batch_validation_init(
             cache_store: bool,
             circuit_version: OrchardCircuitVersion,
-        ) -> Box<OrchardBatchValidator>;
+        ) -> Result<Box<OrchardBatchValidator>>;
         fn add_bundle(
             self: &mut OrchardBatchValidator,
             bundle: Box<Bundle>,
@@ -575,6 +575,7 @@ pub(crate) mod ffi {
         fn v7_parse(header: u32, stream: &mut CppStream<'_>) -> Result<Box<Tx>>;
         fn write(self: &Tx, stream: &mut CppStream<'_>) -> Result<()>;
         fn box_clone(self: &Tx) -> Result<Box<Tx>>;
+        fn recursive_dynamic_usage(self: &Tx) -> usize;
         fn shape(self: &Tx) -> Result<V7Shape>;
         fn rpc_fields(self: &Tx) -> Result<V7RpcFields>;
         fn legacy_transparent(self: &Tx) -> Result<Vec<u8>>;
@@ -715,6 +716,30 @@ pub(crate) mod ffi {
             legacy_spent: &[u8],
             pq_spent: &[u8],
         );
+        fn set_signed_sapling(
+            self: &mut V7TestBuilder,
+            spends: usize,
+            spend_value: u64,
+            outputs: usize,
+            output_value: u64,
+            legacy_spent: &[u8],
+            pq_spent: &[u8],
+        );
+        fn set_signed_orchard(
+            self: &mut V7TestBuilder,
+            outputs: usize,
+            value: u64,
+            legacy_spent: &[u8],
+            pq_spent: &[u8],
+        );
+        fn set_signed_ironwood(
+            self: &mut V7TestBuilder,
+            outputs: usize,
+            value: u64,
+            legacy_spent: &[u8],
+            pq_spent: &[u8],
+        );
+        fn set_bundle_flags(self: &mut V7TestBuilder, bundle_type: u32, flags: u8);
         fn set_coinbase(
             self: &mut V7TestBuilder,
             block_height: u32,
@@ -723,6 +748,12 @@ pub(crate) mod ffi {
             deposit_values: &[u64],
             fees: u64,
             coinbase_data: &[u8],
+        );
+        fn set_miner_poll(
+            self: &mut V7TestBuilder,
+            poll_digest: [u8; 16],
+            signal_codes: &[u8],
+            levels_of_support: &[u8],
         );
         fn set_delta(self: &mut V7TestBuilder, bundle_type: u32, value: i64);
         fn copy_shielded_bundles(self: &mut V7TestBuilder, tx: &[u8]) -> Result<()>;
@@ -847,16 +878,17 @@ pub(crate) mod ffi {
         #[cxx_name = "Builder"]
         type V7Builder;
 
-        /// Starts a v7 transaction for the block at `target_height`. An empty anchor
-        /// leaves out that pool.
+        /// Starts a v7 transaction for the block at `target_height` with `expiry_height`.
+        /// An empty anchor leaves out that pool.
         #[cxx_name = "new_builder"]
         fn new_v7_wallet_builder(
             network: &Network,
             target_height: u32,
+            expiry_height: u32,
             sapling_anchor: &[u8],
             ironwood_anchor: &[u8],
         ) -> Result<Box<V7Builder>>;
-        /// The ZIP 317 size of an input that spends a single-key coin under `scheme`.
+        /// The single-key `scriptSig` length in bytes for `scheme` (7,858 bytes for Bonsai).
         fn pq_single_key_script_size(scheme: u8) -> Result<u64>;
         fn add_legacy_input(
             self: &mut V7Builder,

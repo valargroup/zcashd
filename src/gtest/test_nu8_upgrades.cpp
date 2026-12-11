@@ -22,6 +22,7 @@
 #include "version.h"
 
 #include <rust/bridge.h>
+#include <rust/ffi_guard.h>
 
 #include <optional>
 #include <string>
@@ -218,11 +219,22 @@ TEST(NU8Upgrades, V6OrchardUnderPreNU63BranchRejects) {
         ASSERT_TRUE(tx.GetOrchardBundle().IsPresent());
         rejection = ContextualReject(tx, H, true);
         EXPECT_EQ(rejection, "bad-tx-consensus-branch-id-mismatch");
+    } catch (const RustPanicError& e) {
+        ADD_FAILURE() << "Unexpected Rust panic during parse: " << e.what();
+    } catch (const rust::Error& e) {
+        if (IsRustPanic(e)) {
+            ADD_FAILURE() << "Unexpected Rust panic during parse: " << e.what();
+        } else {
+            rejection = std::string("parse: ") + e.what();
+        }
     } catch (const std::exception& e) {
         rejection = std::string("parse: ") + e.what();
     }
-    ASSERT_TRUE(rejection.has_value());
-    RecordProperty("rejection", rejection.value());
+    EXPECT_TRUE(rejection.has_value());
+    if (rejection.has_value()) {
+        EXPECT_EQ(rejection->find(RUST_PANIC_PREFIX), std::string::npos) << *rejection;
+        RecordProperty("rejection", rejection.value());
+    }
 
     RegtestDeactivateNU8();
 }

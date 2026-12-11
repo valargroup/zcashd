@@ -31,8 +31,11 @@
 #include "wallet/wallet.h"
 #endif
 
+#include <algorithm>
 #include <stdint.h>
+#include <utility>
 #include <variant>
+#include <vector>
 
 #include <boost/assign/list_of.hpp>
 #include <boost/shared_ptr.hpp>
@@ -984,7 +987,7 @@ UniValue getblocksubsidy(const UniValue& params, bool fHelp)
     if (canopyActive) {
         KeyIO keyIO(Params());
         UniValue fundingstreams(UniValue::VARR);
-        UniValue lockboxstreams(UniValue::VARR);
+        std::vector<std::pair<uint32_t, UniValue>> lockboxEntries;
         auto fsinfos = consensus.GetActiveFundingStreams(nHeight);
         for (int idx = 0; idx < fsinfos.size(); idx++) {
             const auto& fsinfo = fsinfos[idx].first;
@@ -1018,7 +1021,7 @@ UniValue getblocksubsidy(const UniValue& params, bool fHelp)
                 },
                 [&](const Consensus::Lockbox& lockbox) {
                     // No address is provided for lockbox streams
-                    lockboxstreams.push_back(fsobj);
+                    lockboxEntries.emplace_back(lockbox.Id(), fsobj);
                     nLockboxTotal += nStreamAmount;
                 }
             });
@@ -1027,7 +1030,16 @@ UniValue getblocksubsidy(const UniValue& params, bool fHelp)
         if (fundingstreams.size() > 0) {
             result.pushKV("fundingstreams", fundingstreams);
         }
-        if (lockboxstreams.size() > 0) {
+        if (!lockboxEntries.empty()) {
+            // Order lockbox streams by ZIP 248 lockboxId (preserving stream order on ties).
+            std::stable_sort(
+                lockboxEntries.begin(),
+                lockboxEntries.end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; });
+            UniValue lockboxstreams(UniValue::VARR);
+            for (const auto& entry : lockboxEntries) {
+                lockboxstreams.push_back(entry.second);
+            }
             result.pushKV("lockboxstreams", lockboxstreams);
         }
     } else if (nHeight > 0 && nHeight <= consensus.GetLastFoundersRewardBlockHeight(nHeight)) {

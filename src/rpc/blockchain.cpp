@@ -123,7 +123,8 @@ static std::optional<UniValue> NSMValueBalanceDesc(
     UniValue rv(UniValue::VOBJ);
     rv.pushKV("id", "nsm");
     rv.pushKV("monitored",
-        nu7Height != Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT && height + 1 >= nu7Height);
+        nu7Height != Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT &&
+        int64_t(height) + 1 >= nu7Height);
     rv.pushKV("chainValue", ValueFromAmount(balance.value()));
     rv.pushKV("chainValueZat", balance.value());
     if (delta.has_value()) {

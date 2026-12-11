@@ -70,8 +70,11 @@ OrchardFullViewingKey OrchardSpendingKey::ToFullViewingKey() const {
 }
 
 std::array<uint8_t, 32> OrchardSpendingKey::ToBytes() const {
+    assert(inner.get() != nullptr);
     std::array<uint8_t, 32> bytes;
-    orchard_spending_key_to_bytes(inner.get(), bytes.data());
+    bool ok = orchard_spending_key_to_bytes(inner.get(), bytes.data());
+    assert(ok);
+    (void)ok;
     return bytes;
 }
 

@@ -16,6 +16,7 @@
 #include "wallet/pq_wallet.h"
 #include "wallet/wallet_build_entry.h"
 #include "zcash/address/mnemonic.h"
+#include "zcash/address/zip32.h"
 #include "zip317.h"
 
 // Lane im-wallet-4 (wd-20, case-218): the wallet builder entry point that `fz-cabi`
@@ -181,5 +182,93 @@ TEST(WalletBuildEntry, NoAbort)
         flipped[rng.randrange(flipped.size())] ^= 1 << rng.randrange(8);
         int stage = RunEntry(flipped).stage;
         EXPECT_TRUE(stage >= 0 && stage <= 2);
+    }
+
+    // Null pointer with zero or non-zero length must return MALFORMED without UB.
+    {
+        std::vector<unsigned char> txOut;
+        std::vector<uint256> anchorsOut;
+        std::string errorOut;
+        EXPECT_EQ(
+            BuildWalletTransactionForFuzz(nullptr, 0, txOut, anchorsOut, errorOut),
+            WALLET_BUILD_MALFORMED);
+        EXPECT_EQ(
+            BuildWalletTransactionForFuzz(nullptr, 4, txOut, anchorsOut, errorOut),
+            WALLET_BUILD_MALFORMED);
+    }
+
+    // nu8Height values that would narrow to negative int must be rejected as MALFORMED
+    // to avoid C++/Rust split-brain on upgrade activation.
+    for (uint32_t badNu8 : {0x80000000u, 0xFFFFFFFEu, 0xFFFFFFFFu}) {
+        auto bad = Case187();
+        bad.nu8Height = badNu8;
+        EXPECT_EQ(RunEntry(Serialize(bad)).stage, WALLET_BUILD_MALFORMED) << badNu8;
+    }
+
+    // Cross-account PQ coins must not be spent by ANY_TADDR or another account.
+    {
+        auto anyTaddr = Case187();
+        anyTaddr.fromAccount = -1;
+        EXPECT_EQ(RunEntry(Serialize(anyTaddr)).stage, WALLET_BUILD_REFUSED);
+
+        auto otherAccount = Case187();
+        otherAccount.accounts.resize(2);
+        otherAccount.accounts[1].pqKeys = 1;
+        otherAccount.pqCoins[0].account = 1;
+        otherAccount.pqCoins[0].commitment = Commitment(otherAccount.seedEntropy, 1, 0);
+        otherAccount.fromAccount = 0;
+        EXPECT_EQ(RunEntry(Serialize(otherAccount)).stage, WALLET_BUILD_REFUSED);
+
+        // When account 0 also has its own coin, only account 0's coin is spendable.
+        WalletBuildPqCoin ownCoin = otherAccount.pqCoins[0];
+        ownCoin.txid = uint256S("0202020202020202020202020202020202020202020202020202020202020202");
+        ownCoin.account = 0;
+        ownCoin.commitment = Commitment(otherAccount.seedEntropy, 0, 0);
+        otherAccount.pqCoins.push_back(ownCoin);
+        auto built = RunEntry(Serialize(otherAccount));
+        ASSERT_EQ(built.stage, WALLET_BUILD_BUILT) << built.error;
+        CDataStream ss(reinterpret_cast<const char*>(built.tx.data()),
+                       reinterpret_cast<const char*>(built.tx.data() + built.tx.size()),
+                       SER_NETWORK, PROTOCOL_VERSION);
+        CTransaction tx;
+        ss >> tx;
+        ASSERT_EQ(tx.GetPqPrevouts().size(), 1);
+        EXPECT_EQ(tx.GetPqPrevouts()[0], COutPoint(ownCoin.txid, ownCoin.n));
+    }
+
+    // Pre-NU8 Sapling recipient and pre-NU8 account Sapling change must never panic/abort
+    // across FFI even when Sapling proving parameters are not loaded.
+    {
+        WalletBuildRequest req;
+        req.nextHeight = 5;
+        req.nu8Height = 10;
+        req.seedEntropy.fill(0x21);
+        req.accounts.resize(1);
+        WalletBuildLegacyCoin legacy;
+        legacy.secretKey.fill(0x11);
+        legacy.value = 500000;
+        legacy.depth = 3;
+        req.legacyCoins.push_back(legacy);
+
+        RawHDSeed saplingSeed(32, 0x33);
+        auto saplingAddr = libzcash::SaplingExtendedSpendingKey::Master(
+            HDSeed(saplingSeed)).ToXFVK().DefaultAddress();
+        WalletBuildRecipient saplingRecipient;
+        saplingRecipient.address = KeyIO(Params()).EncodePaymentAddress(saplingAddr);
+        saplingRecipient.amount = 100000;
+        req.recipients.push_back(saplingRecipient);
+        req.fromAccount = -1;
+        auto saplingRes = RunEntry(Serialize(req));
+        EXPECT_TRUE(saplingRes.stage == WALLET_BUILD_REFUSED || saplingRes.stage == WALLET_BUILD_BUILT)
+            << saplingRes.error;
+
+        // Pre-NU8 send from account 0 to a P2PKH recipient generates Sapling change.
+        WalletBuildRequest changeReq = req;
+        changeReq.fromAccount = 0;
+        changeReq.recipients[0].address = KeyIO(Params()).EncodeDestination(
+            CKeyID(uint160(ParseHex("0102030405060708090a0b0c0d0e0f1011121314"))));
+        auto changeRes = RunEntry(Serialize(changeReq));
+        EXPECT_TRUE(changeRes.stage == WALLET_BUILD_REFUSED || changeRes.stage == WALLET_BUILD_BUILT)
+            << changeRes.error;
     }
 }

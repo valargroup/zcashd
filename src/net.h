@@ -97,9 +97,10 @@ CNode* FindNode(const std::string& addrName);
 CNode* FindNode(const CService& ip);
 CNode* ConnectNode(CAddress addrConnect, const char *pszDest = NULL);
 /**
- * Marks `node` as the sidecar peer if `strDest` is the one peer that `-connect` names.
- * zcashd-compat then logs a DoS verdict against it instead of disconnecting or banning it
- * (D-11). Nothing is marked when `-connect` is absent or names more than one peer.
+ * Marks outbound `node` as the sidecar peer if `strDest` is the one peer that `-connect`
+ * names. zcashd-compat then logs a DoS verdict against it instead of disconnecting or
+ * banning it (D-11). Nothing is marked for inbound peers, or when `-connect` is absent or
+ * names more than one peer.
  */
 void MarkSidecarPeer(CNode& node, const std::string& strDest);
 bool OpenNetworkConnection(const CAddress& addrConnect, CSemaphoreGrant *grantOutbound = NULL, const char *strDest = NULL, bool fOneShot = false);

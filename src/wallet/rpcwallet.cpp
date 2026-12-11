@@ -2052,13 +2052,16 @@ UniValue gettransaction(const UniValue& params, bool fHelp)
     auto pqOutputs = wtx.GetPqOutputs();
     if (!pqOutputs.empty() || !wtx.GetPqPrevouts().empty()) {
         KeyIO keyIO(Params());
-        bool fromMe = pwalletMain->IsFromMe(wtx);
+        bool fromMe = wtx.IsFromMe(filter);
         int depth = wtx.GetDepthInMainChain(asOfHeight);
         UniValue pqDetails(UniValue::VARR);
         for (size_t j = 0; j < pqOutputs.size(); ++j) {
             auto parsed = ParsePqOutputScript(pqOutputs[j].scriptPubKey);
             bool isMine = pwalletMain->GetPqOutputOrigin(pqOutputs[j]).has_value();
             if (!parsed.has_value() || (!isMine && !fromMe)) {
+                continue;
+            }
+            if (isMine && !wtx.IsCoinBase() && depth < 0) {
                 continue;
             }
             auto addr = pwalletMain->GetPaymentAddressForRecipient(
@@ -2221,26 +2224,34 @@ UniValue walletpassphrase(const UniValue& params, bool fHelp)
     // Alternately, find a way to make params[0] mlock()'d to begin with.
     strWalletPass = params[0].get_str().c_str();
 
-    if (strWalletPass.length() > 0)
-    {
-        if (!pwalletMain->Unlock(strWalletPass))
-            throw JSONRPCError(RPC_WALLET_PASSPHRASE_INCORRECT, "Error: The wallet passphrase entered was incorrect.");
-    }
-    else
+    if (strWalletPass.length() == 0)
         throw runtime_error(
             "walletpassphrase <passphrase> <timeout>\n"
             "Stores the wallet decryption key in memory for <timeout> seconds.");
 
-    // No need to check return values, because the wallet was unlocked above
-    pwalletMain->UpdateNullifierNoteMap();
-    pwalletMain->TopUpKeyPool();
-    // Find the payments to PQ keys that the unlock derived (ZIP 333 "Window").
-    pwalletMain->RescanForPqWatchKeys();
-
     int64_t nSleepTime = params[1].get_int64();
-    LOCK(cs_nWalletUnlockTime);
-    nWalletUnlockTime = GetTime() + nSleepTime;
-    RPCRunLater("lockwallet", boost::bind(LockWallet, pwalletMain), nSleepTime);
+
+    if (!pwalletMain->Unlock(strWalletPass))
+        throw JSONRPCError(RPC_WALLET_PASSPHRASE_INCORRECT, "Error: The wallet passphrase entered was incorrect.");
+
+    try {
+        // Arm the auto-lock timer before post-unlock work so a rescan failure
+        // cannot leave the wallet unlocked without a lock timer.
+        {
+            LOCK(cs_nWalletUnlockTime);
+            nWalletUnlockTime = GetTime() + nSleepTime;
+            RPCRunLater("lockwallet", boost::bind(LockWallet, pwalletMain), nSleepTime);
+        }
+
+        // No need to check return values, because the wallet was unlocked above
+        pwalletMain->UpdateNullifierNoteMap();
+        pwalletMain->TopUpKeyPool();
+        // Find the payments to PQ keys that the unlock derived (ZIP 333 "Window").
+        pwalletMain->RescanForPqWatchKeys();
+    } catch (...) {
+        LockWallet(pwalletMain);
+        throw;
+    }
 
     return NullUniValue;
 }
@@ -2942,7 +2953,10 @@ UniValue z_listunspent(const UniValue& params, bool fHelp)
 
         // If we don't include watchonly addresses, we must reject any address
         // for which we do not have the spending key.
-        if (!fIncludeWatchonly && !pwalletMain->HasSpendingKeys(noteFilter.value())) {
+        bool hasPqKeys = std::all_of(pqFilter->begin(), pqFilter->end(), [&](const auto& r) {
+            return r.scheme == PQ_SCHEME_BONSAI && pwalletMain->mapPqCommitments.count(r.commitment) > 0;
+        });
+        if (!fIncludeWatchonly && (!pwalletMain->HasSpendingKeys(noteFilter.value()) || !hasPqKeys)) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, string("Invalid parameter, spending key for an address does not belong to the wallet."));
         }
     } else {
@@ -3124,6 +3138,12 @@ UniValue fundrawtransaction(const UniValue& params, bool fHelp)
         DecodeHexTx(origTx, params[0].get_str());
     } catch (const std::exception& e) {
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, std::string("TX decode failed: ") + e.what());
+    }
+
+    // A v7 transaction serializes from its parsed form alone, so inputs and change
+    // outputs added by FundTransaction would not reach the returned hex.
+    if (origTx.IsV7()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "fundrawtransaction does not support v7 transactions");
     }
 
     bool includeWatching = false;
@@ -3434,9 +3454,10 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
             "\nof receiver types. An error will be returned if a different list of receiver"
             "\ntypes is requested.\n"
             "\nThe \"pq\" receiver type derives a ZIP 333 post-quantum (PQ) transparent key and"
-            "\nreturns a Revision 2 Unified Address that holds its receiver. A PQ address may"
-            "\nalso hold \"orchard\", and never \"p2pkh\" or \"sapling\". The Orchard receiver at the"
-            "\nsame diversifier index joins only if no other address has shown it, so check"
+            "\nreturns a Revision 2 Unified Address that holds its receiver. A PQ address never"
+            "\nholds \"p2pkh\" or \"sapling\", and always pairs with the account's \"orchard\""
+            "\nreceiver at the same diversifier index unless another address at that index has"
+            "\nalready shown Orchard (even if only [\"pq\"] was requested), so check"
             "\n\"receiver_types\" in the result. The wallet issues a new PQ receiver only after a"
             "\npayment to the previous one settles; until then this returns an error. Passing the"
             "\ndiversifier_index of an issued PQ address shows that address again. Reusing one"
@@ -3517,6 +3538,9 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
         j = libzcash::diversifier_index_t(parsed_diversifier_index);
     }
 
+    EnsureWalletIsUnlocked();
+    EnsureWalletIsBackedUp(Params());
+
     // The default changes at NU8, so an address made earlier at this index keeps the
     // receiver types it was made with.
     if (defaultReceiverTypes && j.has_value()) {
@@ -3557,7 +3581,9 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
             UniValue j;
             j.setNumStr(ArbitraryIntStr(std::vector(addr.second.begin(), addr.second.end())));
             result.pushKV("diversifier_index", j);
-            // A PQ address may leave out a requested Orchard receiver.
+            // A PQ address always pairs with the account's Orchard receiver at the same
+            // diversifier index unless another address at that index has already shown
+            // Orchard, so report the actual receiver types of the returned address.
             receiverTypes = addr.first.GetKnownReceiverTypes();
         },
         [&](WalletUAGenerationError err) {
@@ -3607,14 +3633,18 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
             std::string strErr;
             switch (err) {
                 case UnifiedAddressGenerationError::NoAddressForDiversifier:
-                    strErr = tfm::format(
-                        "Error: no address at diversifier index %s.",
-                        ArbitraryIntStr(std::vector(j.value().begin(), j.value().end())));
+                    strErr = j.has_value()
+                        ? tfm::format(
+                            "Error: no address at diversifier index %s.",
+                            ArbitraryIntStr(std::vector(j.value().begin(), j.value().end())))
+                        : "Error: no address at the selected diversifier index.";
                     break;
                 case UnifiedAddressGenerationError::InvalidTransparentChildIndex:
-                    strErr = tfm::format(
-                        "Error: diversifier index %s cannot generate an address with a transparent receiver.",
-                        ArbitraryIntStr(std::vector(j.value().begin(), j.value().end())));
+                    strErr = j.has_value()
+                        ? tfm::format(
+                            "Error: diversifier index %s cannot generate an address with a transparent receiver.",
+                            ArbitraryIntStr(std::vector(j.value().begin(), j.value().end())))
+                        : "Error: the selected diversifier index cannot generate an address with a transparent receiver.";
                     break;
                 case UnifiedAddressGenerationError::ShieldedReceiverNotFound:
                     strErr = tfm::format(
@@ -4450,12 +4480,12 @@ UniValue z_getbalanceforaccount(const UniValue& params, bool fHelp)
         (t.IsIronwood() ? ironwoodBalance : orchardBalance) += t.GetNoteValue();
     }
 
-    // FindSpendableInputs selects PQ coins (ZIP 273) only for a selector that names them,
-    // and they stay out of "transparent" (wd-8).
-    auto pqSelector = pwalletMain->ZTXOSelectorForAccount(
-        account, false, TransparentCoinbasePolicy::Allow, {libzcash::ReceiverType::PQ});
-    CAmount pqBalance = pwalletMain->FindSpendableInputs(
-        pqSelector.value(), minconf, asOfHeight).GetPqTotal();
+    // PQ coins (ZIP 273) stay out of "transparent" (wd-8).
+    CAmount pqBalance = 0;
+    for (const auto& coin : pwalletMain->GetUnspentPqCoins(
+            asOfHeight, minconf, INT_MAX, account, /*includeLocked=*/false)) {
+        pqBalance += coin.value;
+    }
 
     UniValue pools(UniValue::VOBJ);
     auto renderBalance = [&](std::string poolName, CAmount balance) {
@@ -4537,9 +4567,9 @@ UniValue z_gettotalbalance(const UniValue& params, bool fHelp)
     // A wallet that never derived a PQ key keeps today's output (D-7).
     if (!pwalletMain->mapPqKeys.empty()) {
         CAmount nPqBalance = 0;
-        for (const auto& coin : pwalletMain->GetUnspentPqCoins(std::nullopt, nMinDepth, INT_MAX)) {
-            // Locked coins stay out, as in "transparent" and z_getbalanceforaccount.
-            if (pwalletMain->IsLockedCoin(coin.outpoint.hash, coin.outpoint.n)) continue;
+        // Locked coins stay out, as in "transparent" and z_getbalanceforaccount.
+        for (const auto& coin : pwalletMain->GetUnspentPqCoins(
+                std::nullopt, nMinDepth, INT_MAX, std::nullopt, /*includeLocked=*/false)) {
             nPqBalance += coin.value;
         }
         result.pushKV("pq", FormatMoney(nPqBalance));
@@ -4899,9 +4929,12 @@ UniValue z_viewtransaction(const UniValue& params, bool fHelp)
         if (!coin.has_value()) {
             continue;
         }
-        auto parsed = ParsePqOutputScript(coin.value().first.scriptPubKey).value();
+        auto parsed = ParsePqOutputScript(coin.value().first.scriptPubKey);
+        if (!parsed.has_value()) {
+            continue;
+        }
         auto addr = pwalletMain->GetPaymentAddressForRecipient(
-            pqPrevouts[j].hash, libzcash::PqTransparentReceiver(parsed.scheme, parsed.commitment));
+            pqPrevouts[j].hash, libzcash::PqTransparentReceiver(parsed.value().scheme, parsed.value().commitment));
         CAmount value = coin.value().first.nValue;
 
         UniValue entry(UniValue::VOBJ);
@@ -4920,7 +4953,7 @@ UniValue z_viewtransaction(const UniValue& params, bool fHelp)
 
     // The wallet shows a PQ output that pays another wallet only if it funded the
     // transaction, as it recovers only its own shielded outputs.
-    bool fromMe = pwalletMain->IsFromMe(wtx);
+    bool fromMe = wtx.IsFromMe(ISMINE_ALL);
     auto pqOutputs = wtx.GetPqOutputs();
     for (size_t j = 0; j < pqOutputs.size(); ++j) {
         auto parsed = ParsePqOutputScript(pqOutputs[j].scriptPubKey);
@@ -5249,7 +5282,6 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
 
     std::set<PaymentAddress> recipientAddrs;
     std::vector<Payment> recipients;
-    bool hasTransparentRecipient = false;
     CAmount nTotalOut = 0;
     size_t nOrchardOutputs = 0;
     for (const UniValue& o : outputs.getValues()) {
@@ -5282,32 +5314,6 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, amount must be positive");
         }
 
-        hasTransparentRecipient = hasTransparentRecipient || examine(addr.value(), match {
-            [](const CKeyID &) { return true; },
-            [](const CScriptID &) { return true; },
-            [&](const UnifiedAddress &ua) {
-                auto preferredRecipient =
-                    ua.GetPreferredRecipientAddress(chainparams.GetConsensus(), nextBlockHeight);
-                // From NU8 the wallet pays a Bonsai PQ receiver unless an Orchard receiver
-                // comes first. A PQ receiver is transparent (ZIP 316), so a send to one never
-                // selects coinbase coins.
-                auto pq = ua.GetPqReceiver();
-                if (pq.has_value() && pq->scheme == PQ_SCHEME_BONSAI
-                    && chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU8)
-                    && !(preferredRecipient.has_value()
-                         && std::holds_alternative<libzcash::OrchardRawAddress>(preferredRecipient.value()))) {
-                    return true;
-                }
-                return preferredRecipient.has_value()
-                        && examine(preferredRecipient.value(), match {
-                            [](const CKeyID &) { return true; },
-                            [](const CScriptID &) { return true; },
-                            [](const auto &) { return false; }
-                        });
-            },
-            [](const auto &) { return false; }
-        });
-
         recipients.push_back(Payment(addr.value(), nAmount, memo));
         nTotalOut += nAmount;
     }
@@ -5330,6 +5336,46 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
         }
     }
 
+    const bool ironwoodSweep =
+        IsIronwoodSweepPayment(*pwalletMain, recipients) &&
+        chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU6_3);
+    const bool nu8Active =
+        chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU8);
+    // A PQ Unified Address holds only PQ coins (its Orchard receiver, if paired, is not
+    // spent without Ironwood enabled), so from NU8 PaysIronwoodFromPq pays any recipient's
+    // Orchard receiver into Ironwood (iw6-2).
+    const bool pqSender = nu8Active && sender.has_value()
+        && std::holds_alternative<UnifiedAddress>(*sender)
+        && std::get<UnifiedAddress>(*sender).GetPqReceiver().has_value();
+    bool hasTransparentRecipient = false;
+    for (const auto& recipient : recipients) {
+        hasTransparentRecipient = hasTransparentRecipient || examine(recipient.GetAddress(), match {
+            [](const CKeyID &) { return true; },
+            [](const CScriptID &) { return true; },
+            [&](const UnifiedAddress &ua) {
+                auto preferredRecipient =
+                    ua.GetPreferredRecipientAddress(chainparams.GetConsensus(), nextBlockHeight);
+                // From NU8 the wallet pays a Bonsai PQ receiver unless Ironwood actually
+                // handles an Orchard receiver first. A PQ receiver is transparent (ZIP 316),
+                // so a send to one never selects coinbase coins.
+                auto pq = ua.GetPqReceiver();
+                if (pq.has_value() && pq->scheme == PQ_SCHEME_BONSAI && nu8Active
+                    && !((ironwoodSweep || pqSender)
+                         && preferredRecipient.has_value()
+                         && std::holds_alternative<libzcash::OrchardRawAddress>(preferredRecipient.value()))) {
+                    return true;
+                }
+                return preferredRecipient.has_value()
+                        && examine(preferredRecipient.value(), match {
+                            [](const CKeyID &) { return true; },
+                            [](const CScriptID &) { return true; },
+                            [](const auto &) { return false; }
+                        });
+            },
+            [](const auto &) { return false; }
+        });
+    }
+
     auto strategy =
         ResolveTransactionStrategy(
                 ReifyPrivacyPolicy(
@@ -5346,9 +5392,7 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
         [](const CScriptID&) { return true; },
         [](const auto&) { return false; },
     });
-    if (params.size() < 5 && fEnableLegacyPrivacyStrategy && transparentSender &&
-        IsIronwoodSweepPayment(*pwalletMain, recipients) &&
-        chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU6_3)) {
+    if (params.size() < 5 && fEnableLegacyPrivacyStrategy && transparentSender && ironwoodSweep) {
         strategy = TransactionStrategy(PrivacyPolicy::AllowFullyTransparent);
     }
 
@@ -5428,7 +5472,6 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
     // From NU8 a payout may also pay PQ receivers, through the v7 builder (case-185).
     std::optional<TransactionStrategy> ironwoodPayoutStrategy;
     const auto* ua = sender ? std::get_if<UnifiedAddress>(&*sender) : nullptr;
-    const bool nu8Active = chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU8);
     if (ua && ua->GetReceiversAsParsed().size() == 1 && ua->GetOrchardReceiver() &&
         std::all_of(recipientAddrs.begin(), recipientAddrs.end(), [&](const PaymentAddress& addr) {
             if (std::holds_alternative<CKeyID>(addr) || std::holds_alternative<CScriptID>(addr)) {
@@ -6162,11 +6205,21 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
         if (!allInputs.sproutNoteEntries.empty() || !allInputs.saplingNoteEntries.empty()) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot merge notes together with PQ coins.");
         }
+        auto pqReceiverAccount = [&](const libzcash::UnifiedAddress& ua)
+            -> std::optional<libzcash::AccountId> {
+            auto pq = ua.GetPqReceiver();
+            if (!pq.has_value()) {
+                return std::nullopt;
+            }
+            auto meta = pwalletMain->GetUFVKMetadataForReceiver(pq.value());
+            if (!meta.has_value()) {
+                return std::nullopt;
+            }
+            return pwalletMain->GetUnifiedAccountId(meta->GetUFVKId());
+        };
         std::optional<libzcash::AccountId> account;
         for (const auto& ua : pqSources) {
-            auto selector = pwalletMain->ZTXOSelectorForAddress(
-                    ua, true, TransparentCoinbasePolicy::Allow, UnifiedAccountSpendingPolicy::AnyAddresses);
-            auto sourceAccount = selector.has_value() ? pwalletMain->FindAccountForSelector(selector.value()) : std::nullopt;
+            auto sourceAccount = pqReceiverAccount(ua);
             if (!sourceAccount.has_value() || sourceAccount.value() == ZCASH_LEGACY_ACCOUNT
                 || (account.has_value() && account.value() != sourceAccount.value())) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "PQ addresses to merge must belong to one account of this wallet.");
@@ -6174,14 +6227,8 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
             account = sourceAccount;
         }
         const auto* destUa = std::get_if<libzcash::UnifiedAddress>(&destaddress.value());
-        std::optional<libzcash::AccountId> destAccount;
-        if (destUa != nullptr && destUa->GetPqReceiver().has_value()) {
-            auto destSelector = pwalletMain->ZTXOSelectorForAddress(
-                    *destUa, true, TransparentCoinbasePolicy::Allow, UnifiedAccountSpendingPolicy::AnyAddresses);
-            if (destSelector.has_value()) {
-                destAccount = pwalletMain->FindAccountForSelector(destSelector.value());
-            }
-        }
+        std::optional<libzcash::AccountId> destAccount =
+            destUa != nullptr ? pqReceiverAccount(*destUa) : std::nullopt;
         if (destAccount != account) {
             throw JSONRPCError(
                     RPC_INVALID_PARAMETER,
@@ -6191,9 +6238,15 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
         // although a payment to the same address prefers its Orchard receiver (case-192,
         // case-189; iw6-2).
         // A PQ receiver needs a Revision 2 address (ZIP 316), as the destination is.
+        // Preserve metadata items (such as ZIP 316 expiry metadata) so they are still checked.
         libzcash::UnifiedAddress pqOnly(destUa->GetRevision());
         if (!pqOnly.AddReceiver(destUa->GetPqReceiver().value())) {
             throw JSONRPCError(RPC_INTERNAL_ERROR, "Could not form the destination's PQ receiver.");
+        }
+        for (const auto& item : destUa->GetMetadataItems()) {
+            if (!pqOnly.AddMetadataItem(item)) {
+                throw JSONRPCError(RPC_INTERNAL_ERROR, "Could not preserve the destination's metadata.");
+            }
         }
         recipient.first = pqOnly;
         // A PQ merge pays a transparent receiver, so it leaves PQ coinbase coins out where

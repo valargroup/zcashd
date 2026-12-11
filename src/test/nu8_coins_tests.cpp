@@ -2,13 +2,21 @@
 #include "test/nu8_pq_spend.h"
 
 #include "coins.h"
+#include "fs.h"
 #include "primitives/block.h"
 #include "script/standard.h"
 #include "streams.h"
 #include "txdb.h"
 #include "txmempool.h"
+#include "util/system.h"
 
 #include <rust/bridge.h>
+#include <rust/ffi_guard.h>
+#include <rust/init.h>
+
+#include <array>
+#include <limits>
+#include <vector>
 
 // Lane coins-1: PQ coins on a regtest chain mined across the NU8 height H. Blocks spend
 // PQ coins in chains, twice, and across reorgs, and DisconnectBlock restores each coin with
@@ -60,14 +68,15 @@ const CScript& OpOneBody()
 }
 
 /**
- * A v7 transaction with the NU8 branch ID and no fee. Legacy outputs pay P2SH(OP_TRUE);
+ * A v7 transaction with the NU8 branch ID and `fee`. Legacy outputs pay P2SH(OP_TRUE);
  * PQ outputs commit to OpOneBody().
  */
 CMutableTransaction V7(
     const std::vector<Spent>& legacyInputs,
     const std::vector<Spent>& pqInputs,
     const std::vector<CAmount>& legacyOutputs,
-    const std::vector<CAmount>& pqOutputs)
+    const std::vector<CAmount>& pqOutputs,
+    CAmount fee = 0)
 {
     const auto legacySig = ToBytes(CScript() << ToByteVector(OpTrue()));
     const auto pqSig = ToBytes(nu8_pq::InputScript({}, OpOneBody()));
@@ -90,6 +99,7 @@ CMutableTransaction V7(
     for (CAmount value : pqOutputs) {
         builder->add_pq_output(value, pqCommitment);
     }
+    builder->set_fee(fee);
 
     const auto bytes = builder->build();
     CDataStream ss(
@@ -132,13 +142,17 @@ struct Nu8CoinsSetup : public Nu8ChainSetup {
     CAmount fundValue = 0;
 
     /**
-     * Mines `txs` in the next block after a coinbase from the block template, and returns
+     * Mines `txs` in the next block after a coinbase claiming `totalFees`, and returns
      * the reject reason, or nullopt if the block became the tip.
      */
-    std::optional<std::string> MineWith(const std::vector<CMutableTransaction>& txs)
+    std::optional<std::string> MineWith(const std::vector<CMutableTransaction>& txs, CAmount totalFees = 0)
     {
         auto tmpl = Template();
-        tmpl->block.vtx.resize(1);
+        boost::shared_ptr<CReserveScript> script(new CReserveScript());
+        script->reserveScript = coinbaseScript;
+        tmpl->block.vtx.clear();
+        tmpl->block.vtx.push_back(
+            CreateCoinbaseTransaction(Params(), totalFees, 0, script, chainActive.Height() + 1));
         for (const auto& tx : txs) {
             tmpl->block.vtx.push_back(tx);
         }
@@ -165,9 +179,9 @@ struct Nu8CoinsSetup : public Nu8ChainSetup {
         return std::nullopt;
     }
 
-    void MineRequired(const std::vector<CMutableTransaction>& txs)
+    void MineRequired(const std::vector<CMutableTransaction>& txs, CAmount totalFees = 0)
     {
-        const auto reject = MineWith(txs);
+        const auto reject = MineWith(txs, totalFees);
         BOOST_REQUIRE_MESSAGE(!reject.has_value(), "block rejected: " + reject.value_or(""));
     }
 
@@ -389,6 +403,374 @@ BOOST_AUTO_TEST_CASE(undo_restores_mixed_outputs_with_their_kinds)
     LOCK(cs_main);
     for (const uint256& tid : ts) {
         BOOST_CHECK(!pcoinsTip->HaveCoins(tid));
+    }
+}
+
+// End-to-end PQ mempool, conflict, block assembly, non-zero v7 fee_delta, and ZIP 209
+// supply accounting: AcceptToMemoryPool indexes PQ prevouts, mempool.check verifies them,
+// conflicting PQ spends reject with txn-mempool-conflict, mining from the mempool pays
+// MinerFeeShare and clears the mempool, and mining a conflicting PQ spend recursively
+// evicts the mempool conflict and its PQ descendant via removeConflicts.
+BOOST_AUTO_TEST_CASE(pq_mempool_chain_conflicts_and_fees)
+{
+    struct Zip209Guard {
+        bool previous;
+        explicit Zip209Guard(bool enabled) : previous(Params().ZIP209Enabled())
+        {
+            UpdateRegtestZIP209EnabledForTesting(enabled);
+        }
+        ~Zip209Guard() { UpdateRegtestZIP209EnabledForTesting(previous); }
+    } zip209(true);
+
+    struct MempoolSanityGuard {
+        uint32_t previous;
+        MempoolSanityGuard() : previous(mempool.GetCheckFrequency())
+        {
+            mempool.setSanityCheck(1.0);
+        }
+        ~MempoolSanityGuard()
+        {
+            mempool.setSanityCheck(static_cast<double>(previous) / 4294967295.0);
+        }
+    } sanityGuard;
+    BOOST_REQUIRE_EQUAL(mempool.GetCheckFrequency(), std::numeric_limits<uint32_t>::max());
+
+    auto submit = [](const CMutableTransaction& mtx, CValidationState& state, bool* missingInputs = nullptr) {
+        LOCK(cs_main);
+        return AcceptToMemoryPool(Params(), mempool, state, CTransaction(mtx), false, missingInputs);
+    };
+
+    Fund();
+    const CAmount v = fundValue;
+    const CAmount pqValue = 50000;
+    const CAmount parentFee = 10000;
+    const CAmount childFee = 15000;
+    const CAmount conflictFee = 10000;
+
+    const auto parent = V7({FundCoin(0)}, {}, {v - pqValue - parentFee}, {pqValue}, parentFee);
+    const COutPoint parentPq(Txid(parent), 1);
+    const auto child = V7({}, {{parentPq, pqValue}}, {}, {pqValue - childFee}, childFee);
+    const auto conflict = V7({}, {{parentPq, pqValue}}, {pqValue - conflictFee}, {}, conflictFee);
+
+    // Submitting child before parent reports missing inputs via PQ prevouts.
+    {
+        CValidationState state;
+        bool missingInputs = false;
+        BOOST_CHECK(!submit(child, state, &missingInputs));
+        BOOST_CHECK(!state.IsInvalid());
+        BOOST_CHECK(missingInputs);
+    }
+
+    // Accept parent then child into the mempool and verify all invariants.
+    {
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(submit(parent, state), state.GetRejectReason());
+        BOOST_CHECK(mempool.exists(Txid(parent)));
+        LOCK(cs_main);
+        mempool.check(pcoinsTip);
+    }
+    {
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(submit(child, state), state.GetRejectReason());
+        BOOST_CHECK(mempool.exists(Txid(child)));
+        BOOST_CHECK(!mempool.HasNoInputsOf(CTransaction(child)));
+        LOCK(cs_main);
+        {
+            LOCK(mempool.cs);
+            BOOST_CHECK_EQUAL(mempool.mapNextTx.count(parentPq), size_t(1));
+        }
+        mempool.check(pcoinsTip);
+    }
+
+    // A conflicting PQ spend of parent's PQ coin rejects with txn-mempool-conflict.
+    {
+        CValidationState state;
+        BOOST_CHECK(!submit(conflict, state));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "txn-mempool-conflict");
+        BOOST_CHECK(!mempool.exists(Txid(conflict)));
+        BOOST_CHECK(mempool.exists(Txid(child)));
+        LOCK(cs_main);
+        mempool.check(pcoinsTip);
+    }
+
+    // Mine directly from the mempool and verify fee_delta / ZIP 209 supply accounting.
+    CAmount supplyBefore = 0;
+    CAmount transparentBefore = 0;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(chainActive.Tip()->nChainTotalSupply.has_value());
+        BOOST_REQUIRE(chainActive.Tip()->nChainTransparentValue.has_value());
+        supplyBefore = chainActive.Tip()->nChainTotalSupply.value();
+        transparentBefore = chainActive.Tip()->nChainTransparentValue.value();
+    }
+
+    const CBlock block = MineBlock();
+    BOOST_REQUIRE_EQUAL(block.vtx.size(), size_t(3));
+    BOOST_CHECK(block.vtx[1].GetHash() == Txid(parent));
+    BOOST_CHECK(block.vtx[2].GetHash() == Txid(child));
+    BOOST_CHECK(!mempool.exists(Txid(parent)));
+    BOOST_CHECK(!mempool.exists(Txid(child)));
+    BOOST_CHECK_EQUAL(mempool.size(), size_t(0));
+    {
+        LOCK(cs_main);
+        mempool.check(pcoinsTip);
+        const CBlockIndex* tip = chainActive.Tip();
+        const auto& consensus = Params().GetConsensus();
+        const CAmount totalFees = parentFee + childFee;
+        BOOST_CHECK(Params().ZIP209Enabled());
+        BOOST_CHECK_EQUAL(
+            block.vtx[0].GetValueOut() + tip->nLockboxValue,
+            consensus.GetBlockSubsidy(tip->nHeight) + consensus.MinerFeeShare(tip->nHeight, totalFees));
+        BOOST_REQUIRE(tip->nTransparentValue.has_value());
+        BOOST_REQUIRE(tip->nChainSupplyDelta.has_value());
+        BOOST_REQUIRE(tip->nChainTotalSupply.has_value());
+        BOOST_REQUIRE(tip->nChainTransparentValue.has_value());
+        BOOST_CHECK_EQUAL(tip->nTransparentValue.value(), block.vtx[0].GetValueOut() - totalFees);
+        BOOST_CHECK_EQUAL(
+            tip->nChainTransparentValue.value(),
+            transparentBefore + block.vtx[0].GetValueOut() - totalFees);
+        BOOST_CHECK_EQUAL(
+            tip->nChainSupplyDelta.value(),
+            block.vtx[0].GetValueOut() + tip->nLockboxValue - totalFees);
+        BOOST_CHECK_EQUAL(
+            tip->nChainTotalSupply.value(),
+            supplyBefore + tip->nChainSupplyDelta.value());
+        const CAmount poolSum =
+            tip->nChainTransparentValue.value() +
+            tip->nChainSproutValue.value() +
+            tip->nChainSaplingValue.value() +
+            tip->nChainOrchardValue.value() +
+            tip->nChainIronwoodValue.value() +
+            tip->nChainLockboxValue.value();
+        BOOST_CHECK_EQUAL(tip->nChainTotalSupply.value(), poolSum);
+    }
+
+    const COutPoint confirmedPq(Txid(child), 0);
+    CAmount confirmedPqValue = -1;
+    BOOST_CHECK_EQUAL(TipCoin(confirmedPq, &confirmedPqValue), Kind::Pq);
+    BOOST_CHECK_EQUAL(confirmedPqValue, pqValue - childFee);
+
+    // Submit a 2-tx PQ mempool chain spending confirmedPq, then mine a conflicting PQ spend
+    // with a non-zero v7 fee to verify mempool.removeForBlock / removeConflicts evicts both.
+    const auto memChild1 = V7({}, {{confirmedPq, confirmedPqValue}}, {}, {confirmedPqValue - 10000}, 10000);
+    const auto memChild2 = V7({}, {{COutPoint(Txid(memChild1), 0), confirmedPqValue - 10000}}, {}, {confirmedPqValue - 20000}, 10000);
+    {
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(submit(memChild1, state), state.GetRejectReason());
+        BOOST_REQUIRE_MESSAGE(submit(memChild2, state), state.GetRejectReason());
+        BOOST_CHECK_EQUAL(mempool.size(), size_t(2));
+        LOCK(cs_main);
+        mempool.check(pcoinsTip);
+    }
+
+    const CAmount blockConflictFee = 7000;
+    const auto blockConflict = V7(
+        {}, {{confirmedPq, confirmedPqValue}}, {}, {confirmedPqValue - blockConflictFee}, blockConflictFee);
+    MineRequired({blockConflict}, blockConflictFee);
+    BOOST_CHECK(!mempool.exists(Txid(memChild1)));
+    BOOST_CHECK(!mempool.exists(Txid(memChild2)));
+    BOOST_CHECK_EQUAL(mempool.size(), size_t(0));
+    BOOST_CHECK_EQUAL(TipCoin(confirmedPq), Kind::None);
+    CAmount conflictOutValue = -1;
+    BOOST_CHECK_EQUAL(TipCoin(COutPoint(Txid(blockConflict), 0), &conflictOutValue), Kind::Pq);
+    BOOST_CHECK_EQUAL(conflictOutValue, confirmedPqValue - blockConflictFee);
+    {
+        LOCK(cs_main);
+        mempool.check(pcoinsTip);
+        const CBlockIndex* tip = chainActive.Tip();
+        BOOST_REQUIRE(tip->nChainTotalSupply.has_value());
+        BOOST_REQUIRE(tip->nChainTransparentValue.has_value());
+        const CAmount poolSum =
+            tip->nChainTransparentValue.value() +
+            tip->nChainSproutValue.value() +
+            tip->nChainSaplingValue.value() +
+            tip->nChainOrchardValue.value() +
+            tip->nChainIronwoodValue.value() +
+            tip->nChainLockboxValue.value();
+        BOOST_CHECK_EQUAL(tip->nChainTotalSupply.value(), poolSum);
+    }
+}
+
+// End-to-end v7 shielded digests in AcceptToMemoryPool and ConnectBlock: a SignedSapling
+// v7 transaction spending a PQ coin is accepted on its real PQ coin, rejected on a
+// tampered binding signature or misdescribed PQ coin, and maps a `v7::precompute` panic
+// to a local `state.Error` with 0 DoS in both mempool and block validation.
+BOOST_AUTO_TEST_CASE(v7_signed_sapling_pq_mempool_and_block)
+{
+    // TestingSetup initializes verifying keys only; load Sapling proving keys once here.
+    {
+        const fs::path sprout_groth16 = ZC_GetParamsDir() / "sprout-groth16.params";
+        const auto sprout_groth16_str = sprout_groth16.native();
+        init::zksnark_params(
+            rust::String(
+                reinterpret_cast<const codeunit*>(sprout_groth16_str.data()),
+                sprout_groth16_str.size()),
+            true);
+    }
+
+    auto encodeOutputs = [](const std::vector<CTxOut>& outputs) {
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << outputs;
+        return std::vector<uint8_t>(ss.begin(), ss.end());
+    };
+
+    struct ArmedPanicGuard {
+        explicit ArmedPanicGuard(const char* entry) { ffi_guard::test_only_arm_panic(entry); }
+        ~ArmedPanicGuard() { ffi_guard::test_only_disarm_panic(); }
+    };
+
+    auto submit = [](const CMutableTransaction& mtx, CValidationState& state) {
+        LOCK(cs_main);
+        return AcceptToMemoryPool(Params(), mempool, state, CTransaction(mtx), false, nullptr);
+    };
+
+    Fund();
+    const CAmount pqValue = 50000;
+    const CAmount pqOutputValue = 30000;
+    const CAmount fee = 20000;
+    // ZIP 219 forbids negative Sapling valueBalance in v7 (SaplingBalanceNegative), so use
+    // zero-value Sapling outputs while still exercising real proofs and binding signatures
+    // over the spent PQ coin.
+    const CAmount saplingOutputValue = 0;
+    const auto fundPq = V7({FundCoin(0)}, {}, {fundValue - pqValue}, {pqValue});
+    MineRequired({fundPq});
+    const COutPoint pqOut(Txid(fundPq), 1);
+    BOOST_REQUIRE_EQUAL(TipCoin(pqOut), Kind::Pq);
+
+    CTxOut realPqCoin;
+    {
+        LOCK(cs_main);
+        CCoins coins;
+        BOOST_REQUIRE(pcoinsTip->GetCoins(pqOut.hash, coins));
+        BOOST_REQUIRE(coins.IsAvailable(pqOut.n));
+        realPqCoin = coins.vout[pqOut.n];
+    }
+    BOOST_REQUIRE_EQUAL(realPqCoin.nValue, pqValue);
+
+    auto buildSignedSapling = [&](const CTxOut& signedPqCoin) {
+        const auto pqSig = ToBytes(nu8_pq::InputScript({}, OpOneBody()));
+        const auto legacyBytes = encodeOutputs({});
+        const auto pqBytes = encodeOutputs({signedPqCoin});
+        auto builder = v7_test::new_builder();
+        builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
+        builder->add_pq_input(
+            HashBytes(pqOut.hash), pqOut.n, {pqSig.data(), pqSig.size()}, SEQUENCE_FINAL, pqValue);
+        builder->add_pq_output(pqOutputValue, nu8_pq::CommitmentTo(OpOneBody()));
+        builder->set_fee(fee);
+        builder->set_signed_sapling_outputs(
+            2, saplingOutputValue, {legacyBytes.data(), legacyBytes.size()}, {pqBytes.data(), pqBytes.size()});
+        const auto bytes = builder->build();
+        CDataStream ss(
+            reinterpret_cast<const char*>(bytes.data()),
+            reinterpret_cast<const char*>(bytes.data() + bytes.size()),
+            SER_NETWORK, PROTOCOL_VERSION);
+        CMutableTransaction mtx;
+        ss >> mtx;
+        BOOST_REQUIRE(mtx.v7Data.has_value());
+        return mtx;
+    };
+
+    const CMutableTransaction validTx = buildSignedSapling(realPqCoin);
+    const CMutableTransaction wrongCoinTx = buildSignedSapling(CTxOut(pqValue + 1, realPqCoin.scriptPubKey));
+
+    // Mutate only the binding signature of validTx, preserving proofs and structure.
+    CMutableTransaction tamperedSigTx;
+    {
+        const CTransaction validImmutable(validTx);
+        const auto sig = validImmutable.GetSaplingBundle().GetDetails().binding_sig();
+        std::vector<uint8_t> origSig(sig.begin(), sig.end());
+        std::vector<uint8_t> badSig = origSig;
+        badSig[0] ^= 0x01;
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << validImmutable;
+        const std::vector<uint8_t> raw(ss.begin(), ss.end());
+        const auto mutated = v7_test::mutate(
+            {raw.data(), raw.size()}, {origSig.data(), origSig.size()}, {badSig.data(), badSig.size()});
+        CDataStream out(
+            reinterpret_cast<const char*>(mutated.data()),
+            reinterpret_cast<const char*>(mutated.data() + mutated.size()),
+            SER_NETWORK, PROTOCOL_VERSION);
+        out >> tamperedSigTx;
+        BOOST_REQUIRE(tamperedSigTx.v7Data.has_value());
+    }
+
+    // Both tampered binding sig and misdescribed PQ coin reject in mempool and ConnectBlock.
+    for (const auto& invalidTx : {tamperedSigTx, wrongCoinTx}) {
+        CValidationState state;
+        int nDoS = 0;
+        BOOST_CHECK(!submit(invalidTx, state));
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 100);
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-sapling-bundle-authorization");
+        BOOST_CHECK(!mempool.exists(Txid(invalidTx)));
+
+        BOOST_CHECK_EQUAL(
+            MineWith({invalidTx}, fee).value_or("connected"),
+            "bad-sapling-bundle-authorization");
+        BOOST_CHECK_EQUAL(TipCoin(pqOut), Kind::Pq);
+    }
+
+    // Armed panic in v7::precompute maps to a local state.Error (0 DoS) in AcceptToMemoryPool.
+    {
+        ArmedPanicGuard armed("v7::precompute");
+        CValidationState state;
+        int nDoS = 0;
+        BOOST_CHECK(!submit(validTx, state));
+        BOOST_CHECK(state.IsError());
+        BOOST_CHECK(!state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 0);
+        BOOST_CHECK(!mempool.exists(Txid(validTx)));
+    }
+
+    // Armed panic in v7::precompute maps to a local state.Error (0 DoS) in ConnectBlock.
+    {
+        auto tmpl = Template();
+        boost::shared_ptr<CReserveScript> script(new CReserveScript());
+        script->reserveScript = coinbaseScript;
+        tmpl->block.vtx.clear();
+        tmpl->block.vtx.push_back(
+            CreateCoinbaseTransaction(Params(), fee, 0, script, chainActive.Height() + 1));
+        tmpl->block.vtx.push_back(validTx);
+        unsigned int extraNonce = 0;
+        IncrementExtraNonce(tmpl.get(), chainActive.Tip(), extraNonce, Params().GetConsensus());
+        CBlock block = tmpl->block;
+        Solve(block);
+
+        ArmedPanicGuard armed("v7::precompute");
+        LOCK(cs_main);
+        CValidationState state;
+        int nDoS = 0;
+        BOOST_CHECK(!TestNewBlockAtTipValidity(state, Params(), block, false));
+        BOOST_CHECK(state.IsError());
+        BOOST_CHECK(!state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 0);
+    }
+
+    // Valid SignedSapling v7 tx spending the PQ coin is accepted into mempool and mined.
+    CAmount saplingBefore = 0;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(chainActive.Tip()->nChainSaplingValue.has_value());
+        saplingBefore = chainActive.Tip()->nChainSaplingValue.value();
+    }
+    {
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(submit(validTx, state), state.GetRejectReason());
+        BOOST_CHECK(mempool.exists(Txid(validTx)));
+    }
+    const CBlock block = MineBlock();
+    BOOST_REQUIRE_EQUAL(block.vtx.size(), size_t(2));
+    BOOST_CHECK(block.vtx[1].GetHash() == Txid(validTx));
+    BOOST_CHECK(!mempool.exists(Txid(validTx)));
+    BOOST_CHECK_EQUAL(mempool.size(), size_t(0));
+    BOOST_CHECK_EQUAL(TipCoin(pqOut), Kind::None);
+    BOOST_CHECK_EQUAL(TipCoin(COutPoint(Txid(validTx), 0)), Kind::Pq);
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(chainActive.Tip()->nChainSaplingValue.has_value());
+        BOOST_CHECK_EQUAL(
+            chainActive.Tip()->nChainSaplingValue.value(),
+            saplingBefore + 2 * saplingOutputValue);
     }
 }
 
