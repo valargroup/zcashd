@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "chainparams.h"
+#include "chainparamsbase.h"
 #include "coins.h"
 #include "consensus/validation.h"
 #include "crypto/sha256.h"
@@ -23,6 +24,7 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -43,8 +45,67 @@ std::string Name(uint32_t code)
                                          : "code " + std::to_string(code);
 }
 
-// Compares script error codes by name, so that a failure names both errors.
-#define EXPECT_VERDICT(code, expected) EXPECT_EQ(Name(code), Name(expected))
+::testing::AssertionResult VerdictEquals(
+    const char* codeExpr, const char* expectedExpr, uint32_t code, uint32_t expected)
+{
+    if (code == expected) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << codeExpr << " (" << code << ": " << Name(code) << ") vs "
+           << expectedExpr << " (" << expected << ": " << Name(expected) << ")";
+}
+
+// Compares script error codes numerically, naming both on failure.
+#define EXPECT_VERDICT(code, expected) EXPECT_PRED_FORMAT2(VerdictEquals, code, expected)
+
+/** Restores the previously selected chain parameters on scope exit, if any were set. */
+class ParamsRestoreGuard
+{
+    std::optional<std::string> previous;
+
+public:
+    ParamsRestoreGuard()
+    {
+        if (AreBaseParamsConfigured()) {
+            previous = Params().NetworkIDString();
+        }
+    }
+    ~ParamsRestoreGuard()
+    {
+        if (previous.has_value()) {
+            SelectParams(*previous);
+        }
+    }
+    ParamsRestoreGuard(const ParamsRestoreGuard&) = delete;
+    ParamsRestoreGuard& operator=(const ParamsRestoreGuard&) = delete;
+};
+
+/** Erases a temporary `mapBlockIndex` entry on scope exit. */
+class BlockIndexEraseGuard
+{
+    uint256 hash;
+
+public:
+    explicit BlockIndexEraseGuard(const uint256& hashIn) : hash(hashIn) {}
+    ~BlockIndexEraseGuard() { mapBlockIndex.erase(hash); }
+    BlockIndexEraseGuard(const BlockIndexEraseGuard&) = delete;
+    BlockIndexEraseGuard& operator=(const BlockIndexEraseGuard&) = delete;
+};
+
+/** Verifies legacy input 0 of `spend` through `CScriptCheck::V7Legacy`. */
+ScriptError VerifyLegacyViaCheck(const Spend& spend)
+{
+    auto txdata = spend.Precompute();
+    CCoins coins;
+    coins.vout.resize(spend.tx.vin.at(0).prevout.n + 1);
+    coins.vout[spend.tx.vin[0].prevout.n] = spend.legacy.at(0).coin;
+    CScriptCheck check = CScriptCheck::V7Legacy(coins, spend.tx, 0, &txdata);
+    const bool ok = check();
+    EXPECT_FALSE(check.IsLocalFailure());
+    EXPECT_EQ(ok, check.GetScriptError() == SCRIPT_ERR_OK);
+    return check.GetScriptError();
+}
 
 constexpr CAmount COIN_VALUE = 10000;
 
@@ -263,6 +324,9 @@ TEST(NU8Scripts, InputScriptAndBodySizeLimits)
 // reached: the input, the body and 201 copies of at most 520 bytes stay under 300 KB.
 TEST(NU8Scripts, PushCountAndStackDepth)
 {
+    EXPECT_STREQ(
+        ScriptErrorString(SCRIPT_ERR_CLEANSTACK),
+        "Stack size must be exactly one after execution");
     const CScript one = CScript() << OP_1;
     for (size_t arguments : {999, 1000}) {
         const std::vector<Bytes> empties(arguments, Bytes());
@@ -824,6 +888,7 @@ TEST(NU8Scripts, ChecksRunOnSmallThreadStacks)
 // parameters of every network, through the check job and through Common directly.
 TEST(NU8Scripts, PqSpendVerifiesUnderEveryNetworkKind)
 {
+    ParamsRestoreGuard paramsGuard;
     const Seed seed = KeySeed(15);
     Spend spend = SingleKeySpend(seed);
     spend.SignSingleKey(0, seed);
@@ -842,6 +907,7 @@ TEST(NU8Scripts, PqSpendVerifiesUnderEveryNetworkKind)
 // inputs before the PQ inputs. A check that cannot run is a local error, not a verdict.
 TEST(NU8Scripts, V7InputFailureSkipsTheRetries)
 {
+    ParamsRestoreGuard paramsGuard;
     SelectParams(CBaseChainParams::REGTEST);
     const auto& consensus = Params().GetConsensus();
 
@@ -849,6 +915,7 @@ TEST(NU8Scripts, V7InputFailureSkipsTheRetries)
     CBlockIndex fakeIndex{block};
     const uint256 blockHash = block.GetHash();
     mapBlockIndex.insert(std::make_pair(blockHash, &fakeIndex));
+    BlockIndexEraseGuard indexGuard(blockHash);
 
     // Outputs 0 and 1 are legacy coins that pass only without the standard flags and that
     // always fail; output 2 is a PQ coin committing to OP_1.
@@ -932,5 +999,116 @@ TEST(NU8Scripts, V7InputFailureSkipsTheRetries)
     EXPECT_TRUE(check.IsLocalFailure());
     EXPECT_TRUE(flag);
 
-    mapBlockIndex.erase(blockHash);
+    std::atomic<bool> nullDataFlag{false};
+    CScriptCheck nullDataCheck = CScriptCheck::Pq(spend.tx, 0, nullptr);
+    nullDataCheck.SetLocalFailureFlag(&nullDataFlag);
+    EXPECT_FALSE(nullDataCheck());
+    EXPECT_TRUE(nullDataCheck.IsLocalFailure());
+    EXPECT_TRUE(nullDataFlag);
+}
+
+// ZIP 248 ("Bundle-local rules"): v7 legacy inputs run with `SigHashAllOnly`, so any
+// non-empty signature whose hash type is not `SIGHASH_ALL` aborts with
+// `SCRIPT_ERR_SIG_HASHTYPE`—even under `OP_NOT`—while an empty signature evaluates to false.
+TEST(NU8Scripts, V7LegacySigHashAllOnly)
+{
+    const CKey key = CKey::TestOnlyRandomKey(true);
+    const CScript p2pk = CScript() << ToByteVector(key.GetPubKey()) << OP_CHECKSIG;
+    const CScript p2pkNot = CScript() << ToByteVector(key.GetPubKey()) << OP_CHECKSIG << OP_NOT;
+
+    auto buildFor = [](const CScript& scriptPubKey) {
+        Spend spend;
+        spend.legacy.push_back({TestPrevout(1), CTxOut(COIN_VALUE, scriptPubKey), CScript()});
+        spend.outputs.push_back(LegacyOutput(COIN_VALUE, CScript() << OP_TRUE));
+        return spend.Build();
+    };
+    auto checkBoth = [](const Spend& spend, ScriptError expected, const std::string& label) {
+        EXPECT_VERDICT(spend.VerifyLegacy(0), expected) << "VerifyLegacy: " << label;
+        EXPECT_VERDICT(VerifyLegacyViaCheck(spend), expected) << "V7Legacy: " << label;
+    };
+
+    Spend spend = buildFor(p2pk);
+    std::vector<unsigned char> baseSig;
+    ASSERT_TRUE(key.Sign(spend.LegacyDigest(0), baseSig));
+
+    {
+        std::vector<unsigned char> sigAll = baseSig;
+        sigAll.push_back(SIGHASH_ALL);
+        spend.SetLegacyScriptSig(0, CScript() << sigAll);
+        checkBoth(spend, SCRIPT_ERR_OK, "SIGHASH_ALL");
+    }
+
+    const std::vector<std::pair<unsigned char, std::string>> forbiddenHashTypes{
+        {SIGHASH_NONE, "SIGHASH_NONE"},
+        {SIGHASH_SINGLE, "SIGHASH_SINGLE"},
+        {SIGHASH_ALL | SIGHASH_ANYONECANPAY, "SIGHASH_ALL|ANYONECANPAY"},
+        {SIGHASH_NONE | SIGHASH_ANYONECANPAY, "SIGHASH_NONE|ANYONECANPAY"},
+        {SIGHASH_SINGLE | SIGHASH_ANYONECANPAY, "SIGHASH_SINGLE|ANYONECANPAY"},
+    };
+    for (const auto& [hashType, label] : forbiddenHashTypes) {
+        std::vector<unsigned char> sig = baseSig;
+        sig.push_back(hashType);
+        spend.SetLegacyScriptSig(0, CScript() << sig);
+        checkBoth(spend, SCRIPT_ERR_SIG_HASHTYPE, label);
+    }
+
+    // An empty signature evaluates to false rather than failing the hash-type check.
+    spend.SetLegacyScriptSig(0, CScript() << OP_0);
+    checkBoth(spend, SCRIPT_ERR_EVAL_FALSE, "empty sig");
+
+    // Inside `OP_CHECKSIG OP_NOT`: an empty signature evaluates to false (so OP_NOT yields
+    // true), while non-SIGHASH_ALL signatures must still abort with SCRIPT_ERR_SIG_HASHTYPE.
+    Spend notSpend = buildFor(p2pkNot);
+    std::vector<unsigned char> notBaseSig;
+    ASSERT_TRUE(key.Sign(notSpend.LegacyDigest(0), notBaseSig));
+
+    notSpend.SetLegacyScriptSig(0, CScript() << OP_0);
+    checkBoth(notSpend, SCRIPT_ERR_OK, "empty sig under OP_NOT");
+
+    for (const auto& [hashType, label] : forbiddenHashTypes) {
+        std::vector<unsigned char> sig = notBaseSig;
+        sig.push_back(hashType);
+        notSpend.SetLegacyScriptSig(0, CScript() << sig);
+        checkBoth(notSpend, SCRIPT_ERR_SIG_HASHTYPE, label + " under OP_NOT");
+    }
+}
+
+// v7 legacy inputs run with `CHECKLOCKTIMEVERIFY` wired to `tx.nLockTime` and the legacy
+// input's own `IsFinal()` in `CScriptCheck::operator()()`.
+TEST(NU8Scripts, V7LegacyCltvReadsTheV7LockTime)
+{
+    constexpr uint32_t NONFINAL = SEQUENCE_FINAL - 1;
+    const CScript opOne = CScript() << OP_1;
+    struct Row {
+        int64_t argument;
+        uint32_t lockTime;
+        uint32_t legacySequence;
+        uint32_t pqSequence;
+        ScriptError expected;
+    };
+    const std::vector<Row> rows{
+        {100, 100, NONFINAL, NONFINAL, SCRIPT_ERR_OK},
+        {100, 101, NONFINAL, NONFINAL, SCRIPT_ERR_OK},
+        {100, 99, NONFINAL, NONFINAL, SCRIPT_ERR_UNSATISFIED_LOCKTIME},
+        {100, 500000000, NONFINAL, NONFINAL, SCRIPT_ERR_UNSATISFIED_LOCKTIME},
+        {100, 100, SEQUENCE_FINAL, NONFINAL, SCRIPT_ERR_UNSATISFIED_LOCKTIME},
+        {100, 100, NONFINAL, SEQUENCE_FINAL, SCRIPT_ERR_OK},
+        {500000001, 500000001, NONFINAL, NONFINAL, SCRIPT_ERR_OK},
+        {500000001, 500000000, NONFINAL, NONFINAL, SCRIPT_ERR_UNSATISFIED_LOCKTIME},
+        {500000001, 100, NONFINAL, NONFINAL, SCRIPT_ERR_UNSATISFIED_LOCKTIME},
+        {-1, 100, NONFINAL, NONFINAL, SCRIPT_ERR_NEGATIVE_LOCKTIME},
+    };
+    for (const auto& row : rows) {
+        const CScript scriptPubKey = CScript() << row.argument << OP_CHECKLOCKTIMEVERIFY << OP_DROP << OP_TRUE;
+        Spend spend;
+        spend.lockTime = row.lockTime;
+        spend.legacy.push_back({TestPrevout(1), CTxOut(COIN_VALUE, scriptPubKey), CScript(), row.legacySequence});
+        spend.pq.push_back({TestPrevout(0), PqCoin(COIN_VALUE, opOne), InputScript({}, opOne), row.pqSequence});
+        spend.outputs.push_back(LegacyOutput(2 * COIN_VALUE, CScript() << OP_TRUE));
+        spend.Build();
+        EXPECT_VERDICT(spend.VerifyLegacy(0), row.expected)
+            << "VerifyLegacy: " << row.argument << " " << row.lockTime << " " << row.legacySequence << " " << row.pqSequence;
+        EXPECT_VERDICT(VerifyLegacyViaCheck(spend), row.expected)
+            << "V7Legacy: " << row.argument << " " << row.lockTime << " " << row.legacySequence << " " << row.pqSequence;
+    }
 }

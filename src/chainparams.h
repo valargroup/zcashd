@@ -287,4 +287,9 @@ void UpdateRegtestNSMReissuanceHeightForTesting(std::optional<int> nHeight);
  */
 MapCheckpoints UpdateRegtestCheckpointsForTesting(const MapCheckpoints& checkpoints);
 
+/**
+ * For tests only: enables or disables regtest ZIP 209 turnstile and supply consistency checks.
+ */
+void UpdateRegtestZIP209EnabledForTesting(bool enabled);
+
 #endif // BITCOIN_CHAINPARAMS_H

@@ -21,6 +21,7 @@
 
 use std::convert::TryFrom;
 use std::io::{self, Cursor, Read, Write};
+use std::mem;
 use std::sync::Arc;
 
 use transparent::{bundle::TxOut, pq::ParameterSet, sighash::SighashType};
@@ -163,8 +164,11 @@ impl Tx {
             .write(&mut bytes)
             .map_err(|e| format!("Failed to write v7 transaction: {}", e))?;
         // Common writes the header and version group ID first, as it read them.
+        let body = bytes
+            .get(8..)
+            .ok_or_else(|| "Failed to write v7 transaction: missing header".to_string())?;
         writer
-            .write_all(&bytes[8..])
+            .write_all(body)
             .map_err(|e| format!("Failed to write v7 transaction: {}", e))
     }
 
@@ -172,6 +176,65 @@ impl Tx {
         guard_result("v7::Tx::box_clone", || {
             Ok::<_, String>(Box::new(Tx(self.0.clone())))
         })
+    }
+
+    /// Returns an estimate of the dynamically-allocated Rust heap memory used by this
+    /// parsed v7 transaction (the `Box<Tx>`, `Arc<Transaction>`, and the heap buffers
+    /// inside its transparent, PQ, shielded, and coinbase bundles).
+    ///
+    /// Infallible memory-usage estimate mirroring `sapling::Bundle::recursive_dynamic_usage`
+    /// and `orchard_bundle::Bundle::recursive_dynamic_usage`.
+    pub(crate) fn recursive_dynamic_usage(&self) -> usize {
+        let tx = self.inner();
+        let mut usage = mem::size_of::<Self>()
+            .saturating_add(2 * mem::size_of::<usize>())
+            .saturating_add(mem::size_of::<Transaction>());
+
+        if let Some(bundle) = tx.transparent_bundle() {
+            usage = usage.saturating_add(bundle.vin.capacity().saturating_mul(mem::size_of::<
+                transparent::bundle::TxIn<transparent::bundle::Authorized>,
+            >()));
+            for input in &bundle.vin {
+                usage = usage.saturating_add(input.script_sig().0 .0.capacity());
+            }
+            usage = usage.saturating_add(
+                bundle
+                    .vout
+                    .capacity()
+                    .saturating_mul(mem::size_of::<transparent::bundle::TxOut>()),
+            );
+            for output in &bundle.vout {
+                usage = usage.saturating_add(output.script_pubkey().0 .0.capacity());
+            }
+        }
+
+        if let Some(pq) = tx.pq_parts() {
+            usage = usage.saturating_add(mem::size_of_val(pq.inputs()));
+            for input in pq.inputs() {
+                usage = usage.saturating_add(input.script_sig().0 .0.capacity());
+            }
+            usage = usage.saturating_add(mem::size_of_val(pq.outputs()));
+        }
+
+        if let Some(bundle) = tx.sapling_bundle() {
+            usage = usage.saturating_add(crate::sapling::bundle_heap_usage(bundle));
+        }
+        if let Some(bundle) = tx.orchard_bundle() {
+            usage = usage.saturating_add(crate::orchard_bundle::bundle_heap_usage(bundle));
+        }
+        if let Some(bundle) = tx.ironwood_bundle() {
+            usage = usage.saturating_add(crate::orchard_bundle::bundle_heap_usage(bundle));
+        }
+
+        if let Some(cb) = tx.coinbase_bundle() {
+            usage = usage.saturating_add(mem::size_of_val(cb.lockbox_deposits()));
+            usage = usage.saturating_add(cb.coinbase_data().len());
+            if let Some(poll) = cb.miner_poll() {
+                usage = usage.saturating_add(mem::size_of_val(poll.signals()));
+            }
+        }
+
+        usage
     }
 
     /// Returns the fields that C++ copies into `V7Data`.
@@ -200,7 +263,7 @@ impl Tx {
                     .iter()
                     .map(|output| {
                         let mut script = [0; 34];
-                        script[0] = PQ_FORMAT_0;
+                        script[0] = output.format();
                         script[1] = output.scheme();
                         script[2..].copy_from_slice(output.commitment());
                         PqOutput {
@@ -449,11 +512,12 @@ pub(crate) fn read_outputs(bytes: &[u8], what: &str) -> Result<Vec<TxOut>, Strin
 /// The PQ coin that zcashd stores as `out`, or `None` if `out` is not a PQ coin.
 pub(crate) fn pq_coin(out: &TxOut) -> Option<PqTxOut> {
     let script = &out.script_pubkey().0 .0;
-    if script.len() + 8 != PqTxOut::SERIALIZED_SIZE {
+    if script.len() != PqTxOut::SERIALIZED_SIZE - 8 {
         return None;
     }
-    let mut encoded = out.value().to_i64_le_bytes().to_vec();
-    encoded.extend_from_slice(script);
+    let mut encoded = [0u8; PqTxOut::SERIALIZED_SIZE];
+    encoded[..8].copy_from_slice(&out.value().to_i64_le_bytes());
+    encoded[8..].copy_from_slice(script);
     PqTxOut::read(&encoded[..]).ok()
 }
 
@@ -487,6 +551,23 @@ impl Precomputed {
 
 impl V7Digests {
     fn new(tx: &Transaction, legacy_spent: Vec<TxOut>, pq_spent: &[TxOut]) -> Result<Self, String> {
+        let legacy_inputs = tx.transparent_bundle().map_or(0, |b| b.vin.len());
+        if legacy_spent.len() != legacy_inputs {
+            return Err(format!(
+                "No v7 signature digests: expected {} legacy coins, got {}",
+                legacy_inputs,
+                legacy_spent.len(),
+            ));
+        }
+        let pq_input_count = tx.pq_parts().map_or(0, |p| p.inputs().len());
+        if pq_spent.len() != pq_input_count {
+            return Err(format!(
+                "No v7 signature digests: expected {} PQ coins, got {}",
+                pq_input_count,
+                pq_spent.len(),
+            ));
+        }
+
         let pq_spent = pq_spent
             .iter()
             .enumerate()
@@ -927,7 +1008,10 @@ mod tests {
         address::Script,
         bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut},
     };
-    use zcash_primitives::transaction::{v7::V7Fields, TransactionData};
+    use zcash_primitives::transaction::{
+        v7::{V7Fields, PQ_FORMAT_0},
+        TransactionData,
+    };
     use zcash_protocol::{
         consensus::{BlockHeight, BranchId},
         value::{ZatBalance, Zatoshis},
@@ -940,7 +1024,7 @@ mod tests {
     use super::{parse_after_header, rule_code, stub, v7_precompute, Tx, PQ_FORMAT_0, V7_HEADER};
     use crate::{
         bridge::ffi::RuleCode,
-        ffi_guard::{test_only_arm_panic, test_only_disarm_panic, PANIC_PREFIX},
+        ffi_guard::{ArmedPanicGuard, PANIC_PREFIX},
         test_harness_ffi::test_only_v7_builder,
     };
 
@@ -1192,6 +1276,59 @@ mod tests {
         )));
     }
 
+    /// When a v7 transaction omits `transparent_bundle` (no legacy inputs or outputs),
+    /// passing a non-empty `legacy_spent` still leaves the digests unavailable rather than
+    /// being silently ignored.
+    #[test]
+    fn non_empty_legacy_spent_rejected_without_transparent_bundle() {
+        // PQ-only v7 transaction: 1 PQ input, 1 PQ output, no legacy transparent bundle.
+        let mut pq_only = test_only_v7_builder();
+        pq_only.add_pq_input([7; 32], 0, &[0x51], u32::MAX, 1000);
+        pq_only.add_pq_output(1000, [0x44; 32]);
+        let bytes = pq_only.build().unwrap();
+        let tx = parse_after_header(V7_HEADER, &bytes[8..]).unwrap();
+        assert!(tx.inner().transparent_bundle().is_none());
+
+        assert!(
+            v7_precompute(&tx, &encode(&[]), &encode(&[pq_coin(1000, 0x33)]))
+                .unwrap()
+                .digests()
+                .is_ok()
+        );
+        assert!(
+            v7_precompute(&tx, &encode(&[coin(1000)]), &encode(&[pq_coin(1000, 0x33)]))
+                .unwrap()
+                .digests()
+                .is_err()
+        );
+        assert!(v7_precompute(&tx, &encode(&[]), &encode(&[]))
+            .unwrap()
+            .digests()
+            .is_err());
+
+        // Shielded-only v7 transaction: no legacy bundle and no PQ inputs.
+        let mut shielded_only = test_only_v7_builder();
+        shielded_only.set_sapling(1, 1, 0);
+        let bytes = shielded_only.build().unwrap();
+        let tx = parse_after_header(V7_HEADER, &bytes[8..]).unwrap();
+        assert!(tx.inner().transparent_bundle().is_none());
+
+        assert!(v7_precompute(&tx, &encode(&[]), &encode(&[]))
+            .unwrap()
+            .digests()
+            .is_ok());
+        assert!(v7_precompute(&tx, &encode(&[coin(1000)]), &encode(&[]))
+            .unwrap()
+            .digests()
+            .is_err());
+        assert!(
+            v7_precompute(&tx, &encode(&[]), &encode(&[pq_coin(1000, 0x33)]))
+                .unwrap()
+                .digests()
+                .is_err()
+        );
+    }
+
     /// case-79: the position of a PQ input in its digest takes two bytes, so input 65,535
     /// has a digest and input 65,536 has none (`SighashError::IndexOutOfRange`). The input
     /// caps keep a valid transaction far below either.
@@ -1214,9 +1351,56 @@ mod tests {
 
     #[test]
     fn stubs_run_under_the_guard() {
-        test_only_arm_panic("v7::test_stub");
+        let _armed = ArmedPanicGuard::arm("v7::test_stub");
         let err = stub::<()>("v7::test_stub").unwrap_err();
-        test_only_disarm_panic();
         assert!(err.starts_with(PANIC_PREFIX));
+    }
+
+    #[test]
+    fn recursive_dynamic_usage_tracks_pq_payload() {
+        use transparent::pq::ParameterSet;
+        use zcash_primitives::transaction::v7::{PqParts, PqTxIn, PqTxOut};
+
+        let make_pq = |sig_len: usize| {
+            let mut fields = V7Fields::default();
+            fields.value_deltas.transparent = ZatBalance::from_i64(1000).unwrap();
+            fields.value_deltas.fee = ZatBalance::from_i64(-1000).unwrap();
+            let mut encoded_script = Vec::new();
+            zcash_encoding::Vector::write(&mut encoded_script, &vec![0x51u8; sig_len], |w, b| {
+                std::io::Write::write_all(w, &[*b])
+            })
+            .unwrap();
+            let pq_script = Script::read(&encoded_script[..]).unwrap();
+            let data = TransactionData::from_parts_v7_with_pq(
+                BranchId::Nu8,
+                0,
+                BlockHeight::from_u32(100),
+                None,
+                None,
+                None,
+                None,
+                fields,
+                Some(PqParts::from_parts(
+                    vec![PqTxIn::from_parts(OutPoint::new([2; 32], 0), pq_script, 0)],
+                    vec![PqTxOut::new(
+                        Zatoshis::from_u64(5000).unwrap(),
+                        ParameterSet::from_scheme(1).unwrap(),
+                        [3; 32],
+                    )],
+                )),
+            )
+            .unwrap();
+            let tx = data.freeze().unwrap();
+            let mut bytes = Vec::new();
+            tx.write(&mut bytes).unwrap();
+            let parsed = parse_after_header(V7_HEADER, &bytes[8..]).unwrap();
+            (parsed, bytes.len())
+        };
+
+        let (small, small_wire) = make_pq(32);
+        let (large, large_wire) = make_pq(16_384);
+        assert!(small.recursive_dynamic_usage() >= small_wire);
+        assert!(large.recursive_dynamic_usage() >= large_wire);
+        assert!(large.recursive_dynamic_usage() - small.recursive_dynamic_usage() >= 16_384 - 32);
     }
 }

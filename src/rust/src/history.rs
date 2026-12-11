@@ -55,8 +55,10 @@ fn dispatch<S, T>(
     v1: impl FnOnce(S) -> T,
     v2: impl FnOnce(S) -> T,
     v3: impl FnOnce(S) -> T,
-) -> T {
-    match BranchId::try_from(cbranch).unwrap() {
+) -> Result<T, String> {
+    let branch_id = BranchId::try_from(cbranch)
+        .map_err(|_| format!("unknown consensus branch id {:#010x}", cbranch))?;
+    Ok(match branch_id {
         BranchId::Sprout
         | BranchId::Overwinter
         | BranchId::Sapling
@@ -67,7 +69,7 @@ fn dispatch<S, T>(
         // Listed explicitly so that a new upgrade must choose its node format. NU8 keeps
         // the V3 format, as Zakura does (`zakura-chain/src/history_tree.rs`).
         BranchId::Nu6_3 | BranchId::Nu7 | BranchId::Nu8 => v3(input),
-    }
+    })
 }
 
 fn construct_mmr_tree<V: Version>(
@@ -125,7 +127,7 @@ pub(crate) fn append(
             |buf_ret| append_inner::<V1>(cbranch, t_len, indices, nodes, new_node_bytes, buf_ret),
             |buf_ret| append_inner::<V2>(cbranch, t_len, indices, nodes, new_node_bytes, buf_ret),
             |buf_ret| append_inner::<V3>(cbranch, t_len, indices, nodes, new_node_bytes, buf_ret),
-        )
+        )?
     })
 }
 
@@ -201,7 +203,7 @@ pub(crate) fn remove(
             |()| remove_inner::<V1>(cbranch, t_len, indices, nodes, p_len),
             |()| remove_inner::<V2>(cbranch, t_len, indices, nodes, p_len),
             |()| remove_inner::<V3>(cbranch, t_len, indices, nodes, p_len),
-        )
+        )?
     })
 }
 
@@ -247,7 +249,7 @@ fn hash_node(
             |()| hash_node_inner::<V1>(cbranch, node_bytes),
             |()| hash_node_inner::<V2>(cbranch, node_bytes),
             |()| hash_node_inner::<V3>(cbranch, node_bytes),
-        )
+        )?
     })
 }
 
@@ -263,18 +265,27 @@ fn hash_node_inner<V: Version>(
 
 #[cfg(test)]
 mod tests {
-    use super::dispatch;
+    use super::{dispatch, hash_node};
+    use crate::ffi_guard::PANIC_PREFIX;
 
     /// NU7 adds no shielded pool, so its history nodes keep the V3 (Ironwood) format.
     #[test]
     fn nu7_history_nodes_use_v3() {
-        assert_eq!(dispatch(0x7719_0ad9, (), |_| 1, |_| 2, |_| 3), 3);
+        assert_eq!(dispatch(0x7719_0ad9, (), |_| 1, |_| 2, |_| 3), Ok(3));
     }
 
     /// NU8 adds no shielded pool either. Zakura starts the NU8 history tree with V3 nodes
     /// (`zakura-chain/src/history_tree.rs:164,263`), so zcashd-compat must too.
     #[test]
     fn nu8_history_nodes_use_v3() {
-        assert_eq!(dispatch(0x42e1_3092, (), |_| 1, |_| 2, |_| 3), 3);
+        assert_eq!(dispatch(0x42e1_3092, (), |_| 1, |_| 2, |_| 3), Ok(3));
+    }
+
+    #[test]
+    fn unknown_branch_id_returns_plain_error() {
+        assert!(dispatch(0xdead_beef, (), |_| 1, |_| 2, |_| 3).is_err());
+        let err = hash_node(0xdead_beef, &[0u8; zcash_history::MAX_NODE_DATA_SIZE]).unwrap_err();
+        assert!(!err.starts_with(PANIC_PREFIX), "unexpected panic: {}", err);
+        assert!(err.contains("0xdeadbeef"), "unexpected error: {}", err);
     }
 }

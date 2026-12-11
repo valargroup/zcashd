@@ -66,11 +66,13 @@ static void Nu8PqVerifyFullBlock(benchmark::State& state)
         blocks++;
     }
 
-    const double perBlockMs = std::chrono::duration<double, std::milli>(elapsed).count() / blocks;
-    std::cout << "Nu8PqVerifyFullBlock: " << INPUTS << " PQ inputs in " << blockBytes
-              << " transaction bytes; " << perBlockMs << " ms per block, "
-              << perBlockMs * 1000 / INPUTS << " us per verification, over " << blocks << " blocks"
-              << std::endl;
+    if (blocks > 0) {
+        const double perBlockMs = std::chrono::duration<double, std::milli>(elapsed).count() / blocks;
+        std::cout << "Nu8PqVerifyFullBlock: " << INPUTS << " PQ inputs in " << blockBytes
+                  << " transaction bytes; " << perBlockMs << " ms per block, "
+                  << perBlockMs * 1000 / INPUTS << " us per verification, over " << blocks << " blocks"
+                  << std::endl;
+    }
 }
 
 BENCHMARK(Nu8PqVerifyFullBlock);

@@ -1139,8 +1139,8 @@ public:
         return checkpointData.mapCheckpoints;
     }
 
-    void SetRegTestZIP209Enabled() {
-        fZIP209Enabled = true;
+    void SetRegTestZIP209Enabled(bool enabled = true) {
+        fZIP209Enabled = enabled;
     }
 
     void SetRegTestAcceptUnvalidatedPow() {
@@ -1439,4 +1439,9 @@ MapCheckpoints UpdateRegtestCheckpointsForTesting(const MapCheckpoints& checkpoi
     MapCheckpoints previous = regTestParams.GetCheckpoints();
     regTestParams.UpdateCheckpoints(checkpoints);
     return previous;
+}
+
+void UpdateRegtestZIP209EnabledForTesting(bool enabled)
+{
+    regTestParams.SetRegTestZIP209Enabled(enabled);
 }

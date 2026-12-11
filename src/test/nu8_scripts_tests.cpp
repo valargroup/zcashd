@@ -36,6 +36,31 @@ const CScript& P2shOpTrue()
     return script;
 }
 
+/** Arms a panic at a Rust entry point for the lifetime of the object. */
+class ArmedPanic
+{
+public:
+    explicit ArmedPanic(const char* entry) { ffi_guard::test_only_arm_panic(entry); }
+    ~ArmedPanic() { ffi_guard::test_only_disarm_panic(); }
+    ArmedPanic(const ArmedPanic&) = delete;
+    ArmedPanic& operator=(const ArmedPanic&) = delete;
+};
+
+/** Restores regtest checkpoints on scope exit. */
+class RegtestCheckpointsGuard
+{
+    MapCheckpoints previous;
+
+public:
+    explicit RegtestCheckpointsGuard(MapCheckpoints checkpoints)
+        : previous(UpdateRegtestCheckpointsForTesting(std::move(checkpoints)))
+    {
+    }
+    ~RegtestCheckpointsGuard() { UpdateRegtestCheckpointsForTesting(previous); }
+    RegtestCheckpointsGuard(const RegtestCheckpointsGuard&) = delete;
+    RegtestCheckpointsGuard& operator=(const RegtestCheckpointsGuard&) = delete;
+};
+
 /** Whether the coin at `outpoint` is unspent in pcoinsTip, and whether it is a PQ coin. */
 std::pair<bool, bool> TipCoin(const COutPoint& outpoint)
 {
@@ -315,6 +340,61 @@ BOOST_AUTO_TEST_CASE(pq_sigops_count_min_of_checks_and_budget)
     BOOST_CHECK_EQUAL(GetLegacySigOpCount(pay.tx), 0);
 }
 
+// GetPqSigOpCount follows `CCoins::IsPqCoin` rather than script bytes, and short-circuits
+// coinbase transactions and v7 transactions without PQ inputs before crossing into Rust.
+BOOST_AUTO_TEST_CASE(pq_sigops_ignores_legacy_coins_and_short_circuits)
+{
+    const Bytes key(40, 0x22);
+    const CScript body = CScript() << key << OP_CHECKPQSIG;
+    const Bytes signature(SIGNATURE_BYTES, 0x5a);
+    const CScript inputScript = InputScript({signature}, body);
+
+    // Output 0 is a legacy output whose scriptPubKey is identical to a PQ coin's 34-byte
+    // encoding `[0x00, 0x01, commitment]`; output 1 is an actual PQ output for `body`.
+    Spend funding;
+    funding.legacy.push_back({TestPrevout(0), CTxOut(2000, OpTrue()), CScript()});
+    funding.outputs = {
+        LegacyOutput(1000, PqCoin(1000, body).scriptPubKey),
+        PqOutput(1000, CommitmentTo(body)),
+    };
+    funding.Build();
+    const uint256 fundingTxid = funding.tx.GetHash();
+
+    CCoinsViewDummy dummy;
+    CCoinsViewCache view(&dummy);
+    view.ModifyNewCoins(fundingTxid)->FromTx(funding.tx, 1);
+    const CCoins* coins = view.AccessCoins(fundingTxid);
+    BOOST_REQUIRE(coins != nullptr);
+    BOOST_REQUIRE(!coins->IsPqCoin(0));
+    BOOST_REQUIRE(coins->IsPqCoin(1));
+
+    // A PQ input spending the legacy coin with PQ-like script bytes must count 0 sigops.
+    Spend legacyOnly;
+    legacyOnly.pq.push_back({COutPoint(fundingTxid, 0), PqCoin(1000, body), inputScript});
+    legacyOnly.outputs = {LegacyOutput(1000, OpTrue())};
+    legacyOnly.Build();
+    BOOST_CHECK_EQUAL(GetPqSigOpCount(legacyOnly.tx, view), 0U);
+
+    // With legacy-spoof coin at PQ input 0 and a real PQ coin at PQ input 1, input 0
+    // counts 0 while input 1 stays index-aligned and counts 1.
+    Spend mixed;
+    mixed.pq.push_back({COutPoint(fundingTxid, 0), PqCoin(1000, body), inputScript});
+    mixed.pq.push_back({COutPoint(fundingTxid, 1), PqCoin(1000, body), inputScript});
+    mixed.outputs = {LegacyOutput(2000, OpTrue())};
+    mixed.Build();
+    BOOST_CHECK_EQUAL(GetPqSigOpCount(mixed.tx, view), 1U);
+
+    // Non-PQ v7 transactions and coinbases short-circuit without calling `v7::pq_sigops`.
+    {
+        ArmedPanic armed("v7::pq_sigops");
+        BOOST_CHECK_EQUAL(GetPqSigOpCount(funding.tx, view), 0U);
+        CMutableTransaction cb;
+        cb.vin.emplace_back(COutPoint(), CScript() << OP_0);
+        cb.vout.emplace_back(1000, OpTrue());
+        BOOST_CHECK_EQUAL(GetPqSigOpCount(CTransaction(cb), view), 0U);
+    }
+}
+
 // The mempool entry of a v7 transaction counts its PQ signature operations, as
 // ConnectBlock does, so that the miner's sigop budget holds them.
 BOOST_AUTO_TEST_CASE(mempool_entry_counts_pq_sigops)
@@ -562,15 +642,124 @@ BOOST_AUTO_TEST_CASE(v7_script_checks_skipped_below_a_checkpoint)
     auto belowCheckpoint = [&](const std::vector<CTransaction>& txs) {
         CBlock block = Assemble(txs);
         Solve(block);
-        const MapCheckpoints previous = UpdateRegtestCheckpointsForTesting({{0, genesis}, {height, block.GetHash()}});
-        const auto reject = Process(block, false);
-        UpdateRegtestCheckpointsForTesting(previous);
-        return reject;
+        RegtestCheckpointsGuard guard({{0, genesis}, {height, block.GetHash()}});
+        return Process(block, false);
     };
     // ActivateBestChain drops the reason, bad-txns-pq-input-spends-legacy-coin.
     BOOST_CHECK(belowCheckpoint({kinds.tx}).has_value());
     BOOST_CHECK(!belowCheckpoint({bad.tx}).has_value());
     BOOST_CHECK(!TipCoin(pq[0].prevout).first);
+}
+
+// Decision D-16: a Rust panic in `v7::pq_sigops` or on a `CCheckQueue` worker thread in
+// `v7::Precomputed::verify_legacy_input` / `verify_pq_input` during ConnectBlock is a
+// local error (`state.IsError()`, `!state.IsInvalid()`, 0 DoS), does not poison the block
+// with `BLOCK_FAILED_VALID`, and lets the exact same block connect once disarmed.
+BOOST_AUTO_TEST_CASE(v7_bridge_panic_keeps_block_retryable)
+{
+    BOOST_REQUIRE_GT(nScriptCheckThreads, 0);
+    Fund();
+    const Seed seed = KeySeed(10);
+    const CScript body = SingleKeyBody(KeyOf(seed));
+    const auto pq = PayToPq(FundInput(0), {body, body}, 1000);
+
+    Spend spend;
+    spend.legacy = {FundInput(1), FundInput(2)};
+    spend.pq = pq;
+    spend.outputs = {LegacyOutput(fundValues[1] + fundValues[2] + 2000, P2shOpTrue())};
+    spend.Build();
+    spend.SignSingleKey(0, seed);
+    spend.SignSingleKey(1, seed);
+
+    CBlock block = Assemble({spend.tx});
+    Solve(block);
+    const int heightBefore = chainActive.Height();
+
+    for (const char* entry : {
+             "v7::pq_sigops",
+             "v7::Precomputed::verify_legacy_input",
+             "v7::Precomputed::verify_pq_input",
+         }) {
+        {
+            ArmedPanic armed(entry);
+            CValidationState state;
+            BOOST_CHECK_MESSAGE(
+                !ProcessNewBlock(state, Params(), NULL, &block, true, NULL), entry);
+            BOOST_CHECK_MESSAGE(state.IsError(), entry);
+            int dos = 0;
+            BOOST_CHECK_MESSAGE(!state.IsInvalid(dos), entry);
+            BOOST_CHECK_EQUAL(dos, 0);
+        }
+        BOOST_CHECK_EQUAL(chainActive.Height(), heightBefore);
+        {
+            LOCK(cs_main);
+            const auto it = mapBlockIndex.find(block.GetHash());
+            BOOST_REQUIRE(it != mapBlockIndex.end());
+            BOOST_CHECK_EQUAL(it->second->nStatus & BLOCK_FAILED_MASK, 0U);
+        }
+    }
+
+    CValidationState state;
+    BOOST_CHECK(ActivateBestChain(state, Params()));
+    BOOST_CHECK(state.IsValid());
+    BOOST_CHECK(chainActive.Tip()->GetBlockHash() == block.GetHash());
+    BOOST_CHECK(!TipCoin(FundInput(1).prevout).first);
+    BOOST_CHECK(!TipCoin(FundInput(2).prevout).first);
+    BOOST_CHECK(!TipCoin(pq[0].prevout).first);
+    BOOST_CHECK(!TipCoin(pq[1].prevout).first);
+}
+
+// Decision D-16: a Rust panic in `v7::pq_sigops`, `verify_legacy_input`, or
+// `verify_pq_input` during AcceptToMemoryPool is a local error with no DoS score, and the
+// same transaction is accepted once the panic is disarmed.
+BOOST_AUTO_TEST_CASE(v7_bridge_panic_adds_no_mempool_dos_score)
+{
+    Fund();
+    const CKey key = CKey::TestOnlyRandomKey(true);
+    const CScript p2pkh = GetScriptForDestination(key.GetPubKey().GetID());
+    const Seed seed = KeySeed(11);
+    const CScript body = SingleKeyBody(KeyOf(seed));
+    const auto pq = PayToPq(FundInput(0), {body}, 1000000, {LegacyOutput(1000000, p2pkh)});
+    const Input legacy{COutPoint(pq[0].prevout.hash, 0), CTxOut(1000000, p2pkh), CScript()};
+
+    Spend spend;
+    spend.legacy = {legacy};
+    spend.pq = pq;
+    spend.fee = 200000;
+    spend.outputs = {LegacyOutput(2000000 - spend.fee, p2pkh)};
+    spend.Build();
+    std::vector<unsigned char> ecdsa;
+    BOOST_REQUIRE(key.Sign(spend.LegacyDigest(0), ecdsa));
+    ecdsa.push_back(SIGHASH_ALL);
+    spend.SetLegacyScriptSig(0, CScript() << ecdsa << ToByteVector(key.GetPubKey()));
+    spend.SignSingleKey(0, seed);
+
+    for (const char* entry : {
+             "v7::pq_sigops",
+             "v7::Precomputed::verify_legacy_input",
+             "v7::Precomputed::verify_pq_input",
+         }) {
+        {
+            ArmedPanic armed(entry);
+            LOCK(cs_main);
+            CValidationState state;
+            BOOST_CHECK_MESSAGE(
+                !AcceptToMemoryPool(Params(), mempool, state, spend.tx, false, nullptr), entry);
+            BOOST_CHECK_MESSAGE(state.IsError(), entry);
+            int dos = 0;
+            BOOST_CHECK_MESSAGE(!state.IsInvalid(dos), entry);
+            BOOST_CHECK_EQUAL(dos, 0);
+        }
+        BOOST_CHECK(!mempool.exists(spend.tx.GetHash()));
+    }
+
+    LOCK(cs_main);
+    CValidationState state;
+    BOOST_REQUIRE_MESSAGE(
+        AcceptToMemoryPool(Params(), mempool, state, spend.tx, false, nullptr),
+        state.GetRejectReason());
+    BOOST_CHECK(state.IsValid());
+    BOOST_CHECK(mempool.exists(spend.tx.GetHash()));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

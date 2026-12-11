@@ -5,7 +5,9 @@
 #include "chainparams.h"
 #include "coins.h"
 #include "consensus/validation.h"
+#include "core_memusage.h"
 #include "main.h"
+#include "mempool_limit.h"
 #include "primitives/transaction.h"
 #include "script/script.h"
 #include "script/standard.h"
@@ -19,6 +21,7 @@
 #include <rust/bridge.h>
 
 #include <array>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -200,6 +203,20 @@ T Deserialize(const Bytes& bytes)
     ss >> out;
     EXPECT_TRUE(ss.empty());
     return out;
+}
+
+struct ScopedParams {
+    explicit ScopedParams(const std::string& chain) { SelectParams(chain); }
+    ~ScopedParams() { SelectParams(CBaseChainParams::MAIN); }
+};
+
+std::optional<std::string> CheckTxReject(const CTransaction& tx)
+{
+    CValidationState state;
+    if (CheckTransactionWithoutProofVerification(tx, state)) {
+        return std::nullopt;
+    }
+    return state.GetRejectReason();
 }
 
 constexpr int HEIGHT = 1000;
@@ -387,7 +404,7 @@ TEST(NU8Coins, PreV7InputCannotSpendPqCoin) {
 // when spent. The kind comes from the index: a PQ coin whose bytes start with OP_RETURN
 // (0x6a), the stand-in script of Zakura's PQ coins, is never pruned as unspendable.
 TEST(NU8Coins, PqCoinSurvivesCacheFlushAndPruning) {
-    SelectParams(CBaseChainParams::REGTEST);
+    ScopedParams regtestParams(CBaseChainParams::REGTEST);
     const CTransaction tx = Funding({1000}, {0, 5000});
     const CCoins coins(tx, HEIGHT);
     ASSERT_EQ(coins.vout.size(), 3U);
@@ -448,7 +465,6 @@ TEST(NU8Coins, PqCoinSurvivesCacheFlushAndPruning) {
         ASSERT_TRUE(cache.Flush());
     }
     EXPECT_TRUE(reload(tx.GetHash()).IsPruned());
-    SelectParams(CBaseChainParams::MAIN);
 }
 
 // Lane test: CCoins and CTxInUndo entries of nVersion 5 serialize as before NU8, and the
@@ -482,20 +498,69 @@ TEST(NU8Coins, CoinsSerializationKeepsPreV7Bytes) {
     EXPECT_FALSE(v7Read.IsPqCoin(0));
     EXPECT_TRUE(v7Read.IsPqCoin(1));
 
+    // Unserializing a pre-v7 CCoins into an already-populated v7 instance resets nLegacyOutputs.
+    CCoins reusedCoins = v7Read;
+    ASSERT_EQ(reusedCoins.nLegacyOutputs, 1U);
+    {
+        CDataStream ss(
+            reinterpret_cast<const char*>(expected.data()),
+            reinterpret_cast<const char*>(expected.data() + expected.size()),
+            SER_DISK, CLIENT_VERSION);
+        ss >> reusedCoins;
+        EXPECT_TRUE(ss.empty());
+    }
+    EXPECT_EQ(reusedCoins, v5);
+    EXPECT_EQ(reusedCoins.nVersion, 5);
+    EXPECT_EQ(reusedCoins.nLegacyOutputs, 0U);
+    EXPECT_FALSE(reusedCoins.IsPqCoin(0));
+
     // VARINT(nHeight * 2 + fCoinBase), VARINT(nVersion), the output.
     const CTxInUndo undo5(out, false, 50, 5);
     Bytes expectedUndo{100, 0x05};
     expectedUndo.insert(expectedUndo.end(), txout.begin(), txout.end());
     EXPECT_EQ(Serialize(undo5), expectedUndo);
 
-    CTxInUndo undo7(out, true, 50, 7);
-    undo7.nLegacyOutputs = 3;
+    const CTxInUndo undo7(out, true, 50, 7, 3);
     const CTxInUndo undo7Read = Deserialize<CTxInUndo>(Serialize(undo7));
     EXPECT_EQ(undo7Read.nVersion, 7);
     EXPECT_EQ(undo7Read.nLegacyOutputs, 3U);
     EXPECT_EQ(undo7Read.nHeight, 50U);
     EXPECT_TRUE(undo7Read.fCoinBase);
     EXPECT_EQ(undo7Read.txout, out);
+
+    // Unserializing a pre-v7 CTxInUndo (both nHeight > 0 and nHeight == 0) into an
+    // already-populated v7 instance resets nLegacyOutputs.
+    CTxInUndo reusedUndo = undo7Read;
+    ASSERT_EQ(reusedUndo.nLegacyOutputs, 3U);
+    {
+        CDataStream ss(
+            reinterpret_cast<const char*>(expectedUndo.data()),
+            reinterpret_cast<const char*>(expectedUndo.data() + expectedUndo.size()),
+            SER_DISK, CLIENT_VERSION);
+        ss >> reusedUndo;
+        EXPECT_TRUE(ss.empty());
+    }
+    EXPECT_EQ(reusedUndo.nVersion, 5);
+    EXPECT_EQ(reusedUndo.nLegacyOutputs, 0U);
+    EXPECT_EQ(reusedUndo.nHeight, 50U);
+    EXPECT_FALSE(reusedUndo.fCoinBase);
+    EXPECT_EQ(reusedUndo.txout, out);
+
+    const Bytes nonLastUndoBytes = Serialize(CTxInUndo(out));
+    CTxInUndo reusedUndoNonLast = undo7Read;
+    ASSERT_EQ(reusedUndoNonLast.nLegacyOutputs, 3U);
+    {
+        CDataStream ss(
+            reinterpret_cast<const char*>(nonLastUndoBytes.data()),
+            reinterpret_cast<const char*>(nonLastUndoBytes.data() + nonLastUndoBytes.size()),
+            SER_DISK, CLIENT_VERSION);
+        ss >> reusedUndoNonLast;
+        EXPECT_TRUE(ss.empty());
+    }
+    EXPECT_EQ(reusedUndoNonLast.nHeight, 0U);
+    EXPECT_EQ(reusedUndoNonLast.nLegacyOutputs, 0U);
+    EXPECT_FALSE(reusedUndoNonLast.fCoinBase);
+    EXPECT_EQ(reusedUndoNonLast.txout, out);
 }
 
 // case-91 (nu8-46, nu8-58, nu8-154): (a) a v7 transaction whose deltas claim its PQ coin is
@@ -630,7 +695,7 @@ CCoins PqCoinbaseCoins(CAmount pqValue)
     coins.nVersion = 7;
     coins.nLegacyOutputs = 1;
     const auto commitment = v7_test::pq_commitment(0);
-    Bytes script{0x00, 0x00};
+    Bytes script{0x00, 0x01};
     script.insert(script.end(), commitment.begin(), commitment.end());
     coins.vout = {CTxOut(1000, P2shOpTrue()), CTxOut(pqValue, CScript(script.begin(), script.end()))};
     return coins;
@@ -700,4 +765,115 @@ TEST(NU8Coins, PqCoinbaseMaturityUsesTheSpendHeight) {
     EXPECT_TRUE(pool.exists(spend.GetHash()));
     pool.removeForReorg(&view, tip, 0);
     EXPECT_FALSE(pool.exists(spend.GetHash()));
+}
+
+// CheckTransactionWithoutProofVerification accumulates PQ outputs into nValueOut so that
+// PQ+PQ, legacy+PQ, and PQ+shielded output totals above MAX_MONEY are rejected early
+// rather than throwing later in CTransaction::GetValueOut().
+TEST(NU8Coins, PqOutputTotalOverflowRejects) {
+    const COutPoint in0(uint256S("01"), 0);
+    const COutPoint in1(uint256S("02"), 0);
+
+    // Exact MAX_MONEY across PQ output + negative Ironwood value balance passes.
+    {
+        auto builder = V7Builder({{in0, MAX_MONEY - 1000}}, {}, {}, {MAX_MONEY - 1000});
+        builder->set_ironwood(1, -1000);
+        const CTransaction tx = Build(builder);
+        EXPECT_EQ(CheckTxReject(tx), std::nullopt);
+        EXPECT_EQ(tx.GetValueOut(), MAX_MONEY);
+    }
+
+    // Two PQ outputs summing above MAX_MONEY reject.
+    {
+        const CTransaction tx = V7({{in0, MAX_MONEY}, {in1, 1}}, {}, {}, {MAX_MONEY, 1});
+        EXPECT_EQ(CheckTxReject(tx), "bad-txns-txouttotal-toolarge");
+        EXPECT_THROW(tx.GetValueOut(), std::runtime_error);
+    }
+
+    // Legacy output + PQ output summing above MAX_MONEY reject.
+    {
+        const CTransaction tx = V7({{in0, MAX_MONEY}, {in1, 1}}, {}, {MAX_MONEY}, {1});
+        EXPECT_EQ(CheckTxReject(tx), "bad-txns-txouttotal-toolarge");
+        EXPECT_THROW(tx.GetValueOut(), std::runtime_error);
+    }
+
+    // PQ output + negative Ironwood value balance summing above MAX_MONEY reject.
+    {
+        auto builder = V7Builder({{in0, MAX_MONEY - 999}}, {}, {}, {MAX_MONEY - 999});
+        builder->set_ironwood(1, -1000);
+        const CTransaction tx = Build(builder);
+        EXPECT_EQ(CheckTxReject(tx), "bad-txns-txouttotal-toolarge");
+        EXPECT_THROW(tx.GetValueOut(), std::runtime_error);
+    }
+
+    // PQ output + negative Orchard value balance summing above MAX_MONEY reject.
+    {
+        auto builder = V7Builder({{in0, MAX_MONEY}}, {}, {}, {MAX_MONEY});
+        builder->set_orchard(1, -1);
+        const CTransaction tx = Build(builder);
+        EXPECT_EQ(CheckTxReject(tx), "bad-txns-txouttotal-toolarge");
+        EXPECT_THROW(tx.GetValueOut(), std::runtime_error);
+    }
+
+    // PQ output + negative Sapling value balance summing above MAX_MONEY reject.
+    {
+        auto builder = V7Builder({{in0, MAX_MONEY}}, {}, {}, {MAX_MONEY});
+        builder->set_sapling(0, 1, -1);
+        const CTransaction tx = Build(builder);
+        EXPECT_EQ(CheckTxReject(tx), "bad-txns-txouttotal-toolarge");
+        EXPECT_THROW(tx.GetValueOut(), std::runtime_error);
+    }
+}
+
+// Non-coinbase v7 transactions with a null PQ prevout (00..00, 0xffffffff) are rejected
+// immediately in CheckTransactionWithoutProofVerification.
+TEST(NU8Coins, NullPqPrevoutRejects) {
+    const CTransaction nullPq = V7({}, {{COutPoint(), 1000}}, {}, {1000});
+    EXPECT_EQ(CheckTxReject(nullPq), "bad-txns-prevout-null");
+
+    const CTransaction zeroHashOnly = V7({}, {{COutPoint(uint256(), 0), 1000}}, {}, {1000});
+    EXPECT_EQ(CheckTxReject(zeroHashOnly), std::nullopt);
+
+    const CTransaction maxIndexOnly = V7(
+        {}, {{COutPoint(uint256S("01"), std::numeric_limits<uint32_t>::max()), 1000}}, {}, {1000});
+    EXPECT_EQ(CheckTxReject(maxIndexOnly), std::nullopt);
+}
+
+// A PQ-heavy v7 transaction with no legacy inputs/outputs reports its full dynamic memory
+// usage through V7Data::RecursiveDynamicUsage(), MempoolCostAndEvictionWeight, CTxMemPool,
+// and CCoins.
+TEST(NU8Coins, PqHeavyMempoolCostAndDynamicUsage) {
+    constexpr size_t kLargeScriptLen = 128 * 1024;
+    const Bytes largePqSig(kLargeScriptLen, 0x51);
+
+    auto builder = v7_test::new_builder();
+    builder->set_header(NU8_BRANCH_ID, 0);
+    builder->add_pq_input(HashBytes(uint256S("77")), 0, Slice(largePqSig), SEQUENCE_FINAL, 50000);
+    for (size_t j = 0; j < 4; j++) {
+        builder->add_pq_output(10000, v7_test::pq_commitment(j));
+    }
+    builder->set_fee(10000);
+    const CTransaction tx = Build(builder);
+    ASSERT_TRUE(tx.vin.empty());
+    ASSERT_TRUE(tx.vout.empty());
+
+    const size_t usage = RecursiveDynamicUsage(tx);
+    EXPECT_GE(usage, kLargeScriptLen);
+    EXPECT_GT(usage, static_cast<size_t>(MIN_TX_COST));
+
+    const CAmount convFee = tx.GetConventionalFee();
+    const auto [costFull, weightFull] = MempoolCostAndEvictionWeight(tx, convFee);
+    EXPECT_EQ(costFull, static_cast<int64_t>(usage));
+    EXPECT_EQ(weightFull, costFull);
+
+    const auto [costLow, weightLow] = MempoolCostAndEvictionWeight(tx, convFee - 1);
+    EXPECT_EQ(costLow, static_cast<int64_t>(usage));
+    EXPECT_EQ(weightLow, costLow + LOW_FEE_PENALTY);
+
+    CTxMemPool pool(CFeeRate(0));
+    pool.addUnchecked(tx.GetHash(), CTxMemPoolEntry(tx, 10000, 0, HEIGHT, true, false, 0, NU8_BRANCH_ID));
+    EXPECT_GE(pool.DynamicMemoryUsage(), usage);
+
+    const CCoins coins(tx, HEIGHT);
+    EXPECT_GE(coins.DynamicMemoryUsage(), 4U * 34U);
 }

@@ -3,6 +3,7 @@
 #include "coins.h"
 #include "core_io.h"
 #include "primitives/block.h"
+#include "proof_verifier.h"
 #include "script/standard.h"
 #include "streams.h"
 #include "test/test_util.h"
@@ -257,6 +258,7 @@ BOOST_AUTO_TEST_CASE(v7_rejects_at_h_minus_1)
     BOOST_CHECK_EQUAL(chainActive.Height(), nu8Height);
     BOOST_CHECK(!HaveCoin(COutPoint(funding->GetHash(), 0)));
 }
+
 
 // signrawtransaction cannot write signatures into a v7 transaction, so it refuses one
 // instead of returning it unchanged.
