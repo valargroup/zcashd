@@ -112,7 +112,7 @@ std::string UpgradeName(int epoch)
         {Consensus::UPGRADE_NU5, "Nu5"}, {Consensus::UPGRADE_NU6, "Nu6"}, {Consensus::UPGRADE_NU6_1, "Nu6_1"},
         {Consensus::UPGRADE_NU6_2, "Nu6_2"}, {Consensus::UPGRADE_NU6_3, "Nu6_3"}, {Consensus::UPGRADE_NU7, "Nu7"},
     };
-    if (Nu8Upgrade() == epoch) {
+    if (auto nu8 = Nu8Upgrade(); nu8 && static_cast<int>(*nu8) == epoch) {
         return "Nu8";
     }
     auto it = names.find(epoch);
@@ -123,7 +123,7 @@ std::string UpgradeName(int epoch)
 struct Scenario {
     std::string name;
     const CChainParams* chainparams; // nullptr if zcashd-compat cannot build the network
-    std::string error;               // why chainparams is nullptr
+    std::string error;               // why the scenario cannot be built
     int a;
     int lo;
     int hi;
@@ -150,27 +150,28 @@ public:
             << ", \"value\": \"" << value << "\"}\n";
     }
 
+    using ActiveFundingStreams = std::vector<std::pair<Consensus::FSInfo, Consensus::FundingStream>>;
+
     /**
      * The funding stream values at `height` by receiver, as the coinbase checks derive them:
      * each stream's share of GetBlockSubsidy plus the ZIP 237 reissuance bonus for a parent
      * NSM balance of `nsmBalance` (cases.md G1; pools-1).
      */
-    std::map<std::string, CAmount> StreamValues(int height, CAmount nsmBalance = 0) const
+    std::map<std::string, CAmount> StreamValues(CAmount subsidy, const ActiveFundingStreams& active) const
     {
         std::map<std::string, CAmount> values;
-        const CAmount subsidy = p.GetBlockSubsidy(height) + p.AdditionalBlockSubsidy(height, nsmBalance);
-        for (const auto& [info, fs] : p.GetActiveFundingStreams(height)) {
+        for (const auto& [info, fs] : active) {
             values[ReceiverName(info.recipient)] += info.Value(subsidy);
         }
         return values;
     }
 
     /** The deposit into each lockbox at `height`, by `lockboxId`. */
-    std::map<uint32_t, CAmount> LockboxDeposits(int height) const
+    std::map<uint32_t, CAmount> LockboxDeposits(
+        int height, CAmount subsidy, const ActiveFundingStreams& active) const
     {
         std::map<uint32_t, CAmount> deposits;
-        const CAmount subsidy = p.GetBlockSubsidy(height);
-        for (const auto& [info, fs] : p.GetActiveFundingStreams(height)) {
+        for (const auto& [info, fs] : active) {
             const auto recipient = fs.Recipient(p, height);
             if (auto lockbox = std::get_if<Consensus::Lockbox>(&recipient)) {
                 deposits[LockboxIdOf(*lockbox)] += info.Value(subsidy);
@@ -188,13 +189,15 @@ public:
         out.emplace_back("target_spacing", "", std::to_string(p.PoWTargetSpacing(height)));
         out.emplace_back("averaging_window", "", std::to_string(p.PoWAveragingWindow(height)));
         out.emplace_back("halving_index", "", std::to_string(p.Halving(height)));
-        out.emplace_back("block_subsidy", "", std::to_string(p.GetBlockSubsidy(height)));
-        const auto values = StreamValues(height);
+        const CAmount subsidy = p.GetBlockSubsidy(height);
+        const auto active = p.GetActiveFundingStreams(height);
+        out.emplace_back("block_subsidy", "", std::to_string(subsidy));
+        const auto values = StreamValues(subsidy, active);
         for (const auto& r : RECEIVERS) {
             auto it = values.find(r);
             out.emplace_back("funding_stream_value", r, std::to_string(it == values.end() ? 0 : it->second));
         }
-        const auto deposits = LockboxDeposits(height);
+        const auto deposits = LockboxDeposits(height, subsidy, active);
         for (uint32_t id : LOCKBOXES) {
             auto it = deposits.find(id);
             out.emplace_back("lockbox_value", std::to_string(id), std::to_string(it == deposits.end() ? 0 : it->second));
@@ -332,9 +335,11 @@ public:
             for (const auto& r : RECEIVERS) {
                 Emit("funding_stream_address", r, h, StreamAddress(h, r));
             }
+            const auto active = p.GetActiveFundingStreams(h);
             for (CAmount balance : NSM_BALANCES) {
-                Emit("nsm_reissuance", std::to_string(balance), h, std::to_string(p.AdditionalBlockSubsidy(h, balance)));
-                const auto values = StreamValues(h, balance);
+                const CAmount bonus = p.AdditionalBlockSubsidy(h, balance);
+                Emit("nsm_reissuance", std::to_string(balance), h, std::to_string(bonus));
+                const auto values = StreamValues(p.GetBlockSubsidy(h) + bonus, active);
                 for (const auto& r : RECEIVERS) {
                     auto it = values.find(r);
                     Emit("funding_stream_value_nsm", r + ":" + std::to_string(balance), h,
@@ -408,6 +413,11 @@ public:
     /**
      * Section D (and D2): a synthetic chain from `start` to `end` whose first 29 blocks
      * have `startBits`, and whose later bits are GetNextWorkRequired's own results.
+     *
+     * TODO(nu8-diff): Post-NU7 heights have PoWAveragingWindow(h) = 102 (113 predecessors),
+     * so `testnet-real` full-scan parity requires updating this prefix (to >= 113 blocks)
+     * and `start` (so `start + 113 <= A - 150`, e.g., `s.a - 300`) in lockstep with
+     * `valargroup/pq-fuzz`'s `tools/nu8x-dump` and repinning `PQ_FUZZ_REV`.
      */
     void Difficulty(
         const std::string& suffix, int start, int end, uint32_t startBits, std::function<int64_t(int)> interval)
@@ -479,7 +489,7 @@ public:
                 Emit("tx_version_allowed", key + "-coinbase", h,
                      "MISSING:zcashd checks coinbase versions in ContextualCheckTransaction together with funding stream outputs");
             }
-            for (const std::string key : {"v7", "v7-coinbase"}) {
+            for (const char* key : {"v7", "v7-coinbase"}) {
                 Emit("tx_version_allowed", key, h, "MISSING:zcashd-compat has no v7 transaction (lane codec-1)");
             }
         }
@@ -492,6 +502,51 @@ public:
             out += (i ? "," : "") + parts[i];
         }
         return out;
+    }
+};
+
+/**
+ * RAII guard that snapshots and restores global Regtest upgrade heights, funding streams,
+ * and NSM reissuance override on scope exit.
+ */
+struct RegtestGuard {
+    std::vector<int> heights;
+    std::vector<std::optional<Consensus::FundingStream>> streams;
+    std::optional<int> nsmHeight;
+
+    RegtestGuard()
+    {
+        const auto& c = Params(CBaseChainParams::REGTEST).GetConsensus();
+        for (uint32_t i = Consensus::BASE_SPROUT; i < Consensus::MAX_NETWORK_UPGRADES; i++) {
+            heights.push_back(c.vUpgrades[i].nActivationHeight);
+        }
+        for (uint32_t i = Consensus::FIRST_FUNDING_STREAM; i < Consensus::MAX_FUNDING_STREAMS; i++) {
+            streams.push_back(c.vFundingStreams[i]);
+        }
+        nsmHeight = c.nTestNSMReissuanceHeight;
+    }
+
+    RegtestGuard(const RegtestGuard&) = delete;
+    RegtestGuard& operator=(const RegtestGuard&) = delete;
+
+    void ClearStreams() const
+    {
+        for (uint32_t i = Consensus::FIRST_FUNDING_STREAM; i < Consensus::MAX_FUNDING_STREAMS; i++) {
+            UpdateFundingStreamParameters(Consensus::FundingStreamIndex(i), std::nullopt);
+        }
+        UpdateRegtestNSMReissuanceHeightForTesting(std::nullopt);
+    }
+
+    ~RegtestGuard()
+    {
+        for (uint32_t i = Consensus::BASE_SPROUT + 1; i < Consensus::MAX_NETWORK_UPGRADES; i++) {
+            UpdateNetworkUpgradeParameters(Consensus::UpgradeIndex(i), heights[i - Consensus::BASE_SPROUT]);
+        }
+        for (uint32_t i = Consensus::FIRST_FUNDING_STREAM; i < Consensus::MAX_FUNDING_STREAMS; i++) {
+            UpdateFundingStreamParameters(
+                Consensus::FundingStreamIndex(i), streams[i - Consensus::FIRST_FUNDING_STREAM]);
+        }
+        UpdateRegtestNSMReissuanceHeightForTesting(nsmHeight);
     }
 };
 
@@ -549,19 +604,6 @@ TEST(NU8Diff, DISABLED_Dump) {
     const char* only = std::getenv("NU8_DIFF_ONLY");
     auto selected = [&](const std::string& name) { return only == nullptr || name == only; };
 
-    std::vector<int> regtestHeights;
-    for (int idx = Consensus::BASE_SPROUT; idx < Consensus::MAX_NETWORK_UPGRADES; idx++) {
-        regtestHeights.push_back(Params(CBaseChainParams::REGTEST).GetConsensus().vUpgrades[idx].nActivationHeight);
-    }
-    const auto regtestDeferred = Params(CBaseChainParams::REGTEST).GetConsensus().vFundingStreams[Consensus::FS_DEFERRED];
-    auto restoreRegtest = [&]() {
-        for (int idx = Consensus::BASE_SPROUT + 1; idx < Consensus::MAX_NETWORK_UPGRADES; idx++) {
-            UpdateNetworkUpgradeParameters(Consensus::UpgradeIndex(idx), regtestHeights[idx]);
-        }
-        UpdateFundingStreamParameters(Consensus::FS_DEFERRED, regtestDeferred);
-        UpdateRegtestNSMReissuanceHeightForTesting(std::nullopt);
-    };
-
     const auto testnetB1 = TestnetWithNU8(4480000);
     const auto testnetB2 = TestnetWithNU8(4465026);
     const std::string noTestnet = "zcashd-compat cannot configure a Testnet NU8 height (lane declare-1)";
@@ -577,12 +619,15 @@ TEST(NU8Diff, DISABLED_Dump) {
     }
 
     if (selected("regtest-R")) {
+        RegtestGuard guard;
+        guard.ClearStreams();
         SetRegtestHeights(1, 300);
         DumpScenario(out, {"regtest-R", &Params(CBaseChainParams::REGTEST), "", 300, 1, 2000000, false, true}, window);
-        restoreRegtest();
     }
 
     if (selected("regtest-S")) {
+        RegtestGuard guard;
+        guard.ClearStreams();
         // One Deferred stream (numerator 12, lockbox 0) over heights 1..100, and reissuance from 3.
         SetRegtestHeights(2, 50);
         std::string error;
@@ -598,6 +643,8 @@ TEST(NU8Diff, DISABLED_Dump) {
         }
         UpdateRegtestNSMReissuanceHeightForTesting(3);
         DumpScenario(out, {"regtest-S", &Params(CBaseChainParams::REGTEST), error, 50, 1, 2000000, false, false}, window);
-        restoreRegtest();
     }
+
+    out.flush();
+    EXPECT_TRUE(out.good());
 }

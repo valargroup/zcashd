@@ -96,6 +96,12 @@ height, all clipped to the scan range.
 As in the NU7 spec, with `A` the NU8 height. NU8 changes no difficulty rule, so this
 section checks that nothing changes at `A`.
 
+TODO(nu8-diff): On post-NU7 heights (`PoWAveragingWindow(h) = 102`, requiring 113
+predecessors), the NU7 29-block fixed prefix and `start = A - 200` are too short for
+full-scan parity on `testnet-real`. Update `src/gtest/test_nu8_diff_dump.cpp`, this spec,
+and `valargroup/pq-fuzz`'s `tools/nu8x-dump` (repinning `PQ_FUZZ_REV`) in lockstep to use
+at least a 113-block fixed prefix with `start + 113 <= A - 150` (e.g., `start = A - 300`).
+
 ### Section E at `A - 1` and `A`
 
 - `tx_version_allowed` adds keys `v7` and `v7-coinbase`. Zakura has no public pure
