@@ -212,7 +212,7 @@ static UniValue OrchardBundleToJSON(const OrchardBundle& rawBundle)
 
 // The help text for the fields of a v7 transaction (ZIP 248), which copy Zakura's shapes
 // (zakura #2921, #2814, #2910).
-static std::string V7TxToJSONHelp()
+static std::string V7TxToJSONHelp(bool trailingComma)
 {
     return
         "  \"pqvin\" : [                 (array of json objects, optional) The PQ inputs of a v7 transaction, omitted when it has none\n"
@@ -264,7 +264,7 @@ static std::string V7TxToJSONHelp()
         "       \"pollDigest\" : \"hex\",      (string) The digest identifying the poll\n"
         "       \"signals\" : [ { \"signalCode\" : n, \"levelOfSupport\" : n }, ... ]\n"
         "     }\n"
-        "  },\n";
+        + std::string(trailingComma ? "  },\n" : "  }\n");
 }
 
 // See https://zips.z.cash/zip-0248. The fields copy Zakura's shapes (decision D-7):
@@ -639,7 +639,7 @@ UniValue getrawtransaction(const UniValue& params, bool fHelp)
             "     \"bindingSig\" : \"hex\"       (string, optional) An Orchard binding signature on the SIGHASH transaction hash\n"
             "  },\n"
             "  \"ironwood\" : {...},             (JSON object, only for version >= 6) Ironwood bundle in the same form as \"orchard\"\n"
-            + V7TxToJSONHelp() +
+            + V7TxToJSONHelp(true) +
             "  \"joinSplitPubKey\" : \"hex\",      (string, optional) An encoding of a JoinSplitSig public validating key\n"
             "  \"joinSplitSig\" : \"hex\",         (string, optional) The Sprout binding signature\n"
             "  \"blockhash\" : \"hash\",           (string) the block hash\n"
@@ -1027,7 +1027,7 @@ UniValue decoderawtransaction(const UniValue& params, bool fHelp)
             "     }\n"
             "     ,...\n"
             "  ],\n"
-            + V7TxToJSONHelp() +
+            + V7TxToJSONHelp(false) +
             "}\n"
 
             "\nExamples:\n"

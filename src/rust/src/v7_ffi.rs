@@ -29,7 +29,7 @@ use zcash_encoding::Vector;
 use zcash_primitives::transaction::{
     pq::{PqInputError, PreparedPqInputs},
     sighash::{SignableInput, V7ShieldedSighashes, V7SignatureHashes},
-    v7::{BundleId, PqTxOut, ShieldedBundleType, TransactionRuleError, PQ_FORMAT_0},
+    v7::{BundleId, PqTxOut, ShieldedBundleType, TransactionRuleError},
     Transaction, TransactionData, TxVersion,
 };
 use zcash_protocol::{
@@ -1021,7 +1021,7 @@ mod tests {
 
     use zcash_encoding::Vector;
 
-    use super::{parse_after_header, rule_code, stub, v7_precompute, Tx, PQ_FORMAT_0, V7_HEADER};
+    use super::{parse_after_header, rule_code, stub, v7_precompute, Tx, V7_HEADER};
     use crate::{
         bridge::ffi::RuleCode,
         ffi_guard::{ArmedPanicGuard, PANIC_PREFIX},
@@ -1191,6 +1191,29 @@ mod tests {
             code(MAX_INPUT_SCRIPT_BYTES + 1),
             RuleCode::PqInputScriptTooLarge.repr
         );
+    }
+
+    #[test]
+    fn rpc_fields_reports_miner_poll() {
+        let digest = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let mut builder = test_only_v7_builder();
+        builder.set_coinbase(106, 1000, &[], &[], 0, &[0xaa, 0xbb]);
+        builder.set_miner_poll(digest, &[1, 7], &[2, 9]);
+        builder.add_legacy_output(1000, &[0x51]);
+        let bytes = builder.build().unwrap();
+        let tx = parse_after_header(V7_HEADER, &bytes[8..]).unwrap();
+        let fields = tx.rpc_fields().unwrap();
+        assert_eq!(fields.coinbase_data, vec![0xaa, 0xbb]);
+        assert!(fields.has_miner_poll);
+        assert_eq!(fields.poll_digest, digest);
+        assert_eq!(fields.miner_signals.len(), 2);
+        assert_eq!(fields.miner_signals[0].signal_code, 1);
+        assert_eq!(fields.miner_signals[0].level_of_support, 2);
+        assert_eq!(fields.miner_signals[1].signal_code, 7);
+        assert_eq!(fields.miner_signals[1].level_of_support, 9);
     }
 
     /// An input that the transaction does not have cannot be verified: the caller gets an

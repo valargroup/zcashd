@@ -719,6 +719,7 @@ pub(crate) mod ffi {
             legacy_spent: &[u8],
             pq_spent: &[u8],
         );
+        fn set_bundle_flags(self: &mut V7TestBuilder, bundle_type: u32, flags: u8);
         fn set_coinbase(
             self: &mut V7TestBuilder,
             block_height: u32,
@@ -727,6 +728,12 @@ pub(crate) mod ffi {
             deposit_values: &[u64],
             fees: u64,
             coinbase_data: &[u8],
+        );
+        fn set_miner_poll(
+            self: &mut V7TestBuilder,
+            poll_digest: [u8; 16],
+            signal_codes: &[u8],
+            levels_of_support: &[u8],
         );
         fn set_delta(self: &mut V7TestBuilder, bundle_type: u32, value: i64);
         fn copy_shielded_bundles(self: &mut V7TestBuilder, tx: &[u8]) -> Result<()>;

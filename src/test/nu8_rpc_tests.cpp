@@ -5,10 +5,12 @@
 #include "test/nu8_chain_setup.h"
 #include "test/nu8_pq_spend.h"
 
+#include "addressindex.h"
 #include "chain.h"
 #include "core_io.h"
 #include "experimental_features.h"
 #include "key_io.h"
+#include "rpc/protocol.h"
 #include "rpc/server.h"
 #include "script/standard.h"
 #include "streams.h"
@@ -16,6 +18,7 @@
 #include "util/strencodings.h"
 
 #include <rust/bridge.h>
+#include <rust/ffi_guard.h>
 
 #include <algorithm>
 
@@ -187,19 +190,87 @@ public:
     ~ScopedFundingStream() { UpdateFundingStreamParameters(idx, saved); }
 };
 
-/** Turns on -insightexplorer's address index for the scope. */
+/** Turns on -insightexplorer's address index for the scope, restoring prior values on exit. */
 struct ScopedInsightExplorer {
-    ScopedInsightExplorer()
+    const bool prevInsightExplorer;
+    const bool prevAddressIndex;
+
+    ScopedInsightExplorer() :
+        prevInsightExplorer(fExperimentalInsightExplorer),
+        prevAddressIndex(fAddressIndex)
     {
         fExperimentalInsightExplorer = true;
         fAddressIndex = true;
     }
     ~ScopedInsightExplorer()
     {
-        fExperimentalInsightExplorer = false;
-        fAddressIndex = false;
+        fExperimentalInsightExplorer = prevInsightExplorer;
+        fAddressIndex = prevAddressIndex;
     }
 };
+
+/** Arms a Rust bridge panic for the lifetime of the object. */
+struct ScopedArmedPanic {
+    explicit ScopedArmedPanic(const char* entry) { ffi_guard::test_only_arm_panic(entry); }
+    ~ScopedArmedPanic() { ffi_guard::test_only_disarm_panic(); }
+};
+
+/** Invokes an RPC method directly and checks that it throws the expected JSON-RPC error code. */
+void CheckRpcErrorCode(const std::string& method, const UniValue& params, int expectedCode)
+{
+    try {
+        (*tableRPC[method]->actor)(params, false);
+        BOOST_FAIL(method + " succeeded unexpectedly");
+    } catch (const UniValue& err) {
+        BOOST_CHECK_EQUAL(find_value(err, "code").get_int(), expectedCode);
+    }
+}
+
+/** Builds a v7 coinbase matching `spec` with a miner poll response attached. */
+CMutableTransaction V7CoinbaseWithPoll(
+    const Nu8ChainSetup::V7CoinbaseSpec& spec,
+    const CScript& payTo,
+    const std::array<uint8_t, 16>& pollDigest,
+    const std::vector<uint8_t>& signalCodes,
+    const std::vector<uint8_t>& levelsOfSupport)
+{
+    std::vector<uint32_t> ids;
+    std::vector<uint64_t> values;
+    CAmount deposited = 0;
+    for (const auto& [id, value] : spec.deposits) {
+        ids.push_back(id);
+        values.push_back(value);
+        deposited += value;
+    }
+    auto builder = v7_test::new_builder();
+    builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
+    builder->set_coinbase(
+        spec.blockHeight, spec.blockSubsidy, {ids.data(), ids.size()}, {values.data(), values.size()},
+        spec.fees, {spec.coinbaseData.data(), spec.coinbaseData.size()});
+    builder->set_miner_poll(
+        pollDigest,
+        {signalCodes.data(), signalCodes.size()},
+        {levelsOfSupport.data(), levelsOfSupport.size()});
+    CAmount released = spec.blockSubsidy - deposited - spec.fees * 6 / 10 + spec.fees;
+    CAmount miner = released - spec.zip233Amount;
+    for (const auto& out : spec.outputs) miner -= out.nValue;
+    BOOST_REQUIRE(miner > 0);
+    const auto minerScript = ToBytes(payTo);
+    builder->add_legacy_output(miner, {minerScript.data(), minerScript.size()});
+    for (const auto& out : spec.outputs) {
+        const auto outScript = ToBytes(out.scriptPubKey);
+        builder->add_legacy_output(out.nValue, {outScript.data(), outScript.size()});
+    }
+    const auto bytes = builder->build();
+    CDataStream ss(
+        reinterpret_cast<const char*>(bytes.data()),
+        reinterpret_cast<const char*>(bytes.data() + bytes.size()),
+        SER_NETWORK, PROTOCOL_VERSION);
+    CMutableTransaction mtx;
+    ss >> mtx;
+    BOOST_REQUIRE(mtx.v7Data.has_value());
+    return mtx;
+}
 
 /** Fixture with four P2SH(OP_TRUE) coins at height 101 for v7 spends. */
 struct Nu8RpcSetup : public Nu8ChainSetup {
@@ -301,10 +372,19 @@ BOOST_AUTO_TEST_CASE(verbose_v7_transaction_and_block)
     const auto b1Coinbase = V7Coinbase(spec, coinbaseScript);
     const CBlock b1 = CreateAndProcessBlock({a}, b1Coinbase);
 
-    // B3: b spends a's second PQ coin into a PQ output.
+    // B3: b spends a's second PQ coin into a PQ output, in a block whose v7 coinbase
+    // carries a minerPoll response.
     const COutPoint aPq1(Txid(a), 2);
     const auto b = V7({}, {{aPq1, 10000, 1}}, {}, {10000 - fee}, fee);
-    const CBlock b3 = CreateAndProcessBlock({b}, NextV7Coinbase(fee));
+    const std::array<uint8_t, 16> pollDigest = {
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+        0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+    };
+    const std::vector<uint8_t> signalCodes = {1, 7};
+    const std::vector<uint8_t> levelsOfSupport = {2, 9};
+    const auto b3Coinbase = V7CoinbaseWithPoll(
+        NextV7CoinbaseSpec(fee), coinbaseScript, pollDigest, signalCodes, levelsOfSupport);
+    const CBlock b3 = CreateAndProcessBlock({b}, b3Coinbase);
 
     // a: no PQ inputs, so no "pqvin".
     const UniValue aJson = VerboseTx(Txid(a), b1.GetHash());
@@ -375,6 +455,44 @@ BOOST_AUTO_TEST_CASE(verbose_v7_transaction_and_block)
                 {{0, -(coinbaseDelta + fee)}, {1, coinbaseDelta}, {5, fee}});
     // Verbosity 2 shows each transaction as getrawtransaction does.
     BOOST_CHECK_EQUAL(find_value(txs[1], "pqvout").write(), pqvout.write());
+
+    // The v7 coinbase of B3 carries a minerPoll response; check both getblock verbosity 2
+    // and decoderawtransaction.
+    auto checkMinerPoll = [&](const UniValue& txJson) {
+        const UniValue& cbBundle = find_value(txJson, "coinbase");
+        BOOST_REQUIRE(cbBundle.isObject());
+        const UniValue& poll = find_value(cbBundle, "minerPoll");
+        BOOST_REQUIRE(poll.isObject());
+        BOOST_CHECK_EQUAL(
+            find_value(poll, "pollDigest").get_str(),
+            HexStr(pollDigest.begin(), pollDigest.end()));
+        const UniValue& signals = find_value(poll, "signals");
+        BOOST_REQUIRE_EQUAL(signals.size(), signalCodes.size());
+        for (size_t i = 0; i < signalCodes.size(); i++) {
+            BOOST_CHECK_EQUAL(find_value(signals[i], "signalCode").get_int(), (int)signalCodes[i]);
+            BOOST_CHECK_EQUAL(find_value(signals[i], "levelOfSupport").get_int(), (int)levelsOfSupport[i]);
+        }
+    };
+    const UniValue block3 = CallRPC("getblock " + b3.GetHash().GetHex() + " 2");
+    checkMinerPoll(find_value(block3, "tx")[0]);
+
+    // decoderawtransaction exposes the same v7 fields as getrawtransaction.
+    const UniValue decodedA = CallRPC("decoderawtransaction " + EncodeHexTx(a));
+    BOOST_CHECK_EQUAL(find_value(decodedA, "txid").get_str(), Txid(a).GetHex());
+    BOOST_CHECK(!HasKey(decodedA, "pqvin"));
+    BOOST_CHECK(!HasKey(decodedA, "coinbase"));
+    BOOST_CHECK_EQUAL(find_value(decodedA, "pqvout").write(), pqvout.write());
+    CheckDeltas(find_value(decodedA, "valuePoolDeltas"), {{0, fee}, {5, -fee}});
+
+    const UniValue decodedB = CallRPC("decoderawtransaction " + EncodeHexTx(b));
+    BOOST_CHECK_EQUAL(find_value(decodedB, "txid").get_str(), Txid(b).GetHex());
+    BOOST_CHECK_EQUAL(find_value(decodedB, "pqvin").write(), pqvin.write());
+    BOOST_CHECK_EQUAL(find_value(decodedB, "pqvout").size(), 1u);
+    CheckDeltas(find_value(decodedB, "valuePoolDeltas"), {{0, fee}, {5, -fee}});
+
+    const UniValue decodedCb3 = CallRPC("decoderawtransaction " + EncodeHexTx(b3Coinbase));
+    BOOST_CHECK_EQUAL(find_value(decodedCb3, "txid").get_str(), Txid(b3Coinbase).GetHex());
+    checkMinerPoll(decodedCb3);
 
     // A pre-v7 transaction has none of the v7 fields.
     const UniValue fundJson = VerboseTx(funding, chainActive[101]->GetBlockHash());
@@ -574,15 +692,136 @@ BOOST_AUTO_TEST_CASE(address_rpcs_read_pq_lookup_strings)
     checkBalance({pq0, upper}, 5000, 5000);
     checkTxids({pq0, upper}, {Txid(a)});
 
+    // Single-string parameter form works for PQ addresses in all three RPCs.
+    {
+        const UniValue singleBal = CallRPC("getaddressbalance \"" + pq0 + "\"");
+        BOOST_CHECK_EQUAL(find_value(singleBal, "balance").get_int64(), 5000);
+        BOOST_CHECK_EQUAL(find_value(singleBal, "received").get_int64(), 5000);
+        const UniValue singleUtxos = CallRPC("getaddressutxos \"" + pq0 + "\"");
+        BOOST_REQUIRE_EQUAL(singleUtxos.size(), 1u);
+        BOOST_CHECK_EQUAL(find_value(singleUtxos[0], "address").get_str(), pq0);
+        BOOST_CHECK_EQUAL(find_value(singleUtxos[0], "satoshis").get_int64(), 5000);
+        const auto singleTxids = Strings(CallRPC("getaddresstxids \"" + pq0 + "\""));
+        BOOST_REQUIRE_EQUAL(singleTxids.size(), 1u);
+        BOOST_CHECK_EQUAL(singleTxids[0], Txid(a).GetHex());
+    }
+
+    // Unknown PQ scheme (has_lock == false) is accepted and names no coins.
+    {
+        auto unknownKey = PqKey(0);
+        unknownKey[1] = 7;
+        const std::string unknownPq(insight::encode_pq_lookup("regtest", unknownKey));
+        checkBalance({unknownPq}, 0, 0);
+        BOOST_CHECK_EQUAL(AddressRpc("getaddressutxos", {unknownPq}).size(), 0u);
+        checkTxids({unknownPq}, {});
+    }
+
+    // Mixed transparent + PQ getaddressbalance and getaddressutxos (including chainInfo: true
+    // and ascending height-merge sorting).
+    {
+        const UniValue tBal = AddressRpc("getaddressbalance", {p2sh});
+        const CAmount p2shBalance = find_value(tBal, "balance").get_int64();
+        const CAmount p2shReceived = find_value(tBal, "received").get_int64();
+        checkBalance({p2sh, pq0}, p2shBalance + 5000, p2shReceived + 5000);
+
+        // Pass the PQ address first to ensure height-merge sorting orders height-101
+        // transparent outputs before heightA outputs.
+        const std::string chainInfoArg =
+            "{\"addresses\":[\"" + pq0 + "\",\"" + p2sh + "\"],\"chainInfo\":true}";
+        const UniValue withInfo = CallRPC("getaddressutxos " + chainInfoArg);
+        BOOST_REQUIRE(withInfo.isObject());
+        BOOST_CHECK_EQUAL(find_value(withInfo, "hash").get_str(), blockA->GetBlockHash().GetHex());
+        BOOST_CHECK_EQUAL(find_value(withInfo, "height").get_int(), heightA);
+        const UniValue& utxos = find_value(withInfo, "utxos");
+        // 3 unspent P2SH coins at height 101, 1 P2SH change output at heightA, 1 PQ output at heightA.
+        BOOST_REQUIRE_EQUAL(utxos.size(), 5u);
+        int prevHeight = 0;
+        bool sawPq = false;
+        int countAt101 = 0;
+        int countAtA = 0;
+        for (size_t i = 0; i < utxos.size(); i++) {
+            const int h = find_value(utxos[i], "height").get_int();
+            BOOST_CHECK_GE(h, prevHeight);
+            prevHeight = h;
+            if (h == 101) countAt101++;
+            if (h == heightA) countAtA++;
+            if (find_value(utxos[i], "address").get_str() == pq0) {
+                sawPq = true;
+                BOOST_CHECK_EQUAL(find_value(utxos[i], "script").get_str(), "");
+                BOOST_CHECK_EQUAL(find_value(utxos[i], "satoshis").get_int64(), 5000);
+                BOOST_CHECK_EQUAL(find_value(utxos[i], "outputIndex").get_int(), 1);
+                BOOST_CHECK_EQUAL(h, heightA);
+            }
+        }
+        BOOST_CHECK(sawPq);
+        BOOST_CHECK_EQUAL(countAt101, 3);
+        BOOST_CHECK_EQUAL(countAtA, 2);
+    }
+
+    // Rust panics in insight FFI map to RPC_INTERNAL_ERROR, while parse errors stay
+    // RPC_INVALID_ADDRESS_OR_KEY.
+    {
+        UniValue pqParam(UniValue::VARR);
+        pqParam.push_back(pq0);
+        {
+            ScopedArmedPanic armed("insight::parse_pq_lookup");
+            CheckRpcErrorCode("getaddressbalance", pqParam, RPC_INTERNAL_ERROR);
+        }
+        {
+            ScopedArmedPanic armed("insight::encode_pq_lookup");
+            CheckRpcErrorCode("getaddressutxos", pqParam, RPC_INTERNAL_ERROR);
+        }
+        UniValue badParam(UniValue::VARR);
+        badParam.push_back(std::string(insight::encode_pq_lookup("test", PqKey(0))));
+        CheckRpcErrorCode("getaddressbalance", badParam, RPC_INVALID_ADDRESS_OR_KEY);
+    }
+
+    // Partial-spend rollback: spend only pq0 (leaving a's legacy output and pq1 unspent, so
+    // undo.nHeight == 0) and confirm rollback restores pq0 with its original block heightA.
+    {
+        const auto partial = V7({}, {{COutPoint(Txid(a), 1), 5000}}, {5000 - fee}, {}, fee);
+        CreateAndProcessBlock({partial}, NextV7Coinbase(fee));
+        CBlockIndex* blockPartial = chainActive.Tip();
+        BOOST_REQUIRE_GT(blockPartial->nHeight, heightA);
+        checkUtxos(pq0, {});
+        checkUtxos(pq1, {{2, 0}});
+
+        Invalidate(blockPartial);
+        BOOST_REQUIRE(chainActive.Tip() == blockA);
+        checkUtxos(pq0, {{1, 5000}});
+        checkUtxos(pq1, {{2, 0}});
+    }
+
     // B: b spends both PQ coins, the zero-value one included.
     const auto b = V7({}, {{COutPoint(Txid(a), 1), 5000, 0}, {COutPoint(Txid(a), 2), 0, 1}}, {5000 - fee}, {}, fee);
     CreateAndProcessBlock({b}, NextV7Coinbase(fee));
     CBlockIndex* blockB = chainActive.Tip();
+    const int heightB = blockB->nHeight;
     checkBalance({pq0}, 0, 5000);
     checkUtxos(pq0, {});
     checkUtxos(pq1, {});
     checkTxids({pq0}, {Txid(a), Txid(b)});
     checkTxids({pq1}, {Txid(a), Txid(b)});
+
+    // getaddresstxids with explicit start/end height ranges bracketing blocks A and B
+    // (exercises CPqAddressIndexIteratorHeightKey and the blockHeight > end cutoff).
+    auto checkTxidsRange = [](const std::vector<std::string>& addresses, int start, int end,
+                              const std::vector<uint256>& expected) {
+        std::string arg = "{\"addresses\":[";
+        for (size_t i = 0; i < addresses.size(); i++) {
+            arg += (i ? ",\"" : "\"") + addresses[i] + "\"";
+        }
+        arg += strprintf("],\"start\":%d,\"end\":%d}", start, end);
+        std::vector<std::string> hex;
+        for (const auto& txid : expected) hex.push_back(txid.GetHex());
+        const auto got = Strings(CallRPC("getaddresstxids " + arg));
+        BOOST_CHECK_EQUAL_COLLECTIONS(got.begin(), got.end(), hex.begin(), hex.end());
+    };
+    checkTxidsRange({pq0}, heightA, heightA, {Txid(a)});
+    checkTxidsRange({pq0}, heightB, heightB, {Txid(b)});
+    checkTxidsRange({pq0}, heightA, heightB, {Txid(a), Txid(b)});
+    checkTxidsRange({pq0}, heightA - 1, heightA - 1, {});
+    checkTxidsRange({p2sh, pq0}, heightA, heightA, {Txid(a)});
 
     // Roll B back: both coins, the zero-value one included, are unspent again.
     Invalidate(blockB);
@@ -595,6 +834,34 @@ BOOST_AUTO_TEST_CASE(address_rpcs_read_pq_lookup_strings)
     BOOST_REQUIRE(chainActive.Tip() == blockB);
     checkUtxos(pq1, {});
     checkTxids({pq1}, {Txid(a), Txid(b)});
+
+    // Same-block PQ create + spend, across connect, rollback, and reconsider.
+    {
+        const auto c1 = V7({FundCoin(1)}, {}, {fundValue - fee - 4000}, {4000}, fee);
+        const auto c2 = V7({}, {{COutPoint(Txid(c1), 1), 4000}}, {4000 - fee}, {}, fee);
+        CreateAndProcessBlock({c1, c2}, NextV7Coinbase(2 * fee));
+        CBlockIndex* blockC = chainActive.Tip();
+        const int heightC = blockC->nHeight;
+        checkBalance({pq0}, 0, 9000);
+        checkUtxos(pq0, {});
+        checkTxidsRange({pq0}, heightC, heightC, {Txid(c1), Txid(c2)});
+        checkTxids({pq0}, {Txid(a), Txid(b), Txid(c1), Txid(c2)});
+
+        Invalidate(blockC);
+        BOOST_REQUIRE(chainActive.Tip() == blockB);
+        checkBalance({pq0}, 0, 5000);
+        checkUtxos(pq0, {});
+        checkTxids({pq0}, {Txid(a), Txid(b)});
+
+        Reconsider(blockC);
+        BOOST_REQUIRE(chainActive.Tip() == blockC);
+        checkBalance({pq0}, 0, 9000);
+        checkUtxos(pq0, {});
+        checkTxidsRange({pq0}, heightC, heightC, {Txid(c1), Txid(c2)});
+
+        Invalidate(blockC);
+        BOOST_REQUIRE(chainActive.Tip() == blockB);
+    }
 
     // Roll A back too: no rows are left.
     Invalidate(blockA);
@@ -611,6 +878,43 @@ BOOST_AUTO_TEST_CASE(address_rpcs_read_pq_lookup_strings)
     BOOST_CHECK_THROW(AddressRpc("getaddressutxos", {corrupt}), std::runtime_error);
     // The other insight RPCs still take transparent addresses only.
     BOOST_CHECK_THROW(AddressRpc("getaddressdeltas", {pq0}), std::runtime_error);
+}
+
+// Regression test: under -insightexplorer, ConnectBlock must reject a v7 PQ input that tries
+// to spend a legacy UTXO (including one whose scriptPubKey exceeds 34 bytes, such as a 35-byte
+// P2PK coinbase output) with `bad-txns-pq-input-spends-legacy-coin` instead of aborting or
+// overflowing in PqLookupKeyOf before ContextualCheckInputs runs.
+BOOST_AUTO_TEST_CASE(pq_input_spending_legacy_coin_rejected_under_insight)
+{
+    // PqLookupKeyOf validates the 34-byte length unconditionally (never relies on assert alone).
+    const auto validKey = PqKey(0);
+    const CScript validScript(validKey.begin(), validKey.end());
+    BOOST_CHECK(PqLookupKeyOf(validScript) == validKey);
+    BOOST_CHECK_THROW(PqLookupKeyOf(P2shOpTrue()), std::runtime_error);
+    BOOST_CHECK_THROW(PqLookupKeyOf(coinbaseScript), std::runtime_error);
+
+    ScopedInsightExplorer insight;
+    Fund(nu8Height);
+    const CAmount fee = 1000;
+
+    // 1. Legacy P2PK coinbase output from height 2 (mature at nu8Height + 1, script size 35 > 34).
+    const CTransaction& cb2 = coinbaseTxns.at(1);
+    const CTxOut& cbOut = cb2.vout[0];
+    BOOST_REQUIRE_GT(cbOut.scriptPubKey.size(), 34u);
+    const auto spendCbWithPq = V7(
+        {}, {{COutPoint(cb2.GetHash(), 0), cbOut.nValue}},
+        {cbOut.nValue - fee}, {}, fee);
+    const auto rejectCb = Process(NextBlockWith(NextV7Coinbase(fee), {spendCbWithPq}));
+    BOOST_REQUIRE(rejectCb.has_value());
+    BOOST_CHECK_EQUAL(*rejectCb, "bad-txns-pq-input-spends-legacy-coin");
+    BOOST_CHECK_EQUAL(chainActive.Height(), nu8Height);
+
+    // 2. Legacy P2SH output (script size 23 < 34).
+    const auto spendP2shWithPq = V7({}, {FundCoin(0)}, {fundValue - fee}, {}, fee);
+    const auto rejectP2sh = Process(NextBlockWith(NextV7Coinbase(fee), {spendP2shWithPq}));
+    BOOST_REQUIRE(rejectP2sh.has_value());
+    BOOST_CHECK_EQUAL(*rejectP2sh, "bad-txns-pq-input-spends-legacy-coin");
+    BOOST_CHECK_EQUAL(chainActive.Height(), nu8Height);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
