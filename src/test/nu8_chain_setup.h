@@ -102,10 +102,9 @@ struct Nu8ChainSetup : public TestingSetup {
     /** The next block with the mempool's transactions, solved but not processed. */
     CBlock NextBlock() {
         auto tmpl = Template();
-        CBlock block = tmpl->block;
         unsigned int extraNonce = 0;
         IncrementExtraNonce(tmpl.get(), chainActive.Tip(), extraNonce, Params().GetConsensus());
-        block = tmpl->block;
+        CBlock block = tmpl->block;
         Solve(block);
         return block;
     }

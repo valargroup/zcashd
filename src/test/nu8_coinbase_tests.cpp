@@ -8,6 +8,7 @@
 #include "script/standard.h"
 #include "streams.h"
 #include "txdb.h"
+#include "txmempool.h"
 
 #include <rust/bridge.h>
 
@@ -101,6 +102,46 @@ CMutableTransaction V7Spend(const COutPoint& prevout, CAmount value, CAmount fee
     return mtx;
 }
 
+/**
+ * Builds a v7 coinbase with explicit outputs (no auto-balancing miner output) and
+ * optional delta overrides via `editBuilder`, so tests can construct unbalanced,
+ * bogus-transparent-delta, or positive-NSM-delta coinbases.
+ */
+CMutableTransaction RawV7Coinbase(
+    const Nu8ChainSetup::V7CoinbaseSpec& spec,
+    const std::vector<CTxOut>& legacyOutputs,
+    const std::vector<CAmount>& pqOutputs,
+    std::function<void(v7_test::V7TestBuilder&)> editBuilder = {})
+{
+    std::vector<uint32_t> ids;
+    std::vector<uint64_t> values;
+    for (const auto& [id, value] : spec.deposits) {
+        ids.push_back(id);
+        values.push_back(value);
+    }
+    auto builder = v7_test::new_builder();
+    builder->set_header(Nu8BranchId(), 0);
+    builder->set_coinbase(
+        spec.blockHeight, spec.blockSubsidy, {ids.data(), ids.size()}, {values.data(), values.size()},
+        spec.fees, {spec.coinbaseData.data(), spec.coinbaseData.size()});
+    if (spec.coinbaseDelta) builder->set_delta(1, spec.coinbaseDelta.value());
+    if (spec.feeDelta) builder->set_delta(5, spec.feeDelta.value());
+    builder->set_zip233_amount(spec.zip233Amount);
+    for (const auto& out : legacyOutputs) {
+        const auto spk = ToBytes(out.scriptPubKey);
+        builder->add_legacy_output(out.nValue, {spk.data(), spk.size()});
+    }
+    for (size_t j = 0; j < pqOutputs.size(); j++) {
+        builder->add_pq_output(pqOutputs[j], v7_test::pq_commitment(j));
+    }
+    if (editBuilder) {
+        editBuilder(*builder);
+    }
+    const auto mtx = ParseTx(ToVec(builder->build()));
+    BOOST_REQUIRE(mtx.v7Data.has_value());
+    return mtx;
+}
+
 /** Makes a pre-v7 transaction a v6 transaction (ZIP 230); it must be unsigned yet. */
 void MakeV6(CMutableTransaction& mtx)
 {
@@ -137,6 +178,27 @@ public:
             idx, Consensus::FundingStream::ParseFundingStream(Params().GetConsensus(), Params(), start, end, recipients, true));
     }
     ~ScopedFundingStream() { UpdateFundingStreamParameters(idx, saved); }
+};
+
+/** Sets a regtest one-time lockbox disbursement for the scope, and restores the default after. */
+class ScopedLockboxDisbursement
+{
+    Consensus::OnetimeLockboxDisbursementIndex idx;
+    std::optional<Consensus::OnetimeLockboxDisbursement> saved;
+
+public:
+    ScopedLockboxDisbursement(
+        Consensus::OnetimeLockboxDisbursementIndex idx,
+        Consensus::UpgradeIndex upgrade,
+        CAmount amount,
+        const std::string& address) :
+        idx(idx), saved(Params().GetConsensus().vOnetimeLockboxDisbursements[idx])
+    {
+        UpdateOnetimeLockboxDisbursementParameters(
+            idx, Consensus::OnetimeLockboxDisbursement::Parse(
+                     Params().GetConsensus(), Params(), upgrade, amount, address));
+    }
+    ~ScopedLockboxDisbursement() { UpdateOnetimeLockboxDisbursementParameters(idx, saved); }
 };
 
 /** Sets the regtest NSM reissuance parameters for the scope, and restores the defaults after. */
@@ -340,7 +402,7 @@ BOOST_AUTO_TEST_CASE(block_height_compares_unsigned)
     BOOST_CHECK_EQUAL(chainActive.Height(), nu8Height + 1);
 }
 
-// case-99 (nu8-41, nu8-45, nu8-260): once ZIP 234 reissuance is active, a v7 coinbase's
+// case-99 (nu8-41, nu8-45, nu8-260): once ZIP 237 reissuance is active, a v7 coinbase's
 // blockSubsidy is the halving subsidy plus the reissuance bonus (cases.md G1; Zakura
 // `zip234_block_verification_checks_the_reissuance_bonus`). A v6 coinbase that claims
 // only the halving subsidy underpays the exact total.
@@ -397,6 +459,22 @@ BOOST_AUTO_TEST_CASE(zip235_share_leaves_the_fee_delta_gross)
 
         if (f > 0) {
             CHECK_REJECT(Reject(V7CoinbaseWith(f - 1, [](auto&) {}), {feeTx}), "bad-cb-v7-fees-mismatch");
+            // Shifting coinbase_delta += 1 and fee_delta -= 1 keeps the total output exact
+            // and the value pool deltas balanced, yet must still fail as a fee mismatch.
+            const auto validSpec = NextV7CoinbaseSpec(f);
+            const CAmount validCoinbaseDelta = validSpec.blockSubsidy - contribution;
+            const auto shifted = V7CoinbaseWith(f, [&](auto& s) {
+                s.coinbaseDelta = validCoinbaseDelta + 1;
+                s.feeDelta = f - 1;
+            });
+            BOOST_CHECK_EQUAL(CTransaction(shifted).GetValueOut(), validSpec.blockSubsidy + f - contribution);
+            CHECK_REJECT(Reject(shifted, {feeTx}), "bad-cb-v7-fees-mismatch");
+            const auto revShifted = V7CoinbaseWith(f, [&](auto& s) {
+                s.coinbaseDelta = validCoinbaseDelta - 1;
+                s.feeDelta = f + 1;
+            });
+            BOOST_CHECK_EQUAL(CTransaction(revShifted).GetValueOut(), validSpec.blockSubsidy + f - contribution);
+            CHECK_REJECT(Reject(revShifted, {feeTx}), "bad-cb-v7-fees-mismatch");
         }
         CHECK_REJECT(Reject(V7CoinbaseWith(f + 1, [](auto&) {}), {feeTx}), "bad-cb-v7-fees-mismatch");
         // rules-1 rejects a negative fee delta first with Common's CoinbaseFeeNegative.
@@ -472,13 +550,8 @@ BOOST_AUTO_TEST_CASE(zip271_disbursement_at_nu8)
     ScopedFundingStream stream(Consensus::FS_DEFERRED, 2, nu8Height + 20, "DEFERRED_POOL");
     const CAmount disbursement = COIN / 100;
     const std::string address = KeyIO(Params()).EncodeDestination(CScriptID(OpTrue()));
-    UpdateOnetimeLockboxDisbursementParameters(
-        Consensus::LD_ZIP271_NU6_1_CHUNK_1,
-        Consensus::OnetimeLockboxDisbursement::Parse(
-            Params().GetConsensus(), Params(), Consensus::UPGRADE_NU6_1, disbursement, address));
-    struct Restore {
-        ~Restore() { UpdateOnetimeLockboxDisbursementParameters(Consensus::LD_ZIP271_NU6_1_CHUNK_1, std::nullopt); }
-    } restore;
+    ScopedLockboxDisbursement ld(
+        Consensus::LD_ZIP271_NU6_1_CHUNK_1, Consensus::UPGRADE_NU6_1, disbursement, address);
 
     MineTo(nu8Height - 1);
     BOOST_REQUIRE(chainActive.Tip()->nChainLockboxValue.value() >= disbursement);
@@ -490,6 +563,16 @@ BOOST_AUTO_TEST_CASE(zip271_disbursement_at_nu8)
     auto paying = spec;
     paying.outputs.emplace_back(disbursement, P2shOpTrue());
     CHECK_REJECT(Reject(V7Coinbase(paying, coinbaseScript)), "bad-cb-not-exact");
+    // Including the disbursement output in vout while faking transparent_delta to match
+    // coinbase_delta would satisfy GetValueOut() + lockboxValue == blockSubsidy if
+    // transparent_delta were unchecked; CheckV7CoinbaseBundle rejects it.
+    const CAmount released = spec.blockSubsidy - spec.deposits[0].second;
+    const auto forged = RawV7Coinbase(
+        spec,
+        {CTxOut(released, coinbaseScript), CTxOut(disbursement, P2shOpTrue())},
+        {},
+        [&](auto& b) { b.set_delta(0, -released); });
+    CHECK_REJECT(Reject(forged), "bad-tx-v7-transparent-delta-mismatch");
 
     // (a) The template's v5 coinbase, and the same as v6, pay it and connect.
     auto v6 = TemplateCoinbase();
@@ -514,6 +597,23 @@ BOOST_AUTO_TEST_CASE(coinbase_pq_outputs_count_in_the_total_output)
 {
     MineTo(nu8Height - 1);
     auto spec = NextV7CoinbaseSpec(0);
+    // Adding a 1-zatoshi PQ output on top of a full legacy payout overpays by 1 zatoshi
+    // (unbalanced deltas, or transparent_delta mismatch if the PQ output is omitted from
+    // transparent_delta); underpaying by 1 zatoshi also fails.
+    {
+        const auto overpaying = RawV7Coinbase(spec, {CTxOut(spec.blockSubsidy, coinbaseScript)}, {1});
+        BOOST_CHECK_EQUAL(CTransaction(overpaying).GetValueOut(), spec.blockSubsidy + 1);
+        CHECK_REJECT(Reject(overpaying), "bad-tx-v7-unbalanced");
+
+        const auto omittedFromDelta = RawV7Coinbase(
+            spec, {CTxOut(spec.blockSubsidy, coinbaseScript)}, {1},
+            [&](auto& b) { b.set_delta(0, -spec.blockSubsidy); });
+        CHECK_REJECT(Reject(omittedFromDelta), "bad-tx-v7-transparent-delta-mismatch");
+
+        const auto underpaying = RawV7Coinbase(spec, {CTxOut(spec.blockSubsidy - 2, coinbaseScript)}, {1});
+        BOOST_CHECK_EQUAL(CTransaction(underpaying).GetValueOut(), spec.blockSubsidy - 1);
+        CHECK_REJECT(Reject(underpaying), "bad-tx-v7-unbalanced");
+    }
     spec.pqOutputs = {1};
     const CBlock first = CreateAndProcessBlock({}, V7Coinbase(spec, coinbaseScript));
     BOOST_CHECK_EQUAL(chainActive.Height(), nu8Height);
@@ -545,9 +645,53 @@ BOOST_AUTO_TEST_CASE(coinbase_pq_outputs_count_in_the_total_output)
     BOOST_CHECK_EQUAL(coinbase.GetValueOut(), burning.blockSubsidy - 1000);
     // Without the ZIP 233 amount, the outputs would fall 1000 zatoshis short of the
     // exact total (bad-cb-not-exact).
-    CValidationState state;
-    BOOST_CHECK_MESSAGE(CheckCoinbaseClaim(coinbase, height, burning.blockSubsidy, 0, 0, consensus, state),
-                        state.GetRejectReason());
+    {
+        CValidationState state;
+        BOOST_CHECK_MESSAGE(CheckCoinbaseClaim(coinbase, height, burning.blockSubsidy, 0, 0, consensus, state),
+                            state.GetRejectReason());
+    }
+    // Varying lockboxValue by ±1 verifies cbTotalOutputValue counts both PQ outputs and
+    // -nsm_delta before checking bad-cb-amount / bad-cb-not-exact.
+    {
+        CValidationState state;
+        BOOST_CHECK(!CheckCoinbaseClaim(coinbase, height, burning.blockSubsidy, 0, 1, consensus, state));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-cb-amount");
+    }
+    {
+        CValidationState state;
+        BOOST_CHECK(!CheckCoinbaseClaim(coinbase, height, burning.blockSubsidy, 0, -1, consensus, state));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-cb-not-exact");
+    }
+    // ZIP 233 coinbase off by +1 or -1 zatoshi fails CheckCoinbaseClaim.
+    for (CAmount diff : {CAmount(1), CAmount(-1)}) {
+        const CTransaction off(RawV7Coinbase(
+            burning, {CTxOut(burning.blockSubsidy - 1001 + diff, coinbaseScript)}, {1}));
+        CValidationState state;
+        int nDoS = 0;
+        BOOST_CHECK(!CheckCoinbaseClaim(off, height, burning.blockSubsidy, 0, 0, consensus, state));
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 100);
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-tx-v7-unbalanced");
+    }
+    // A positive nsm_delta balanced by excess outputs passes CheckV7CoinbaseBundle's
+    // zero-sum check, and must still be rejected by CheckCoinbaseClaim.
+    for (CAmount posDelta : {CAmount(1), CAmount(1000)}) {
+        auto posSpec = NextV7CoinbaseSpec(0);
+        const CTransaction posNsm(RawV7Coinbase(
+            posSpec,
+            {CTxOut(posSpec.blockSubsidy + posDelta, coinbaseScript)},
+            {},
+            [&](auto& b) { b.set_delta(6, posDelta); }));
+        const auto& shape = posNsm.GetV7().GetShape();
+        BOOST_REQUIRE_EQUAL(shape.nsm_delta, posDelta);
+        BOOST_REQUIRE_EQUAL(shape.transparent_delta + shape.coinbase_delta + shape.nsm_delta, 0);
+        CValidationState state;
+        int nDoS = 0;
+        BOOST_CHECK(!CheckCoinbaseClaim(posNsm, height, posSpec.blockSubsidy, 0, 0, consensus, state));
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 100);
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-tx-v7-nsm-delta-positive");
+    }
 }
 
 // case-113 (nu8-52, nu8-109, nu8-307): v5 and v6 coinbases stay valid at NU8 heights,
@@ -618,7 +762,7 @@ BOOST_AUTO_TEST_CASE(nu8_blocks_arrive_over_the_wire)
 {
     Fund(nu8Height - 2);
     struct in_addr addr;
-    addr.s_addr = 0x0100007f;
+    addr.s_addr = htonl(INADDR_LOOPBACK);
     CNode peer(INVALID_SOCKET, CAddress(CService(CNetAddr(addr), Params().GetDefaultPort())), "", false);
     peer.nVersion = PROTOCOL_VERSION;
     peer.fWhitelisted = true;
@@ -720,9 +864,12 @@ BOOST_AUTO_TEST_CASE(v7_coinbase_block_reloads_and_reconnects)
     auto spec = NextV7CoinbaseSpec(0);
     spec.pqOutputs = {1000};
     CreateAndProcessBlock({}, V7Coinbase(spec, coinbaseScript));
-    const CBlock tipBlock = CreateAndProcessBlock({}, NextV7Coinbase());
+    auto tipSpec = NextV7CoinbaseSpec(0);
+    tipSpec.pqOutputs = {2000};
+    const CBlock tipBlock = CreateAndProcessBlock({}, V7Coinbase(tipSpec, coinbaseScript));
     const uint256 tipHash = tipBlock.GetHash();
     const COutPoint pqCoin(coinbaseTxns.at(nu8Height - 1).GetHash(), 1);
+    const COutPoint tipPqCoin(tipBlock.vtx[0].GetHash(), 1);
     const CAmount supply = chainActive.Tip()->nChainTotalSupply.value();
 
     FlushStateToDisk();
@@ -736,6 +883,7 @@ BOOST_AUTO_TEST_CASE(v7_coinbase_block_reloads_and_reconnects)
     BOOST_REQUIRE(chainActive.Tip() != nullptr);
     BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == tipHash);
     BOOST_CHECK(TipCoin(pqCoin) == std::make_optional(std::make_pair(true, CAmount(1000))));
+    BOOST_CHECK(TipCoin(tipPqCoin) == std::make_optional(std::make_pair(true, CAmount(2000))));
 
     CBlock stored;
     BOOST_REQUIRE(ReadBlockFromDisk(stored, chainActive.Tip(), Params().GetConsensus()));
@@ -743,13 +891,14 @@ BOOST_AUTO_TEST_CASE(v7_coinbase_block_reloads_and_reconnects)
     BOOST_REQUIRE(stored.vtx[0].IsV7());
     BOOST_CHECK(stored.vtx[0].GetHash() == tipBlock.vtx[0].GetHash());
 
-    // Disconnect the tip and reconnect it from disk.
+    // Disconnect the tip (which has a PQ coinbase output) and reconnect it from disk.
     CBlockIndex* tip = chainActive.Tip();
     {
         LOCK(cs_main);
         CValidationState state;
         BOOST_REQUIRE(InvalidateBlock(state, Params(), tip));
         BOOST_REQUIRE(chainActive.Tip() == tip->pprev);
+        BOOST_CHECK(!TipCoin(tipPqCoin).has_value());
         BOOST_REQUIRE(ReconsiderBlock(state, tip));
     }
     CValidationState state;
@@ -757,6 +906,190 @@ BOOST_AUTO_TEST_CASE(v7_coinbase_block_reloads_and_reconnects)
     BOOST_CHECK(chainActive.Tip()->GetBlockHash() == tipHash);
     BOOST_CHECK_EQUAL(chainActive.Tip()->nChainTotalSupply.value(), supply);
     BOOST_CHECK(TipCoin(COutPoint(tipBlock.vtx[0].GetHash(), 0)).has_value());
+    BOOST_CHECK(TipCoin(tipPqCoin) == std::make_optional(std::make_pair(true, CAmount(2000))));
+}
+
+// A v7 coinbase is rejected before NU8 (H - 1) in both blocks and the mempool, and a
+// loose v7 coinbase at H is rejected from the mempool with "coinbase" without touching
+// vin[0].
+BOOST_AUTO_TEST_CASE(v7_coinbase_rejected_before_nu8_and_in_mempool)
+{
+    MineTo(nu8Height - 2);
+    const auto preNu8Cb = NextV7Coinbase();
+    BOOST_REQUIRE(preNu8Cb.vin.empty());
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_CHECK(!AcceptToMemoryPool(Params(), mempool, state, CTransaction(preNu8Cb), false, nullptr));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-tx-v7-before-nu8");
+    }
+    CHECK_REJECT(Reject(preNu8Cb), "bad-tx-v7-before-nu8");
+
+    MineBlock();
+    BOOST_REQUIRE_EQUAL(chainActive.Height(), nu8Height - 1);
+    const auto nu8Cb = NextV7Coinbase();
+    BOOST_REQUIRE(nu8Cb.vin.empty());
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        int nDoS = 0;
+        BOOST_CHECK(!AcceptToMemoryPool(Params(), mempool, state, CTransaction(nu8Cb), false, nullptr));
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 100);
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "coinbase");
+    }
+    CreateAndProcessBlock({}, nu8Cb);
+    BOOST_CHECK_EQUAL(chainActive.Height(), nu8Height);
+}
+
+// GetV7CoinbaseIssuance derives lockboxDeposits from its blockSubsidy argument, not from
+// GetBlockSubsidy(nHeight).
+BOOST_AUTO_TEST_CASE(get_v7_coinbase_issuance_uses_block_subsidy)
+{
+    ScopedFundingStream stream(Consensus::FS_DEFERRED, nu8Height, nu8Height + 20, "DEFERRED_POOL");
+    const auto& consensus = Params().GetConsensus();
+    const int height = nu8Height + 1;
+    const CAmount baseSubsidy = consensus.GetBlockSubsidy(height);
+    BOOST_REQUIRE(baseSubsidy > 0);
+
+    // Zero blockSubsidy yields zero lockbox deposit (elided) and zero coinbase delta.
+    const auto zeroIssuance = GetV7CoinbaseIssuance(consensus, height, 0, 0);
+    BOOST_CHECK(zeroIssuance.lockboxDeposits.empty());
+    BOOST_CHECK_EQUAL(zeroIssuance.CoinbaseDelta(), 0);
+
+    // A non-default blockSubsidy scales the lockbox deposit accordingly.
+    const CAmount doubledSubsidy = baseSubsidy * 2;
+    const auto doubledIssuance = GetV7CoinbaseIssuance(consensus, height, doubledSubsidy, 0);
+    const auto baseIssuance = GetV7CoinbaseIssuance(consensus, height, baseSubsidy, 0);
+    BOOST_REQUIRE_EQUAL(baseIssuance.lockboxDeposits.size(), 1u);
+    BOOST_REQUIRE_EQUAL(doubledIssuance.lockboxDeposits.size(), 1u);
+    CAmount expectedDeposit = 0;
+    for (const auto& [recipient, value] : consensus.GetActiveFundingStreamElements(height, doubledSubsidy)) {
+        if (std::holds_alternative<Consensus::Lockbox>(recipient)) {
+            expectedDeposit += value;
+        }
+    }
+    BOOST_REQUIRE(expectedDeposit > baseIssuance.lockboxDeposits[0].second);
+    BOOST_CHECK_EQUAL(doubledIssuance.lockboxDeposits[0].first, 0u);
+    BOOST_CHECK_EQUAL(doubledIssuance.lockboxDeposits[0].second, expectedDeposit);
+    BOOST_CHECK_EQUAL(doubledIssuance.CoinbaseDelta(), doubledSubsidy - expectedDeposit);
+}
+
+// CheckV7CoinbaseBundle rejects bogus transparent_delta and unbalanced mValuePoolDeltas
+// in both full-block validation and direct CheckCoinbaseClaim calls.
+BOOST_AUTO_TEST_CASE(v7_coinbase_transparent_delta_and_balance_defense_in_depth)
+{
+    MineTo(nu8Height);
+    const auto& consensus = Params().GetConsensus();
+    const int height = nu8Height + 1;
+    const auto spec = NextV7CoinbaseSpec(0);
+
+    auto directReject = [&](const CMutableTransaction& cb) -> std::string {
+        CValidationState state;
+        int nDoS = 0;
+        BOOST_CHECK(!CheckCoinbaseClaim(CTransaction(cb), height, spec.blockSubsidy, 0, 0, consensus, state));
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 100);
+        return state.GetRejectReason();
+    };
+
+    const auto bogusTransparent = RawV7Coinbase(
+        spec, {CTxOut(spec.blockSubsidy, coinbaseScript)}, {},
+        [](auto& b) { b.set_delta(0, 1); });
+    CHECK_REJECT(Reject(bogusTransparent), "bad-tx-v7-transparent-delta-mismatch");
+    BOOST_CHECK_EQUAL(directReject(bogusTransparent), "bad-tx-v7-transparent-delta-mismatch");
+
+    for (CAmount diff : {CAmount(1), CAmount(-1)}) {
+        const auto unbalanced = RawV7Coinbase(spec, {CTxOut(spec.blockSubsidy + diff, coinbaseScript)}, {});
+        CHECK_REJECT(Reject(unbalanced), "bad-tx-v7-unbalanced");
+        BOOST_CHECK_EQUAL(directReject(unbalanced), "bad-tx-v7-unbalanced");
+    }
+}
+
+// CheckCoinbaseClaim validates its public inputs cleanly without asserting or overflowing,
+// and accumulates -nsm_delta before lockboxValue so a negative lockboxValue does not
+// falsely trigger bad-cb-output-value-out-of-range.
+BOOST_AUTO_TEST_CASE(check_coinbase_claim_input_bounds_and_nsm_order)
+{
+    MineTo(nu8Height);
+    const auto& consensus = Params().GetConsensus();
+    const int height = nu8Height + 1;
+    const auto spec = NextV7CoinbaseSpec(0);
+    const CTransaction valid(V7Coinbase(spec, coinbaseScript));
+
+    auto expectDirectReject = [&](const CTransaction& cb, CAmount subsidy, CAmount fees, CAmount lockboxValue,
+                                  const std::string& expectedReason) {
+        CValidationState state;
+        int nDoS = 0;
+        BOOST_CHECK(!CheckCoinbaseClaim(cb, height, subsidy, fees, lockboxValue, consensus, state));
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 100);
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), expectedReason);
+    };
+
+    expectDirectReject(valid, -1, 0, 0, "bad-cb-input-value-out-of-range");
+    expectDirectReject(valid, MAX_MONEY + 1, 0, 0, "bad-cb-input-value-out-of-range");
+    expectDirectReject(valid, spec.blockSubsidy, -1, 0, "bad-cb-input-value-out-of-range");
+    expectDirectReject(valid, spec.blockSubsidy, MAX_MONEY + 1, 0, "bad-cb-input-value-out-of-range");
+    expectDirectReject(valid, spec.blockSubsidy, 0, -MAX_MONEY - 1, "bad-cb-output-value-out-of-range");
+    expectDirectReject(valid, spec.blockSubsidy, 0, MAX_MONEY + 1, "bad-cb-output-value-out-of-range");
+
+    // GetValueOut() == 500, nsm_delta == -(blockSubsidy - 500), lockboxValue == -1000:
+    // GetValueOut() + lockboxValue == -500 < 0, but GetValueOut() - nsm_delta + lockboxValue
+    // == blockSubsidy - 1000 >= 0, so this reaches bad-cb-not-exact instead of falsely
+    // failing bad-cb-output-value-out-of-range.
+    auto burningSpec = spec;
+    burningSpec.zip233Amount = spec.blockSubsidy - 500;
+    const CTransaction burning(V7Coinbase(burningSpec, coinbaseScript));
+    BOOST_REQUIRE_EQUAL(burning.GetValueOut(), 500);
+    BOOST_REQUIRE_EQUAL(burning.GetV7().GetShape().nsm_delta, -(spec.blockSubsidy - 500));
+    expectDirectReject(burning, spec.blockSubsidy, 0, -1000, "bad-cb-not-exact");
+}
+
+// Full-block negative coinbase_delta: when 60% of the block's fees exceed blockSubsidy,
+// the v7 coinbase delta and chain supply delta are negative, and the block connects.
+BOOST_AUTO_TEST_CASE(full_block_negative_coinbase_delta)
+{
+    MineTo(nu8Height);
+    const CAmount feePerTx = 2 * COIN;
+    const auto tx1 = FeeTransaction(1, feePerTx);
+    const auto tx2 = FeeTransaction(2, feePerTx);
+    const CAmount fees = 2 * feePerTx;
+    const CAmount nsmContribution = fees * 6 / 10;
+    const auto spec = NextV7CoinbaseSpec(fees);
+    const CAmount expectedDelta = spec.blockSubsidy - nsmContribution;
+    BOOST_REQUIRE(expectedDelta < 0);
+
+    const CAmount balanceBefore = NSMValueBalance(chainActive.Tip());
+    const CBlock block = CreateAndProcessBlock({tx1, tx2}, V7Coinbase(spec, coinbaseScript));
+    const auto& shape = block.vtx[0].GetV7().GetShape();
+    BOOST_CHECK_EQUAL(shape.fee_delta, fees);
+    BOOST_CHECK_EQUAL(shape.coinbase_delta, expectedDelta);
+    BOOST_CHECK(shape.coinbase_delta < 0);
+    BOOST_CHECK_EQUAL(TipSupplyDelta(), expectedDelta);
+    BOOST_CHECK_EQUAL(NSMValueBalance(chainActive.Tip()), balanceBefore + nsmContribution);
+}
+
+// A PQ coinbase output cannot satisfy a legacy transparent funding stream (Zakura:
+// `v7_pq_null_prevout_coinbase_pq_input_and_funding_stream_isolation`).
+BOOST_AUTO_TEST_CASE(pq_coinbase_output_cannot_satisfy_transparent_funding_stream)
+{
+    const std::string addr = KeyIO(Params()).EncodeDestination(CScriptID(OpTrue()));
+    ScopedFundingStream stream(Consensus::FS_FPF_ZCG, nu8Height, nu8Height + 20, addr);
+    MineTo(nu8Height);
+    const auto valid = NextV7CoinbaseSpec(0);
+    BOOST_REQUIRE_EQUAL(valid.outputs.size(), 1u);
+    BOOST_REQUIRE(valid.outputs[0].scriptPubKey == P2shOpTrue());
+    const CAmount fsValue = valid.outputs[0].nValue;
+    BOOST_REQUIRE(fsValue > 0);
+
+    auto movedToPq = valid;
+    movedToPq.outputs.clear();
+    movedToPq.pqOutputs = {fsValue};
+    CHECK_REJECT(Reject(V7Coinbase(movedToPq, coinbaseScript)), "cb-funding-stream-missing");
+
+    CreateAndProcessBlock({}, V7Coinbase(valid, coinbaseScript));
+    BOOST_CHECK_EQUAL(chainActive.Height(), nu8Height + 1);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

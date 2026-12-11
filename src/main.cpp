@@ -1202,6 +1202,9 @@ static bool ContextualCheckTransactionWithSubsidy(
                     std::tie(notePt, zaddr) = SaplingNotePlaintext::from_rust(std::move(decrypted));
                     value = notePt.value();
                 } catch (const rust::Error &e) {
+                    if (IsRustPanic(e)) {
+                        throw;
+                    }
                     return state.DoS(
                         DOS_LEVEL_BLOCK,
                         error("ContextualCheckTransaction(): failed to recover plaintext of coinbase output description"),
@@ -1899,7 +1902,6 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
                              REJECT_INVALID, reason);
         }
     }
-
     auto orchard_bundle = tx.GetOrchardBundle();
     // The Ironwood checks in this function are mirrored from Orchard's.
     const auto& ironwood_bundle = tx.GetIronwoodBundle();
@@ -1975,6 +1977,18 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         nValueOut += txout.nValue;
         if (!MoneyRange(nValueOut))
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-txouttotal-toolarge");
+    }
+    if (tx.IsV7()) {
+        for (const auto& out : tx.GetV7().GetShape().pq_outputs)
+        {
+            if (out.value < 0)
+                return state.DoS(100, false, REJECT_INVALID, "bad-txns-vout-negative");
+            if (out.value > MAX_MONEY)
+                return state.DoS(100, false, REJECT_INVALID, "bad-txns-vout-toolarge");
+            nValueOut += out.value;
+            if (!MoneyRange(nValueOut))
+                return state.DoS(100, false, REJECT_INVALID, "bad-txns-txouttotal-toolarge");
+        }
     }
 
     // Check for non-zero valueBalanceSapling when there are no Sapling inputs or outputs
@@ -2292,6 +2306,9 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         for (const CTxIn& txin : tx.vin)
             if (txin.prevout.IsNull())
                 return state.DoS(10, false, REJECT_INVALID, "bad-txns-prevout-null");
+        for (const COutPoint& prevout : tx.GetPqPrevouts())
+            if (prevout.IsNull())
+                return state.DoS(10, false, REJECT_INVALID, "bad-txns-prevout-null");
     }
 
     return true;
@@ -2531,7 +2548,7 @@ static bool AcceptToMemoryPoolUnguarded(
         // Keep track of transactions that spend a coinbase, with a legacy or a PQ
         // input, which we re-scan during reorgs to ensure COINBASE_MATURITY is still met.
         bool fSpendsCoinbase = false;
-        for (const COutPoint &prevout : tx.GetAllPrevouts()) {
+        for (const COutPoint &prevout : prevouts) {
             const CCoins *coins = view.AccessCoins(prevout.hash);
             if (coins->IsCoinBase()) {
                 fSpendsCoinbase = true;
@@ -2869,18 +2886,17 @@ bool ReadBlockFromDisk(CBlock& block, const CDiskBlockPos& pos, const Consensus:
     if (filein.IsNull())
         return error("ReadBlockFromDisk: OpenBlockFile failed for %s", pos.ToString());
 
-    // Read block
+    // Read block and check header
     try {
         filein >> block;
+
+        if (!(CheckEquihashSolution(&block, consensusParams) &&
+              CheckProofOfWork(block.GetHash(), block.nBits, consensusParams)))
+            return error("ReadBlockFromDisk: Errors in block header at %s", pos.ToString());
     }
     catch (const std::exception& e) {
         return error("%s: Deserialize or I/O error - %s at %s", __func__, e.what(), pos.ToString());
     }
-
-    // Check the header
-    if (!(CheckEquihashSolution(&block, consensusParams) &&
-          CheckProofOfWork(block.GetHash(), block.nBits, consensusParams)))
-        return error("ReadBlockFromDisk: Errors in block header at %s", pos.ToString());
 
     return true;
 }
@@ -3312,7 +3328,7 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
 
         CAmount nValueIn = 0;
         CAmount nFees = 0;
-        for (unsigned int i = 0; i < tx.vin.size() + pqPrevouts.size(); i++)
+        for (size_t i = 0; i < tx.vin.size() + pqPrevouts.size(); i++)
         {
             const bool fPqInput = i >= tx.vin.size();
             const COutPoint &prevout = fPqInput ? pqPrevouts[i - tx.vin.size()] : tx.vin[i].prevout;
@@ -3369,13 +3385,17 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
         if (tx.IsV7()) {
             CAmount nTransparentValueOut = 0;
             for (const CTxOut& out : tx.vout) {
+                if (!MoneyRange(out.nValue))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
                 nTransparentValueOut += out.nValue;
-                if (!MoneyRange(out.nValue) || !MoneyRange(nTransparentValueOut))
+                if (!MoneyRange(nTransparentValueOut))
                     return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
             }
             for (const auto& out : tx.GetV7().GetShape().pq_outputs) {
+                if (!MoneyRange(out.value))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
                 nTransparentValueOut += out.value;
-                if (!MoneyRange(out.value) || !MoneyRange(nTransparentValueOut))
+                if (!MoneyRange(nTransparentValueOut))
                     return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
             }
             const CAmount transparentDelta = tx.GetV7().GetShape().transparent_delta;
@@ -3620,7 +3640,7 @@ enum DisconnectResult
  *  When UNCLEAN or FAILED is returned, view is left in an indeterminate state.
  *  The addressIndex and spentIndex will be updated if requested.
  */
-static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& state,
+static DisconnectResult DisconnectBlockUnguarded(const CBlock& block, CValidationState& state,
     const CBlockIndex* pindex, CCoinsViewCache& view, const CChainParams& chainparams,
     const bool updateIndices)
 {
@@ -3847,6 +3867,24 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
     return fClean ? DISCONNECT_OK : DISCONNECT_UNCLEAN;
 }
 
+static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& state,
+    const CBlockIndex* pindex, CCoinsViewCache& view, const CChainParams& chainparams,
+    const bool updateIndices)
+{
+    try {
+        return DisconnectBlockUnguarded(block, state, pindex, view, chainparams, updateIndices);
+    } catch (const RustPanicError& e) {
+        state.Error(strprintf("DisconnectBlock: %s", e.what()));
+        return DISCONNECT_FAILED;
+    } catch (const rust::Error& e) {
+        if (!IsRustPanic(e)) {
+            throw;
+        }
+        state.Error(strprintf("DisconnectBlock: %s", e.what()));
+        return DISCONNECT_FAILED;
+    }
+}
+
 void static FlushBlockFile(bool fFinalize = false)
 {
     LOCK(cs_LastBlockFile);
@@ -3891,6 +3929,8 @@ CAmount V7CoinbaseIssuance::CoinbaseDelta() const
 V7CoinbaseIssuance GetV7CoinbaseIssuance(
     const Consensus::Params& params, int nHeight, CAmount blockSubsidy, CAmount fees)
 {
+    assert(MoneyRange(blockSubsidy));
+    assert(MoneyRange(fees));
     // ZIP 248 Lockbox Identifier Registry: each lockbox funding stream deposits into the
     // lockbox it names, DEFERRED_POOL (0) or FDLDF_POOL (1), as in ComputeLockboxDeltas.
     // The streams take their shares of the block subsidy with the reissuance bonus, as in
@@ -3986,6 +4026,62 @@ static bool CheckV7CoinbaseBundle(
                                     shape.coinbase_delta, expected.CoinbaseDelta(), nHeight),
                          REJECT_INVALID, "bad-cb-v7-delta-mismatch");
     }
+    // Defense-in-depth matching CheckTxInputs for non-coinbase v7 transactions:
+    // verify transparent_delta against the coinbase's legacy and PQ outputs and check
+    // that all seven value pool deltas sum to zero. Common's local v7 rules (lane
+    // rules-1) also enforce these in CheckTransaction; keeping them here ensures
+    // CheckCoinbaseClaim stays sound for direct callers and standalone builds.
+    CAmount nTransparentValueOut = 0;
+    for (const CTxOut& out : coinbase.vout) {
+        if (!MoneyRange(out.nValue)) {
+            return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+                             REJECT_INVALID, "bad-cb-output-value-out-of-range");
+        }
+        nTransparentValueOut += out.nValue;
+        if (!MoneyRange(nTransparentValueOut)) {
+            return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+                             REJECT_INVALID, "bad-cb-output-value-out-of-range");
+        }
+    }
+    for (const auto& out : shape.pq_outputs) {
+        if (!MoneyRange(out.value)) {
+            return state.DoS(100, error("%s: coinbase PQ output value out of range at height %d", __func__, nHeight),
+                             REJECT_INVALID, "bad-cb-output-value-out-of-range");
+        }
+        nTransparentValueOut += out.value;
+        if (!MoneyRange(nTransparentValueOut)) {
+            return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+                             REJECT_INVALID, "bad-cb-output-value-out-of-range");
+        }
+    }
+    if (shape.transparent_delta != -nTransparentValueOut) {
+        return state.DoS(100, error("%s: v7 coinbase transparent delta %d does not match outputs %d at height %d", __func__,
+                                    shape.transparent_delta, -nTransparentValueOut, nHeight),
+                         REJECT_INVALID, "bad-tx-v7-transparent-delta-mismatch");
+    }
+    if (!MoneyDeltaRange(shape.transparent_delta) ||
+        !MoneyDeltaRange(shape.coinbase_delta) ||
+        !MoneyDeltaRange(shape.sapling_delta) ||
+        !MoneyDeltaRange(shape.orchard_delta) ||
+        !MoneyDeltaRange(shape.ironwood_delta) ||
+        !MoneyDeltaRange(shape.fee_delta) ||
+        !MoneyDeltaRange(shape.nsm_delta)) {
+        return state.DoS(100, error("%s: v7 coinbase value pool delta out of range at height %d", __func__, nHeight),
+                         REJECT_INVALID, "bad-tx-v7-unbalanced");
+    }
+    const int64_t deltaSum =
+        shape.transparent_delta +
+        shape.coinbase_delta +
+        shape.sapling_delta +
+        shape.orchard_delta +
+        shape.ironwood_delta +
+        shape.fee_delta +
+        shape.nsm_delta;
+    if (deltaSum != 0) {
+        return state.DoS(100, error("%s: v7 coinbase value pool deltas sum to %d (must be 0) at height %d", __func__,
+                                    deltaSum, nHeight),
+                         REJECT_INVALID, "bad-tx-v7-unbalanced");
+    }
     return true;
 }
 
@@ -3998,6 +4094,15 @@ bool CheckCoinbaseClaim(
     const Consensus::Params& params,
     CValidationState& state)
 {
+    if (!MoneyRange(blockSubsidy) || !MoneyRange(fees)) {
+        return state.DoS(100, error("%s: coinbase input value out of range at height %d", __func__, nHeight),
+            REJECT_INVALID, "bad-cb-input-value-out-of-range");
+    }
+    if (!MoneyDeltaRange(lockboxValue)) {
+        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+            REJECT_INVALID, "bad-cb-output-value-out-of-range");
+    }
+
     if (coinbase.IsV7() &&
         !CheckV7CoinbaseBundle(coinbase, nHeight, GetV7CoinbaseIssuance(params, nHeight, blockSubsidy, fees), state)) {
         return false;
@@ -4010,20 +4115,32 @@ bool CheckCoinbaseClaim(
         return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
             REJECT_INVALID, "bad-cb-output-value-out-of-range");
     }
-    cbTotalOutputValue += lockboxValue;
-    if (!MoneyRange(cbTotalOutputValue)) {
-        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
-            REJECT_INVALID, "bad-cb-output-value-out-of-range");
-    }
     // ZIP 233 adds the coinbase transaction's own `zip233_amount` to its total output
     // value. It is the negated NSM delta of a v7 coinbase transaction, and 0 before v7,
     // as in Zakura's `miner_fees_are_valid`. GetValueOut already counts PQ outputs.
+    // Accumulate `-nsmDelta` before `lockboxValue` so a negative `lockboxValue`
+    // (disbursement > deposit) does not falsely fail the intermediate MoneyRange check.
     if (coinbase.IsV7()) {
-        cbTotalOutputValue -= coinbase.GetV7().GetShape().nsm_delta;
+        const CAmount nsmDelta = coinbase.GetV7().GetShape().nsm_delta;
+        if (nsmDelta > 0) {
+            return state.DoS(100, error("%s: v7 coinbase has positive NSM delta %d at height %d", __func__,
+                                        nsmDelta, nHeight),
+                             REJECT_INVALID, "bad-tx-v7-nsm-delta-positive");
+        }
+        if (!MoneyDeltaRange(nsmDelta)) {
+            return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+                REJECT_INVALID, "bad-cb-output-value-out-of-range");
+        }
+        cbTotalOutputValue -= nsmDelta;
         if (!MoneyRange(cbTotalOutputValue)) {
             return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
                 REJECT_INVALID, "bad-cb-output-value-out-of-range");
         }
+    }
+    cbTotalOutputValue += lockboxValue;
+    if (!MoneyRange(cbTotalOutputValue)) {
+        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+            REJECT_INVALID, "bad-cb-output-value-out-of-range");
     }
     // ZIP 235: from NU7 the coinbase claims only the miner's share of the block's fees.
     CAmount cbTotalInputValue = blockSubsidy + params.MinerFeeShare(nHeight, fees);
@@ -4827,6 +4944,9 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                     assert((latest->index + 1) == orchard_tree.current_subtree_index());
                 }
             } catch (const rust::Error& e) {
+                if (IsRustPanic(e)) {
+                    throw;
+                }
                 return state.DoS(100,
                     error("%s: block would overfill the Orchard commitment tree.", __func__),
                     REJECT_INVALID, "orchard-commitment-tree-full");
@@ -4849,6 +4969,9 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                     assert((latest->index + 1) == ironwood_tree.current_subtree_index());
                 }
             } catch (const rust::Error& e) {
+                if (IsRustPanic(e)) {
+                    throw;
+                }
                 return state.DoS(100,
                     error("%s: block would overfill the Ironwood commitment tree.", __func__),
                     REJECT_INVALID, "ironwood-commitment-tree-full");
@@ -4862,11 +4985,13 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                     REJECT_INVALID, "bad-transparent-value-delta-out-of-range");
             }
         }
-        for (const CTxOut& out : tx.GetPqOutputs()) {
-            transparentValueDelta += out.nValue;
-            if (!MoneyDeltaRange(transparentValueDelta)) {
-                return state.DoS(100, error("%s: transparent value delta out of range: %d at height %d", __func__, transparentValueDelta, pindex->nHeight),
-                    REJECT_INVALID, "bad-transparent-value-delta-out-of-range");
+        if (tx.IsV7()) {
+            for (const auto& out : tx.GetV7().GetShape().pq_outputs) {
+                transparentValueDelta += out.value;
+                if (!MoneyDeltaRange(transparentValueDelta)) {
+                    return state.DoS(100, error("%s: transparent value delta out of range: %d at height %d", __func__, transparentValueDelta, pindex->nHeight),
+                        REJECT_INVALID, "bad-transparent-value-delta-out-of-range");
+                }
             }
         }
 
@@ -6931,7 +7056,7 @@ bool FindUndoPos(CValidationState &state, int nFile, CDiskBlockPos &pos, unsigne
     return true;
 }
 
-bool CheckBlockHeader(
+static bool CheckBlockHeaderUnguarded(
     const CBlockHeader& block,
     CValidationState& state,
     const CChainParams& chainparams,
@@ -6957,6 +7082,17 @@ bool CheckBlockHeader(
                          REJECT_INVALID, "high-hash", BodyCorruption::HeaderOnly);
 
     return true;
+}
+
+bool CheckBlockHeader(
+    const CBlockHeader& block,
+    CValidationState& state,
+    const CChainParams& chainparams,
+    bool fCheckPOW)
+{
+    return MapRustPanicToError("CheckBlockHeader", state, [&] {
+        return CheckBlockHeaderUnguarded(block, state, chainparams, fCheckPOW);
+    });
 }
 
 // Verify that the block's transactions produce the expected Merkle root
@@ -7222,7 +7358,7 @@ static bool ContextualCheckBlockUnguarded(
     // ZIP 203: From NU5 onwards, nExpiryHeight is set to the block height in coinbase
     // transactions.
     if (consensusParams.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU5)) {
-        if (block.vtx[0].nExpiryHeight != nHeight) {
+        if (nHeight < 0 || block.vtx[0].nExpiryHeight != static_cast<uint32_t>(nHeight)) {
             return state.DoS(100, error("%s: block height mismatch in nExpiryHeight", __func__),
                              REJECT_INVALID, "bad-cb-height");
         }
