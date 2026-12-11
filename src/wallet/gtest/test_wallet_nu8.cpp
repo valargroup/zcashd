@@ -443,6 +443,63 @@ TEST(WalletNu8, ExpiryStopsBeforeNu8)
     RegtestDeactivateNU8();
 }
 
+// From NU8 the wallet counts transparent inputs as Common's wallet does: 160 bytes per
+// action, with a 2-byte sighash record on each legacy input. Before NU8 it divides by 150.
+// 27 dummy-signed 148-byte P2PKH inputs take ceil(3,996 / 150) = 27 actions before NU8, and
+// ceil(27 * 150 / 160) = 26 from it (25 without the sighash records). The payment and the
+// transparent change take 2.
+TEST(WalletNu8, TransparentInputFeeCounts160BytesFromNu8)
+{
+    for (const auto& [nu8Height, actions] : std::vector<std::pair<int, CAmount>>{{2, 27}, {1, 26}}) {
+        ScopedNu8Regtest nu8Guard(nu8Height);
+        ScopedGlobalWallet globalWallet;
+        LOCK2(cs_main, pwalletMain->cs_wallet);
+
+        // A legacy transparent address has no shielded pool for change, before NU8 too.
+        auto taddr = pwalletMain->GenerateNewKey(true).GetID();
+        auto selector = pwalletMain->ZTXOSelectorForAddress(
+            taddr, true, TransparentCoinbasePolicy::Allow, std::nullopt).value();
+        auto recipient = pwalletMain->GenerateNewKey(true).GetID();
+
+        // 27 coins of 10,000 and a 240,000 payment: 26 coins cannot pay their fee too.
+        std::vector<CWalletTx> coins;
+        coins.reserve(27);
+        for (int i = 0; i < 27; i++) {
+            CMutableTransaction mtx =
+                CreateNewContextualCMutableTransaction(Params().GetConsensus(), 1, false);
+            mtx.nLockTime = i;
+            mtx.vout.push_back(CTxOut(10000, GetScriptForDestination(taddr)));
+            coins.emplace_back(pwalletMain, mtx);
+            pwalletMain->LoadWalletTx(coins.back());
+        }
+        CBlock block;
+        block.vtx.push_back(coins[0]);
+        block.hashMerkleRoot = BlockMerkleRoot(block);
+        ScopedFakeTip tip(block);
+        ASSERT_EQ(
+            Params().GetConsensus().NetworkUpgradeActive(chainActive.Height() + 1, Consensus::UPGRADE_NU8),
+            nu8Height == 1);
+
+        SpendableInputs inputs;
+        for (const auto& coin : coins) {
+            inputs.utxos.emplace_back(&coin, 0, taddr, 100, true);
+        }
+        WalletTxBuilder builder(Params(), minRelayTxFee);
+        auto res = builder.PrepareTransaction(
+            *pwalletMain,
+            selector,
+            inputs,
+            std::vector<Payment>{Payment(recipient, 240000, std::nullopt)},
+            chainActive,
+            TransactionStrategy(PrivacyPolicy::AllowFullyTransparent),
+            std::nullopt,
+            1);
+        ASSERT_TRUE(res.has_value()) << nu8Height;
+        EXPECT_EQ(res->GetSpendable().utxos.size(), 27u) << nu8Height;
+        EXPECT_EQ(res->GetFee(), actions * MARGINAL_FEE) << nu8Height;
+    }
+}
+
 // case-155 and nu8-302: from NU8 the builder proves Ironwood and makes v6 with the NU8
 // branch ID, which NU8 accepts.
 TEST(WalletNu8, IronwoodSendIsV6)

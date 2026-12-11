@@ -44,10 +44,10 @@ namespace {
 typedef std::pair<UnifiedAddress, diversifier_index_t> AddressAndIndex;
 
 constexpr uint32_t SEQUENCE_FINAL = 0xffffffff;
-// A Bonsai single-key input has a 7,858-byte script and counts as ⌈7,903 / 150⌉ logical
+// A Bonsai single-key input has a 7,858-byte script and counts as ⌈7,903 / 160⌉ logical
 // actions (ZIP 273 "Fees").
 constexpr size_t PQ_INPUT_SCRIPT_BYTES = 7858;
-constexpr size_t PQ_INPUT_ACTIONS = 53;
+constexpr size_t PQ_INPUT_ACTIONS = 50;
 
 std::array<uint8_t, 32> RawBytes(const uint256& hash)
 {
@@ -453,7 +453,7 @@ TEST(WalletPqSpend, Case186SaplingNotesToPqReceiver)
 
 // case-187 (nu8-180, nu8-189, nu8-350): one PQ coin pays a P2PKH address. One PQ input
 // with a 7,858-byte script, sequence 0xFFFFFFFF and lock_time 0, one legacy output, PQ
-// change to index 0, and a fee of 1,000 × 53.
+// change to index 0, and a fee of 1,000 × 50.
 TEST(WalletPqSpend, Case187PqCoinToP2pkh)
 {
     PqSpend s;
@@ -533,7 +533,7 @@ TEST(WalletPqSpend, Case189PqCoinToPqAndOrchard)
     EXPECT_TRUE(tx.GetIronwoodBundle().IsPresent());
     EXPECT_FALSE(tx.GetOrchardBundle().IsPresent());
     EXPECT_EQ(tx.GetIronwoodBundle().GetValueBalance(), -300000);
-    // ZIP 317: 53 transparent actions (the PQ input outweighs the PQ change) and two
+    // ZIP 317: 50 transparent actions (the PQ input outweighs the PQ change) and two
     // Ironwood actions.
     EXPECT_EQ(sent.fee, (PQ_INPUT_ACTIONS + 2) * MARGINAL_FEE);
 
@@ -652,8 +652,8 @@ TEST(WalletPqSpend, Case191MostPqInputs)
     std::vector<CAmount> values(45, 100000);
     s.FundPq(0, values);
     CKeyID to = CKeyID(uint160(ParseHex("2122232425262728292a2b2c2d2e2f3031323334")));
-    // 40 coins pay 4,000,000 less the fee of ⌈40 × 7,903 / 150⌉ actions.
-    const CAmount fee40 = ((40 * 7903 + 149) / 150) * MARGINAL_FEE;
+    // 40 coins pay 4,000,000 less the fee of ⌈40 × 7,903 / 160⌉ actions.
+    const CAmount fee40 = ((40 * 7903 + 159) / 160) * MARGINAL_FEE;
     auto sent = s.Send(s.PqSelector(), Pay(to, 40 * 100000 - fee40), PrivacyPolicy::NoPrivacy, fee40);
     ASSERT_TRUE(sent.tx.has_value()) << sent.error;
     EXPECT_EQ(sent.tx->GetPqPrevouts().size(), 40);
@@ -674,7 +674,7 @@ TEST(WalletPqSpend, Case192MergePqCoins)
     auto to = s.IssuePq(0);
     // z_mergetoaddress pays the destination's PQ receiver, not its Orchard receiver (iw6-2).
     auto pqTo = PqAddress(to.GetPqReceiver().value());
-    const CAmount fee = ((4 * 7903 + 149) / 150) * MARGINAL_FEE;
+    const CAmount fee = ((4 * 7903 + 159) / 160) * MARGINAL_FEE;
     auto sent = s.Send(s.PqSelector(), Pay(pqTo, 400000 - fee), PrivacyPolicy::NoPrivacy, fee);
     ASSERT_TRUE(sent.tx.has_value()) << sent.error;
     s.Verify(sent.tx.value());
@@ -822,7 +822,7 @@ TEST(WalletPqSpend, Case194ShieldPqCoinbase)
         EXPECT_EQ(part.tx->vout.size(), 0);
         EXPECT_EQ(part.tx->GetPqOutputs().size(), 0);
         EXPECT_EQ(part.tx->GetIronwoodBundle().GetValueBalance(), -(312500000 - part.fee));
-        // ZIP 317: 53 actions for the PQ input and two Ironwood actions.
+        // ZIP 317: 50 actions for the PQ input and two Ironwood actions.
         EXPECT_EQ(part.fee, (PQ_INPUT_ACTIONS + 2) * MARGINAL_FEE);
     }
 
@@ -844,7 +844,7 @@ TEST(WalletPqSpend, IterateLimitReResolvesChangeForPqCoinbaseAndLowerIndex)
         PqSpend s;
         // Iteration 1 uses the output-only fee (2,000 zats), so the 2.00010 ZEC non-coinbase
         // coin alone covers 2.0 ZEC with non-dust PQ change; iteration 2 bumps the fee past
-        // 53,000 zats and pulls in the 1.0 ZEC mature PQ coinbase coin.
+        // 50,000 zats and pulls in the 1.0 ZEC mature PQ coinbase coin.
         s.FundPq(0, {200010000}, COINBASE_MATURITY);
         s.FundPqCoinbase(0, 100000000);
         UnifiedAddress own;
@@ -853,7 +853,7 @@ TEST(WalletPqSpend, IterateLimitReResolvesChangeForPqCoinbaseAndLowerIndex)
             auto result = s.wallet.GenerateUnifiedAddress(s.account, {ReceiverType::Orchard}, diversifier_index_t(5));
             own = std::get<AddressAndIndex>(result).first;
         }
-        const CAmount expectedFee = (((2 * 7903 + 149) / 150) + 2) * MARGINAL_FEE;
+        const CAmount expectedFee = (((2 * 7903 + 159) / 160) + 2) * MARGINAL_FEE;
         {
             CoinbaseMustBeShielded shielded;
             auto sent = s.Send(s.PqSelector(), Pay(own, 200000000));
@@ -1073,7 +1073,7 @@ TEST(WalletPqSpend, Case196ExplicitFees)
     PqSpend s;
     s.FundPq(0, {1000000, 1000000});
     CKeyID to = CKeyID(uint160(ParseHex("5152535455565758595a5b5c5d5e5f6061626364")));
-    for (CAmount fee : {CAmount(400 * 53), CAmount(EXPLICIT_FEE_RATIO_CAP * MARGINAL_FEE * 53)}) {
+    for (CAmount fee : {CAmount(400 * PQ_INPUT_ACTIONS), CAmount(EXPLICIT_FEE_RATIO_CAP * MARGINAL_FEE * PQ_INPUT_ACTIONS)}) {
         auto sent = s.Send(s.PqSelector(), Pay(to, 100000), PrivacyPolicy::NoPrivacy, fee);
         ASSERT_TRUE(sent.tx.has_value()) << fee << ": " << sent.error;
         EXPECT_EQ(sent.fee, fee);
@@ -1214,7 +1214,7 @@ TEST(WalletPqSpend, FeeCountsPqSizes)
     EXPECT_EQ(one.fee, PQ_INPUT_ACTIONS * MARGINAL_FEE);
     auto two = s.Send(s.PqSelector(), Pay(to, 1500000));
     ASSERT_TRUE(two.tx.has_value()) << two.error;
-    EXPECT_EQ(two.fee, ((2 * 7903 + 149) / 150) * MARGINAL_FEE);
+    EXPECT_EQ(two.fee, ((2 * 7903 + 159) / 160) * MARGINAL_FEE);
 }
 
 // wd-13: CommitTransaction writes the new signature count before the transaction can
@@ -1344,7 +1344,7 @@ TEST(WalletPqSpend, IterateLimitRefreshesPqChangeAddress)
     }
 
     // 2. Higher-index to lower-index PQ key transition: iteration 1 selects the larger
-    // coin at index 1 (200,000); fee jump to 53,000 pulls in index 0 (100,000). Change
+    // coin at index 1 (200,000); fee jump to 50,000 pulls in index 0 (100,000). Change
     // MUST go to index 0 (lowest spent origin), not index 1.
     {
         PqSpend s("wallet_pq_iter_index.dat");
@@ -1352,13 +1352,13 @@ TEST(WalletPqSpend, IterateLimitRefreshesPqChangeAddress)
         // Settle index 0 to PQ_ISSUE_SETTLEMENT_DEPTH so ZIP 333 allows issuing index 1.
         s.FundPq(0, {100000}, PQ_ISSUE_SETTLEMENT_DEPTH);
         s.FundPq(1, {200000});
-        auto sent = s.Send(s.PqSelector(), Pay(to, 148000));
+        auto sent = s.Send(s.PqSelector(), Pay(to, 151000));
         ASSERT_TRUE(sent.tx.has_value()) << sent.error;
         s.Verify(sent.tx.value());
         EXPECT_EQ(sent.tx->GetPqPrevouts().size(), 2);
         auto pqOuts = sent.tx->GetPqOutputs();
         ASSERT_EQ(pqOuts.size(), 1);
-        EXPECT_EQ(pqOuts[0].nValue, 300000 - 148000 - sent.fee);
+        EXPECT_EQ(pqOuts[0].nValue, 300000 - 151000 - sent.fee);
         EXPECT_TRUE(std::equal(pq0.begin(), pq0.end(), pqOuts[0].scriptPubKey.begin() + 2));
     }
 

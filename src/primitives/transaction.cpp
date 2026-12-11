@@ -538,7 +538,9 @@ size_t CTransaction::GetLogicalActionCount() const {
             // Orchard and Ironwood actions share the same logical-action count.
             orchardBundle.GetNumActions() + ironwoodBundle.GetNumActions(),
             pqInputScriptSizes,
-            pqOutputCount);
+            pqOutputCount,
+            IsV7() ? V7_SIGHASH_INFO_SIZE : 0,
+            TRANSPARENT_INPUT_BYTES_PER_ACTION);
 }
 
 std::string CTransaction::ToString() const

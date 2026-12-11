@@ -18,6 +18,10 @@
 static const CAmount MARGINAL_FEE = 1000;
 static const size_t GRACE_ACTIONS = 2;
 static const size_t P2PKH_STANDARD_INPUT_SIZE = 150;
+/// The aggregate transparent input bytes that one logical action covers in Zakura's mempool at
+/// every height, and in the wallet's fees from NU8 (Common `TRANSPARENT_INPUT_BYTES_PER_ACTION`).
+/// Before NU8 the wallet divides by P2PKH_STANDARD_INPUT_SIZE.
+static const size_t TRANSPARENT_INPUT_BYTES_PER_ACTION = 160;
 static const size_t P2PKH_STANDARD_OUTPUT_SIZE = 34;
 
 // Constants for block template construction.
@@ -61,10 +65,13 @@ CAmount CalculateMempoolConventionalFee(size_t logicalActionCount);
 /// Zakura's `zip317::unpaid_actions` computes it.
 size_t CalculateMempoolUnpaidActionCount(size_t logicalActionCount, CAmount fee);
 
+/// The bytes of the `sighashInfo` record that a v7 transaction encodes for each legacy and PQ
+/// input (Zakura and Common `SIGHASH_INFO_V0`).
+static const size_t V7_SIGHASH_INFO_SIZE = 2;
 /// The bytes that ZIP 317 counts for a PQ input apart from its script: a 36-byte previous
-/// output, a 4-byte sequence number and the 2-byte `sighashInfo` of its authorizing record
+/// output, a 4-byte sequence number and the `sighashInfo` of its authorizing record
 /// (ZIP 273 "Fees"; Zakura `PQ_INPUT_FIXED_SIZE`).
-static const size_t PQ_INPUT_FIXED_SIZE = 36 + 4 + 2;
+static const size_t PQ_INPUT_FIXED_SIZE = 36 + 4 + V7_SIGHASH_INFO_SIZE;
 /// The bytes that ZIP 317 counts for a PQ output: its 8-byte value, format, scheme and
 /// 32-byte commitment (ZIP 273 "Fees"; Zakura `PQ_OUTPUT_BYTES`).
 static const size_t PQ_OUTPUT_SIZE = 8 + 1 + 1 + 32;
@@ -77,6 +84,10 @@ static const size_t PQ_OUTPUT_SIZE = 8 + 1 + 1 + 32;
 /// as PQ_INPUT_FIXED_SIZE + CompactSizeLen(L) + L bytes of `tx_in_total_size`, and a PQ
 /// output as PQ_OUTPUT_SIZE bytes of `tx_out_total_size`, with no signature discount
 /// (ZIP 273 "Fees"; Zakura `zip317::conventional_actions`).
+///
+/// `legacySighashSize` is added to `tx_in_total_size` for each input in `vin`: the
+/// V7_SIGHASH_INFO_SIZE record of a v7 input, or 0. `inputBytesPerAction` divides
+/// `tx_in_total_size`.
 size_t CalculateLogicalActionCount(
         const std::vector<CTxIn>& vin,
         const std::vector<CTxOut>& vout,
@@ -84,7 +95,9 @@ size_t CalculateLogicalActionCount(
         unsigned int saplingSpendCount,
         unsigned int saplingOutputCount,
         unsigned int orchardActionCount,
-        const std::vector<size_t>& pqInputScriptSizes = {},
-        size_t pqOutputCount = 0);
+        const std::vector<size_t>& pqInputScriptSizes,
+        size_t pqOutputCount,
+        size_t legacySighashSize,
+        size_t inputBytesPerAction);
 
 #endif // ZCASH_ZIP317_H

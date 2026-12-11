@@ -139,9 +139,12 @@ Wallet changes from NU8:
 - **400-zatoshi mempool floor.** The mempool now charges 400 zatoshis per ZIP
   317 logical action, as Zakura does, for `-txunpaidactionlimit`, low-fee
   eviction and block template selection, and caps the size-based minimum relay
-  fee at 800 zatoshis. The wallet still pays 1,000 zatoshis per action. A PQ
-  input counts 36 + 4 + 2 + CompactSize(L) + L bytes towards the action count
-  (7,903 for a Bonsai signature) and a PQ output 42 bytes.
+  fee at 800 zatoshis. The wallet still pays 1,000 zatoshis per action. Like
+  Zakura, the mempool counts one action per 160 bytes of transparent inputs at
+  every height, and adds 2 bytes for each legacy input of a v7 transaction. The
+  wallet moves from 150 to 160 bytes at NU8. A PQ input counts 36 + 4 + 2 +
+  CompactSize(L) + L bytes towards the action count (7,903 for a Bonsai
+  signature, 50 actions) and a PQ output 42 bytes.
 
 Mempool changes from NU8:
 
