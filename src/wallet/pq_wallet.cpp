@@ -111,3 +111,14 @@ uint32_t PqWindowEnd(
     // ZIP 32 indices stay below 2^31, so the end fits in 32 bits.
     return static_cast<uint32_t>(std::min<uint64_t>(start + windowSize, 1u << 31));
 }
+
+std::optional<PqOutputCommitment> ParsePqOutputScript(const CScript& script)
+{
+    if (script.size() != 2 + 32 || script[0] != PQ_OUTPUT_FORMAT_0) {
+        return std::nullopt;
+    }
+    PqOutputCommitment out;
+    out.scheme = script[1];
+    std::copy(script.begin() + 2, script.end(), out.commitment.begin());
+    return out;
+}

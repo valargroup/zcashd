@@ -609,21 +609,34 @@ TEST(WalletPqAddress, SelectorRespectsSpendingPolicyForRevisionTwo)
         UnifiedAccountSpendingPolicy::ShieldedOnly);
     EXPECT_FALSE(pqOnlyShielded.has_value());
 
-    // - ShieldedWithSingleTransparentAddress and AnyAddresses keep {PQ} and never select
+    // - ShieldedWithSingleTransparentAddress keeps the UA directly (matching only this UA's
+    //   PQ receiver without linking other PQ addresses of the account) and never selects
     //   legacy transparent or shielded pools.
-    for (auto policy : {UnifiedAccountSpendingPolicy::ShieldedWithSingleTransparentAddress,
-                        UnifiedAccountSpendingPolicy::AnyAddresses}) {
-        auto sel = wallet.ZTXOSelectorForAddress(
-            pqOnly.first, true, TransparentCoinbasePolicy::Disallow, policy);
-        ASSERT_TRUE(sel.has_value());
-        ASSERT_TRUE(std::holds_alternative<AccountZTXOPattern>(sel->GetPattern()));
-        EXPECT_EQ(std::get<AccountZTXOPattern>(sel->GetPattern()).GetReceiverTypes(),
-                  std::set<ReceiverType>({ReceiverType::PQ}));
-        EXPECT_FALSE(sel->SelectsTransparent());
-        EXPECT_FALSE(sel->SelectsSprout());
-        EXPECT_FALSE(sel->SelectsSapling());
-        EXPECT_FALSE(sel->SelectsOrchard());
-    }
+    auto pqOnlySingle = wallet.ZTXOSelectorForAddress(
+        pqOnly.first, true, TransparentCoinbasePolicy::Disallow,
+        UnifiedAccountSpendingPolicy::ShieldedWithSingleTransparentAddress);
+    ASSERT_TRUE(pqOnlySingle.has_value());
+    ASSERT_TRUE(std::holds_alternative<UnifiedAddress>(pqOnlySingle->GetPattern()));
+    EXPECT_EQ(std::get<UnifiedAddress>(pqOnlySingle->GetPattern()), pqOnly.first);
+    EXPECT_TRUE(pqOnlySingle->SelectsPq());
+    EXPECT_FALSE(pqOnlySingle->SelectsTransparent());
+    EXPECT_FALSE(pqOnlySingle->SelectsSprout());
+    EXPECT_FALSE(pqOnlySingle->SelectsSapling());
+    EXPECT_FALSE(pqOnlySingle->SelectsOrchard());
+
+    // - AnyAddresses selects the account's PQ pool only.
+    auto pqOnlyAny = wallet.ZTXOSelectorForAddress(
+        pqOnly.first, true, TransparentCoinbasePolicy::Disallow,
+        UnifiedAccountSpendingPolicy::AnyAddresses);
+    ASSERT_TRUE(pqOnlyAny.has_value());
+    ASSERT_TRUE(std::holds_alternative<AccountZTXOPattern>(pqOnlyAny->GetPattern()));
+    EXPECT_EQ(std::get<AccountZTXOPattern>(pqOnlyAny->GetPattern()).GetReceiverTypes(),
+              std::set<ReceiverType>({ReceiverType::PQ}));
+    EXPECT_TRUE(pqOnlyAny->SelectsPq());
+    EXPECT_FALSE(pqOnlyAny->SelectsTransparent());
+    EXPECT_FALSE(pqOnlyAny->SelectsSprout());
+    EXPECT_FALSE(pqOnlyAny->SelectsSapling());
+    EXPECT_FALSE(pqOnlyAny->SelectsOrchard());
 
     // Revision 2 PQ+Orchard UA under ShieldedOnly selects Orchard only.
     auto pqOrchardShielded = wallet.ZTXOSelectorForAddress(
@@ -633,6 +646,7 @@ TEST(WalletPqAddress, SelectorRespectsSpendingPolicyForRevisionTwo)
     ASSERT_TRUE(std::holds_alternative<AccountZTXOPattern>(pqOrchardShielded->GetPattern()));
     EXPECT_EQ(std::get<AccountZTXOPattern>(pqOrchardShielded->GetPattern()).GetReceiverTypes(),
               std::set<ReceiverType>({ReceiverType::Orchard}));
+    EXPECT_FALSE(pqOrchardShielded->SelectsPq());
     EXPECT_FALSE(pqOrchardShielded->SelectsTransparent());
     EXPECT_FALSE(pqOrchardShielded->SelectsSprout());
     EXPECT_FALSE(pqOrchardShielded->SelectsSapling());

@@ -5,6 +5,7 @@
 #ifndef ZCASH_WALLET_PQ_WALLET_H
 #define ZCASH_WALLET_PQ_WALLET_H
 
+#include "script/script.h"
 #include "serialize.h"
 #include "uint256.h"
 #include "zcash/address/unified.h"
@@ -28,6 +29,9 @@
 
 /** The Bonsai scheme byte (ZIP 274; Common `PQ_SCHEME_BONSAI`). */
 static const uint8_t PQ_SCHEME_BONSAI = 1;
+
+/** Output format 0, the first byte of a PQ coin's script (ZIP 273; Common `PQ_FORMAT_0`). */
+static const uint8_t PQ_OUTPUT_FORMAT_0 = 0;
 
 /** The external scope, the only scope ZIP 333 enables at launch. */
 static const uint32_t PQ_EXTERNAL_SCOPE = 0;
@@ -249,5 +253,19 @@ uint32_t PqWindowEnd(
     const std::map<uint32_t, int>& paymentDepths,
     int settlementDepth,
     uint32_t windowSize = PQ_EXTERNAL_WINDOW);
+
+/** The scheme and commitment of a PQ output. */
+class PqOutputCommitment {
+public:
+    uint8_t scheme;
+    uint256 commitment;
+};
+
+/**
+ * Reads the script of a PQ output, as `CTransaction::GetPqOutputs` and `CCoins` give it:
+ * the 34 bytes `format || scheme || commitment`. Returns nullopt for any other format or
+ * length, which no wallet key can match.
+ */
+std::optional<PqOutputCommitment> ParsePqOutputScript(const CScript& script);
 
 #endif // ZCASH_WALLET_PQ_WALLET_H
