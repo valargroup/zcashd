@@ -415,6 +415,9 @@ CNode* ConnectNode(CAddress addrConnect, const char *pszDest)
 
 void MarkSidecarPeer(CNode& node, const std::string& strDest)
 {
+    if (node.fInbound) {
+        return;
+    }
     // find() rather than operator[], which would insert into the shared map.
     const auto it = mapMultiArgs.find("-connect");
     if (it == mapMultiArgs.end()) {

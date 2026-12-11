@@ -595,6 +595,7 @@ enum class SidecarTimeout { Headers = 1, Stall = 2, BlockDownload = 4 };
 
 /** Logs, once per connection and timeout kind, that the sidecar peer stays connected after `what`. */
 static void LogSidecarTimeoutOnce(const CNode* pto, CNodeState& state, SidecarTimeout kind, const std::string& what)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main)
 {
     if (state.nSidecarTimeoutsLogged & static_cast<int>(kind)) {
         return;
@@ -604,22 +605,22 @@ static void LogSidecarTimeoutOnce(const CNode* pto, CNodeState& state, SidecarTi
 }
 
 /**
- * Requests the oldest block in flight from `pto` again and restarts its download timeout
- * and the stall timer. Only that block holds up the download window, and re-requesting the
- * others too would queue duplicates behind it. Requires cs_main.
+ * Evicts the oldest block in flight from `state` and clears the stall timer.
+ *
+ * Immediately below in SendMessages, FindNextBlocksToDownload runs in the same pass: if the
+ * block is still needed on `state.pindexBestKnownBlock`, it requests it again and appends it
+ * to the back of `vBlocksInFlight` with a fresh timeout (rotating newer blocks forward so
+ * they cannot starve); if it was reorged away, invalidated, or already stored, its slot is
+ * reclaimed.
  */
-static void ReRequestOldestBlockInFlight(CNode* pto, CNodeState& state, const Consensus::Params& params, int64_t nNow)
+static void EvictOldestBlockInFlight(CNodeState& state)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main)
 {
-    state.nStallingSince = 0;
-    if (state.vBlocksInFlight.empty()) {
-        return;
+    if (!state.vBlocksInFlight.empty()) {
+        const uint256 hash = state.vBlocksInFlight.front().hash;
+        MarkBlockAsReceived(hash);
     }
-    QueuedBlock& queued = state.vBlocksInFlight.front();
-    pto->PushMessage("getdata", std::vector<CInv>{CInv(MSG_BLOCK, queued.hash)});
-    queued.nTime = nNow;
-    queued.nTimeDisconnect = GetBlockTimeout(
-        nNow, nQueuedValidatedHeaders - state.nBlocksInFlightValidHeaders, params,
-        pindexBestHeader != NULL ? pindexBestHeader->nHeight : chainActive.Height());
+    state.nStallingSince = 0;
 }
 
 /** Check whether the last unknown block a peer advertized is not yet known. */
@@ -11051,8 +11052,12 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
                     pto->setInventoryTxToSend.erase(hash);
                     // ZIP 239: We won't have v5 transactions in our mempool until after
                     // NU5 activates, at which point we will only be connected to peers
-                    // that understand MSG_WTX.
-                    if (inv.type == MSG_WTX) assert(pto->nVersion >= CINV_WTX_VERSION);
+                    // that understand MSG_WTX — except the sidecar peer, which is never
+                    // disconnected by the epoch floor (D-11).
+                    if (inv.type == MSG_WTX && pto->nVersion < CINV_WTX_VERSION) {
+                        if (pto->fSidecarPeer) continue;
+                        assert(pto->nVersion >= CINV_WTX_VERSION);
+                    }
                     if (IsExpiringSoonTx(*txinfo.tx, currentHeight + 1)) continue;
                     if (pto->pfilter) {
                         if (!pto->pfilter->IsRelevantAndUpdate(*txinfo.tx)) continue;
@@ -11103,8 +11108,12 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
                     CInv inv = InvForTransaction(txinfo.tx);
                     // ZIP 239: We won't have v5 transactions in our mempool until after
                     // NU5 activates, at which point we will only be connected to peers
-                    // that understand MSG_WTX.
-                    if (inv.type == MSG_WTX) assert(pto->nVersion >= CINV_WTX_VERSION);
+                    // that understand MSG_WTX — except the sidecar peer, which is never
+                    // disconnected by the epoch floor (D-11).
+                    if (inv.type == MSG_WTX && pto->nVersion < CINV_WTX_VERSION) {
+                        if (pto->fSidecarPeer) continue;
+                        assert(pto->nVersion >= CINV_WTX_VERSION);
+                    }
                     if (IsExpiringSoonTx(*txinfo.tx, currentHeight + 1)) continue;
                     if (pto->pfilter && !pto->pfilter->IsRelevantAndUpdate(*txinfo.tx)) continue;
                     // Send
@@ -11140,17 +11149,25 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
         // Detect whether we're stalling
         nNow = GetTimeMicros();
         if (!pto->fDisconnect && state.pendingGetHeaders && state.pendingGetHeaders->nTimeout < nNow) {
-            if (pto->fSidecarPeer && state.pendingGetHeaders->nRetries >= MAX_HEADERS_SYNC_RETRIES) {
-                LogSidecarTimeoutOnce(pto, state, SidecarTimeout::Headers,
-                                      strprintf("did not answer getheaders after %d retries", MAX_HEADERS_SYNC_RETRIES));
-                state.pendingGetHeaders->nRetries = 0;
-            }
             if (state.pendingGetHeaders->nRetries < MAX_HEADERS_SYNC_RETRIES) {
                 state.pendingGetHeaders->nRetries++;
-                LogPrintf("Peer=%d did not answer getheaders in %ds, re-sending (retry %d of %d)\n",
-                          pto->id, HEADERS_RESPONSE_TIMEOUT, state.pendingGetHeaders->nRetries, MAX_HEADERS_SYNC_RETRIES);
+                if (pto->fSidecarPeer && (state.nSidecarTimeoutsLogged & static_cast<int>(SidecarTimeout::Headers))) {
+                    LogPrint("net", "Peer=%d did not answer getheaders in %ds, re-sending (retry %d of %d)\n",
+                             pto->id, HEADERS_RESPONSE_TIMEOUT, state.pendingGetHeaders->nRetries, MAX_HEADERS_SYNC_RETRIES);
+                } else {
+                    LogPrintf("Peer=%d did not answer getheaders in %ds, re-sending (retry %d of %d)\n",
+                              pto->id, HEADERS_RESPONSE_TIMEOUT, state.pendingGetHeaders->nRetries, MAX_HEADERS_SYNC_RETRIES);
+                }
                 pto->PushMessage("getheaders", state.pendingGetHeaders->locator, state.pendingGetHeaders->hashStop);
                 state.pendingGetHeaders->nTimeout = nNow + 1000000 * (int64_t)HEADERS_RESPONSE_TIMEOUT;
+            } else if (pto->fSidecarPeer) {
+                LogSidecarTimeoutOnce(pto, state, SidecarTimeout::Headers,
+                                      strprintf("did not answer getheaders after %d retries", MAX_HEADERS_SYNC_RETRIES));
+                state.pendingGetHeaders.reset();
+                state.fDeferredGetHeaders = false;
+                const CBlockIndex* pindexStart = pindexBestHeader->pprev ? pindexBestHeader->pprev : pindexBestHeader;
+                LogPrint("net", "restarting getheaders (%d) to sidecar peer=%d\n", pindexStart->nHeight, pto->id);
+                PushTrackedGetHeaders(pto, state, chainActive.GetLocator(pindexStart), uint256());
             } else {
                 LogPrintf("Peer=%d did not answer getheaders after %d retries, disconnecting to restart headers sync\n",
                           pto->id, MAX_HEADERS_SYNC_RETRIES);
@@ -11180,8 +11197,10 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
             // the download window should be much larger than the to-be-downloaded set of blocks, so disconnection
             // should only happen during initial block download.
             if (pto->fSidecarPeer) {
-                LogSidecarTimeoutOnce(pto, state, SidecarTimeout::Stall, "is stalling block download");
-                ReRequestOldestBlockInFlight(pto, state, params, nNow);
+                if (!state.vBlocksInFlight.empty()) {
+                    LogSidecarTimeoutOnce(pto, state, SidecarTimeout::Stall, "is stalling block download");
+                }
+                EvictOldestBlockInFlight(state);
             } else {
                 LogPrintf("Peer=%d is stalling block download, disconnecting\n", pto->id);
                 pto->fDisconnect = true;
@@ -11208,7 +11227,7 @@ bool SendMessages(const Consensus::Params& params, CNode* pto)
                 if (pto->fSidecarPeer) {
                     LogSidecarTimeoutOnce(pto, state, SidecarTimeout::BlockDownload,
                                           strprintf("timed out downloading block %s", queuedBlock.hash.ToString()));
-                    ReRequestOldestBlockInFlight(pto, state, params, nNow);
+                    EvictOldestBlockInFlight(state);
                 } else {
                     LogPrintf("Timeout downloading block %s from peer=%d, disconnecting\n", queuedBlock.hash.ToString(), pto->id);
                     pto->fDisconnect = true;
