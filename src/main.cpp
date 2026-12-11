@@ -3804,14 +3804,15 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
                     const COutPoint& out = pqPrevouts[j];
                     CTxOut prevout;
                     int coinHeight;
+                    CPqLookupKey key;
                     try {
                         prevout = view.GetOutputFor(out);
                         coinHeight = view.AccessCoins(out.hash)->nHeight;
+                        key = PqLookupKeyOf(prevout.scriptPubKey);
                     } catch (const std::runtime_error& e) {
                         error("DisconnectBlock(): %s", e.what());
                         return DISCONNECT_FAILED;
                     }
-                    const CPqLookupKey key = PqLookupKeyOf(prevout.scriptPubKey);
                     assert(MoneyRange(prevout.nValue));
                     pqAddressIndex.push_back(make_pair(
                         CPqAddressIndexKey(key, pindex->nHeight, i, hash, tx.vin.size() + j, true),
@@ -4738,21 +4739,6 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                 }
             }
 
-            // Record each PQ input's spend under its coin's lookup key, and remove the coin's
-            // unspent row (nu8-338). A PQ input's index follows the legacy inputs.
-            if (fAddressIndex) {
-                for (size_t j = 0; j < pqPrevouts.size(); j++) {
-                    const CTxOut& prevout = view.GetOutputFor(pqPrevouts[j]);
-                    const CPqLookupKey key = PqLookupKeyOf(prevout.scriptPubKey);
-                    pqAddressIndex.push_back(make_pair(
-                        CPqAddressIndexKey(key, pindex->nHeight, i, hash, tx.vin.size() + j, true),
-                        prevout.nValue * -1));
-                    pqAddressUnspentIndex.push_back(make_pair(
-                        CPqAddressUnspentKey(key, pqPrevouts[j].hash, pqPrevouts[j].n),
-                        CAddressUnspentValue()));
-                }
-            }
-
             // Add in sigops done by pay-to-script-hash inputs;
             // this is to prevent a "rogue miner" from creating
             // an incredibly-expensive-to-validate block.
@@ -4853,6 +4839,30 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
         // insightexplorer
         // https://github.com/bitpay/bitcoin/commit/017f548ea6d89423ef568117447e61dd5707ec42#diff-7ec3c68a81efff79b6ca22ac1f1eabbaR2656
         if (fAddressIndex) {
+            if (!tx.IsCoinBase()) {
+                // Record each PQ input's spend under its coin's lookup key, and remove the
+                // coin's unspent row (nu8-338). This runs after ContextualCheckInputs has
+                // verified that every PQ input spends a PQ coin whose value is in MoneyRange,
+                // and before UpdateCoins spends those coins from `view`. A PQ input's index
+                // follows the legacy inputs.
+                const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
+                for (size_t j = 0; j < pqPrevouts.size(); j++) {
+                    CTxOut prevout;
+                    CPqLookupKey key;
+                    try {
+                        prevout = view.GetOutputFor(pqPrevouts[j]);
+                        key = PqLookupKeyOf(prevout.scriptPubKey);
+                    } catch (const std::runtime_error& e) {
+                        return state.Error(strprintf("%s: %s", __func__, e.what()));
+                    }
+                    pqAddressIndex.push_back(make_pair(
+                        CPqAddressIndexKey(key, pindex->nHeight, i, hash, tx.vin.size() + j, true),
+                        prevout.nValue * -1));
+                    pqAddressUnspentIndex.push_back(make_pair(
+                        CPqAddressUnspentKey(key, pqPrevouts[j].hash, pqPrevouts[j].n),
+                        CAddressUnspentValue()));
+                }
+            }
             for (unsigned int k = 0; k < tx.vout.size(); k++) {
                 const CTxOut &out = tx.vout[k];
                 CScript::ScriptType scriptType = out.scriptPubKey.GetType();
