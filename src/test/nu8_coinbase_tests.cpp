@@ -468,13 +468,17 @@ BOOST_AUTO_TEST_CASE(zip235_share_leaves_the_fee_delta_gross)
                 s.feeDelta = f - 1;
             });
             BOOST_CHECK_EQUAL(CTransaction(shifted).GetValueOut(), validSpec.blockSubsidy + f - contribution);
-            CHECK_REJECT(Reject(shifted, {feeTx}), "bad-cb-v7-fees-mismatch");
+            // With rules-1 present, Common's local CoinbaseDeltaMismatch rejects first whenever
+            // floor(6 * (f - 1) / 10) == floor(6 * f / 10); otherwise CheckCoinbaseClaim rejects.
+            CHECK_REJECT(Reject(shifted, {feeTx}),
+                         ((f - 1) * 6 / 10) == contribution ? "bad-cb-v7-delta-mismatch" : "bad-cb-v7-fees-mismatch");
             const auto revShifted = V7CoinbaseWith(f, [&](auto& s) {
                 s.coinbaseDelta = validCoinbaseDelta - 1;
                 s.feeDelta = f + 1;
             });
             BOOST_CHECK_EQUAL(CTransaction(revShifted).GetValueOut(), validSpec.blockSubsidy + f - contribution);
-            CHECK_REJECT(Reject(revShifted, {feeTx}), "bad-cb-v7-fees-mismatch");
+            CHECK_REJECT(Reject(revShifted, {feeTx}),
+                         ((f + 1) * 6 / 10) == contribution ? "bad-cb-v7-delta-mismatch" : "bad-cb-v7-fees-mismatch");
         }
         CHECK_REJECT(Reject(V7CoinbaseWith(f + 1, [](auto&) {}), {feeTx}), "bad-cb-v7-fees-mismatch");
         // rules-1 rejects a negative fee delta first with Common's CoinbaseFeeNegative.
