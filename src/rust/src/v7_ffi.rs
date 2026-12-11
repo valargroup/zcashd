@@ -28,7 +28,7 @@ use zcash_encoding::Vector;
 use zcash_primitives::transaction::{
     pq::{PqInputError, PreparedPqInputs},
     sighash::{SignableInput, V7ShieldedSighashes, V7SignatureHashes},
-    v7::{BundleId, PqTxOut, ShieldedBundleType, TransactionRuleError, PQ_FORMAT_0},
+    v7::{BundleId, PqTxOut, ShieldedBundleType, TransactionRuleError},
     Transaction, TransactionData, TxVersion,
 };
 use zcash_protocol::{
@@ -957,7 +957,7 @@ mod tests {
 
     use zcash_encoding::Vector;
 
-    use super::{parse_after_header, rule_code, stub, v7_precompute, Tx, PQ_FORMAT_0, V7_HEADER};
+    use super::{parse_after_header, rule_code, stub, v7_precompute, Tx, V7_HEADER};
     use crate::{
         bridge::ffi::RuleCode,
         ffi_guard::{ArmedPanicGuard, PANIC_PREFIX},
