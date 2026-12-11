@@ -88,7 +88,7 @@ impl std::fmt::Display for PqKeyError {
 
 impl std::error::Error for PqKeyError {}
 
-fn network_type(network: &str) -> Result<NetworkType, PqKeyError> {
+pub(crate) fn network_type(network: &str) -> Result<NetworkType, PqKeyError> {
     match network {
         "main" => Ok(NetworkType::Main),
         "test" => Ok(NetworkType::Test),
@@ -178,12 +178,25 @@ pub(crate) fn derive(
     index: u32,
     mode: u8,
 ) -> Result<([u8; PUBLIC_KEY_BYTES], Vec<u8>), PqKeyError> {
-    let material = key_material(network, seed, account, scope, index, mode)?;
-    let key = SigningKey::from_seed(key_mode(mode)?, &material);
+    let key = signing_key(network, seed, account, scope, index, mode)?;
     let public_key = key.public_key();
     let body = single_key::body(ParameterSet::Bonsai, &public_key)
         .map_err(|_| PqKeyError::NotSingleKeyBody)?;
     Ok((public_key, body.0))
+}
+
+/// The Bonsai signing key at the given origin. The wallet does not sign PQ spends yet, so
+/// only [`derive`] and the test harness use it.
+pub(crate) fn signing_key(
+    network: NetworkType,
+    seed: &[u8],
+    account: u32,
+    scope: u32,
+    index: u32,
+    mode: u8,
+) -> Result<SigningKey, PqKeyError> {
+    let material = key_material(network, seed, account, scope, index, mode)?;
+    Ok(SigningKey::from_seed(key_mode(mode)?, &material))
 }
 
 /// cxx entry point for [`derive`].

@@ -7,11 +7,14 @@
 #include "chainparams.h"
 #include "consensus/upgrades.h"
 #include "fs.h"
+#include "key_io.h"
 #include "main.h"
 #include "primitives/block.h"
+#include "rpc/server.h"
 #include "script/standard.h"
 #include "streams.h"
 #include "txmempool.h"
+#include "util/moneystr.h"
 #include "util/test.h"
 #include "version.h"
 #include "wallet/db.h"
@@ -21,6 +24,7 @@
 #include <rust/bridge.h>
 
 #include <deque>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -101,20 +105,18 @@ CTransaction BuildV7(
     return tx;
 }
 
-/** A v7 coinbase transaction for the block at `height` paying optional legacy outputs and one PQ output. */
+/** A v7 coinbase transaction for the block at `height` whose PQ output pays `commitment`. */
 CTransaction BuildV7Coinbase(
     int height,
     CAmount value,
     const uint256& commitment,
     const std::vector<std::pair<CAmount, CScript>>& legacyOutputs = {})
 {
-    CAmount total = value;
-    for (const auto& [legacyValue, script] : legacyOutputs) {
-        total += legacyValue;
-    }
+    CAmount subsidy = value;
+    for (const auto& [legacyValue, script] : legacyOutputs) subsidy += legacyValue;
     auto builder = v7_test::new_builder();
     builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
-    builder->set_coinbase(height, total, {}, {}, 0, {});
+    builder->set_coinbase(height, subsidy, {}, {}, 0, {});
     for (const auto& [legacyValue, script] : legacyOutputs) {
         std::vector<uint8_t> bytes(script.begin(), script.end());
         builder->add_legacy_output(legacyValue, {bytes.data(), bytes.size()});
@@ -998,4 +1000,640 @@ TEST(WalletPq, WatchWindowEdgeCases)
     //    without throwing, preserving nPqRescanHeight.
     EXPECT_NO_THROW(wallet.RescanForPqWatchKeys());
     EXPECT_EQ(wallet.nPqRescanHeight, 0);
+}
+
+// Lane im-wallet-5: the wallet RPCs show PQ funds under "pq" (wd-8), and every existing
+// field keeps its meaning (D-7).
+
+UniValue getbalance(const UniValue& params, bool fHelp);
+UniValue gettransaction(const UniValue& params, bool fHelp);
+UniValue listunspent(const UniValue& params, bool fHelp);
+UniValue z_getbalanceforaccount(const UniValue& params, bool fHelp);
+UniValue z_gettotalbalance(const UniValue& params, bool fHelp);
+UniValue z_listunspent(const UniValue& params, bool fHelp);
+UniValue z_viewtransaction(const UniValue& params, bool fHelp);
+UniValue z_exportviewingkey(const UniValue& params, bool fHelp);
+UniValue z_importviewingkey(const UniValue& params, bool fHelp);
+UniValue z_validateaddress(const UniValue& params, bool fHelp);
+
+namespace {
+
+/** Makes `wallet` the wallet that the RPC methods use, for the scope of the object. */
+class ScopedRpcWallet {
+    CWallet* previous;
+public:
+    explicit ScopedRpcWallet(CWallet& wallet) : previous(pwalletMain) { pwalletMain = &wallet; }
+    ~ScopedRpcWallet() { pwalletMain = previous; }
+    ScopedRpcWallet(const ScopedRpcWallet&) = delete;
+    ScopedRpcWallet& operator=(const ScopedRpcWallet&) = delete;
+};
+
+UniValue RpcParams(std::initializer_list<UniValue> values)
+{
+    UniValue params(UniValue::VARR);
+    for (const auto& value : values) params.push_back(value);
+    return params;
+}
+
+std::string RpcError(std::function<UniValue()> call)
+{
+    try {
+        call();
+    } catch (const UniValue& error) {
+        return find_value(error, "message").get_str();
+    }
+    return "";
+}
+
+/** The entries of `entries` whose "pool" is "pq". */
+std::vector<UniValue> PqEntries(const UniValue& entries)
+{
+    std::vector<UniValue> out;
+    for (const auto& entry : entries.getValues()) {
+        if (entry["pool"].isStr() && entry["pool"].get_str() == "pq") out.push_back(entry);
+    }
+    return out;
+}
+
+} // namespace
+
+// case-210 (nu8-367): the balance RPCs put PQ coins under "pq" only. "transparent",
+// "private", "total" and getbalance keep counting legacy coins, and a wallet without PQ
+// keys keeps today's output.
+TEST(WalletPqRpc, BalancesSplitPq)
+{
+    RegtestNU8 regtest;
+    ScopedFileWallet fileWallet;
+    CWallet& wallet = *fileWallet.wallet;
+    LOCK2(cs_main, wallet.cs_wallet);
+    FakeChain chain;
+    ScopedRpcWallet rpcWallet(wallet);
+
+    auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto legacyKey = wallet.GenerateNewKey(true).GetID();
+    CScript legacyScript = GetScriptForDestination(legacyKey);
+
+    // A wallet without PQ keys: no "pq" field and no "pq" pool.
+    auto legacyOnly = BuildV7({}, {}, {{20000, legacyScript}});
+    const auto& legacyBlock = chain.Mine({legacyOnly});
+    ASSERT_TRUE(Sync(wallet, legacyOnly, &legacyBlock));
+    auto total = z_gettotalbalance(RpcParams({}), false);
+    EXPECT_EQ(total.getKeys(), std::vector<std::string>({"transparent", "private", "total"}));
+    EXPECT_EQ(total["transparent"].get_str(), FormatMoney(20000));
+    EXPECT_TRUE(z_getbalanceforaccount(RpcParams({(int)account}), false)["pools"].getKeys().empty());
+
+    // A PQ payment and a legacy payment in one transaction.
+    auto ua = IssuePq(wallet, account).first;
+    uint256 commitment = ua.GetPqReceiver().value().commitment;
+    auto payment = BuildV7({}, {{70000, commitment}, {9000, Commitment(5)}}, {{30000, legacyScript}});
+    const auto& paid = chain.Mine({payment});
+    ASSERT_TRUE(Sync(wallet, payment, &paid));
+
+    auto pools = z_getbalanceforaccount(RpcParams({(int)account}), false)["pools"];
+    EXPECT_EQ(pools.getKeys(), std::vector<std::string>({"pq"}));
+    EXPECT_EQ(pools["pq"]["valueZat"].get_int64(), 70000);
+    // minconf 3 leaves the coin out, and a zero balance hides the pool.
+    EXPECT_FALSE(z_getbalanceforaccount(RpcParams({(int)account, 3}), false)["pools"].exists("pq"));
+
+    total = z_gettotalbalance(RpcParams({}), false);
+    EXPECT_EQ(total.getKeys(), std::vector<std::string>({"transparent", "private", "total", "pq"}));
+    EXPECT_EQ(total["transparent"].get_str(), FormatMoney(50000));
+    EXPECT_EQ(total["private"].get_str(), FormatMoney(0));
+    EXPECT_EQ(total["total"].get_str(), FormatMoney(50000));
+    EXPECT_EQ(total["pq"].get_str(), FormatMoney(70000));
+    EXPECT_EQ(z_gettotalbalance(RpcParams({3}), false)["pq"].get_str(), FormatMoney(0));
+    // Both RPCs leave a locked PQ coin out.
+    COutPoint locked(payment.GetHash(), payment.vout.size());
+    wallet.LockCoin(locked);
+    EXPECT_EQ(z_gettotalbalance(RpcParams({}), false)["pq"].get_str(), FormatMoney(0));
+    EXPECT_FALSE(z_getbalanceforaccount(RpcParams({(int)account}), false)["pools"].exists("pq"));
+    wallet.UnlockCoin(locked);
+
+    // getbalance stays legacy-only (wd-8).
+    EXPECT_EQ(getbalance(RpcParams({"*", 0, false, true}), false).get_int64(), 50000);
+
+    // The spend of the PQ coin leaves the legacy totals unchanged.
+    auto spend = BuildV7({{COutPoint(payment.GetHash(), payment.vout.size()), 70000}}, {{60000, Commitment(6)}});
+    const auto& spent = chain.Mine({spend});
+    ASSERT_TRUE(Sync(wallet, spend, &spent));
+    EXPECT_FALSE(z_getbalanceforaccount(RpcParams({(int)account}), false)["pools"].exists("pq"));
+    total = z_gettotalbalance(RpcParams({}), false);
+    EXPECT_EQ(total["pq"].get_str(), FormatMoney(0));
+    EXPECT_EQ(total["transparent"].get_str(), FormatMoney(50000));
+}
+
+// case-210 (nu8-367): z_listunspent lists PQ coins with pool "pq", the PQ address and the
+// outpoint index n + j; z_viewtransaction lists PQ spends and outputs; gettransaction adds
+// "pqdetails". listunspent and "details" stay legacy-only.
+TEST(WalletPqRpc, ViewTransactionListsPq)
+{
+    RegtestNU8 regtest;
+    ScopedFileWallet fileWallet;
+    CWallet& wallet = *fileWallet.wallet;
+    LOCK2(cs_main, wallet.cs_wallet);
+    FakeChain chain;
+    ScopedRpcWallet rpcWallet(wallet);
+    KeyIO keyIO(Params());
+
+    auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto ua = IssuePq(wallet, account).first;
+    const std::string address = keyIO.EncodePaymentAddress(ua);
+    uint256 commitment = ua.GetPqReceiver().value().commitment;
+    CScript legacyScript = GetScriptForDestination(wallet.GenerateNewKey(true).GetID());
+
+    // The payment: one legacy output to the wallet, then a foreign PQ output and the
+    // wallet's PQ output at outpoint index 1 + 1.
+    auto payment = BuildV7({}, {{9000, Commitment(7)}, {70000, commitment}}, {{30000, legacyScript}});
+    const auto& paid = chain.Mine({payment});
+    ASSERT_TRUE(Sync(wallet, payment, &paid));
+    const COutPoint coin(payment.GetHash(), 2);
+
+    auto unspent = PqEntries(z_listunspent(RpcParams({}), false));
+    ASSERT_EQ(unspent.size(), 1);
+    EXPECT_EQ(unspent[0]["txid"].get_str(), coin.hash.GetHex());
+    EXPECT_EQ(unspent[0]["outindex"].get_int(), 2);
+    EXPECT_EQ(unspent[0]["confirmations"].get_int(), 1);
+    EXPECT_TRUE(unspent[0]["spendable"].get_bool());
+    EXPECT_EQ(unspent[0]["account"].get_int(), (int)account);
+    EXPECT_EQ(unspent[0]["address"].get_str(), address);
+    EXPECT_EQ(unspent[0]["amount"].getValStr(), ValueFromAmount(70000).getValStr());
+    EXPECT_FALSE(unspent[0]["change"].get_bool());
+    EXPECT_FALSE(unspent[0].exists("memo"));
+    // An address filter selects the coin by its PQ receiver.
+    EXPECT_EQ(PqEntries(z_listunspent(RpcParams({1, 9999999, false, RpcParams({address})}), false)).size(), 1);
+    auto other = IssuePq(wallet, wallet.GenerateNewUnifiedSpendingKey().second).first;
+    EXPECT_TRUE(PqEntries(z_listunspent(
+        RpcParams({1, 9999999, false, RpcParams({keyIO.EncodePaymentAddress(other)})}), false)).empty());
+    EXPECT_TRUE(PqEntries(z_listunspent(RpcParams({2}), false)).empty());
+    // listunspent lists only the legacy coin.
+    auto legacy = listunspent(RpcParams({}), false);
+    ASSERT_EQ(legacy.size(), 1);
+    EXPECT_EQ(legacy[0]["vout"].get_int(), 0);
+
+    // The payment's views: no PQ spend, one PQ output of the wallet.
+    auto view = z_viewtransaction(RpcParams({payment.GetHash().GetHex()}), false);
+    EXPECT_TRUE(PqEntries(view["spends"]).empty());
+    auto outputs = PqEntries(view["outputs"]);
+    ASSERT_EQ(outputs.size(), 1);
+    EXPECT_EQ(outputs[0]["output"].get_int(), 2);
+    EXPECT_FALSE(outputs[0]["outgoing"].get_bool());
+    EXPECT_EQ(outputs[0]["address"].get_str(), address);
+    EXPECT_EQ(outputs[0]["valueZat"].get_int64(), 70000);
+    auto received = gettransaction(RpcParams({payment.GetHash().GetHex()}), false);
+    ASSERT_EQ(received["details"].size(), 1);
+    EXPECT_EQ(received["details"][0]["vout"].get_int(), 0);
+    ASSERT_EQ(received["pqdetails"].size(), 1);
+    EXPECT_EQ(received["pqdetails"][0]["category"].get_str(), "receive");
+    EXPECT_EQ(received["pqdetails"][0]["amountZat"].get_int64(), 70000);
+    EXPECT_EQ(received["pqdetails"][0]["vout"].get_int(), 2);
+    EXPECT_EQ(received["pqdetails"][0]["address"].get_str(), address);
+    EXPECT_EQ(received.getKeys().back(), "pqdetails");
+
+    // The spend pays a foreign key and returns change to the same key.
+    auto spend = BuildV7({{coin, 70000}}, {{40000, Commitment(8)}, {20000, commitment}});
+    const auto& spent = chain.Mine({spend});
+    ASSERT_TRUE(Sync(wallet, spend, &spent));
+
+    view = z_viewtransaction(RpcParams({spend.GetHash().GetHex()}), false);
+    auto spends = PqEntries(view["spends"]);
+    ASSERT_EQ(spends.size(), 1);
+    EXPECT_EQ(spends[0]["spend"].get_int(), 0);
+    EXPECT_EQ(spends[0]["txidPrev"].get_str(), coin.hash.GetHex());
+    EXPECT_EQ(spends[0]["outputPrev"].get_int(), 2);
+    EXPECT_EQ(spends[0]["address"].get_str(), address);
+    EXPECT_EQ(spends[0]["valueZat"].get_int64(), 70000);
+    outputs = PqEntries(view["outputs"]);
+    ASSERT_EQ(outputs.size(), 2);
+    EXPECT_EQ(outputs[0]["output"].get_int(), 0);
+    EXPECT_TRUE(outputs[0]["outgoing"].get_bool());
+    EXPECT_EQ(outputs[0]["valueZat"].get_int64(), 40000);
+    EXPECT_EQ(outputs[1]["output"].get_int(), 1);
+    EXPECT_FALSE(outputs[1]["outgoing"].get_bool());
+    EXPECT_EQ(outputs[1]["address"].get_str(), address);
+
+    auto sent = gettransaction(RpcParams({spend.GetHash().GetHex()}), false);
+    EXPECT_TRUE(sent["details"].empty());
+    ASSERT_EQ(sent["pqdetails"].size(), 2);
+    EXPECT_EQ(sent["pqdetails"][0]["category"].get_str(), "send");
+    EXPECT_EQ(sent["pqdetails"][0]["amountZat"].get_int64(), -40000);
+    EXPECT_EQ(sent["pqdetails"][0]["vout"].get_int(), 0);
+    EXPECT_EQ(sent["pqdetails"][1]["category"].get_str(), "receive");
+    EXPECT_EQ(sent["pqdetails"][1]["amountZat"].get_int64(), 20000);
+
+    unspent = PqEntries(z_listunspent(RpcParams({}), false));
+    ASSERT_EQ(unspent.size(), 1);
+    EXPECT_EQ(unspent[0]["txid"].get_str(), spend.GetHash().GetHex());
+    EXPECT_EQ(unspent[0]["outindex"].get_int(), 1);
+    EXPECT_TRUE(unspent[0]["change"].get_bool());
+
+    // A transaction without PQ inputs or outputs keeps today's fields.
+    auto legacyOnly = BuildV7({}, {}, {{10000, legacyScript}});
+    const auto& legacyBlock = chain.Mine({legacyOnly});
+    ASSERT_TRUE(Sync(wallet, legacyOnly, &legacyBlock));
+    EXPECT_FALSE(gettransaction(RpcParams({legacyOnly.GetHash().GetHex()}), false).exists("pqdetails"));
+    EXPECT_TRUE(PqEntries(z_viewtransaction(RpcParams({legacyOnly.GetHash().GetHex()}), false)["outputs"]).empty());
+}
+
+// case-215 (nu8-243, nu8-245 to nu8-247, wd-15): z_exportviewingkey returns the account's
+// Revision 0 UFVK for a PQ address, and it holds no PQ item. z_importviewingkey refuses
+// it and names its revision.
+TEST(WalletPqRpc, ExportedUfvkHasNoPq)
+{
+    RegtestNU8 regtest;
+    ScopedFileWallet fileWallet;
+    CWallet& wallet = *fileWallet.wallet;
+    LOCK2(cs_main, wallet.cs_wallet);
+    FakeChain chain;
+    ScopedRpcWallet rpcWallet(wallet);
+    KeyIO keyIO(Params());
+
+    auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto orchard = std::get<AddressAndIndex>(wallet.GenerateUnifiedAddress(account, {ReceiverType::Orchard})).first;
+    auto pq = IssuePq(wallet, account, {ReceiverType::PQ, ReceiverType::Orchard}).first;
+    ASSERT_TRUE(pq.GetPqReceiver().has_value());
+
+    auto exported = z_exportviewingkey(RpcParams({keyIO.EncodePaymentAddress(pq)}), false).get_str();
+    EXPECT_EQ(exported, z_exportviewingkey(RpcParams({keyIO.EncodePaymentAddress(orchard)}), false).get_str());
+    auto info = libzcash::InspectUnifiedViewingKey(exported, Params());
+    ASSERT_TRUE(info.has_value());
+    EXPECT_TRUE(info.value().isFull);
+    EXPECT_EQ(info.value().revision, 0);
+    EXPECT_FALSE(info.value().hasPqItem);
+    ASSERT_TRUE(UnifiedFullViewingKey::Decode(exported, Params()).has_value());
+
+    EXPECT_EQ(
+        RpcError([&]() { return z_importviewingkey(RpcParams({exported, "no"}), false); }),
+        "Unified full viewing key import is not yet supported (ZIP 316 Revision 0 key).");
+    EXPECT_EQ(
+        RpcError([&]() { return z_importviewingkey(RpcParams({"not a key", "no"}), false); }),
+        "Invalid viewing key");
+}
+
+// A PQ coinbase matures at 100 confirmations across every balance/listing RPC and
+// gettransaction (top-level amount and pqdetails), while legacy coinbase outputs stay
+// gated on 101 confirmations (GetBlocksToMaturity == 0).
+TEST(WalletPqRpc, CoinbaseMaturity)
+{
+    RegtestNU8 regtest;
+    ScopedFileWallet fileWallet;
+    CWallet& wallet = *fileWallet.wallet;
+    LOCK2(cs_main, wallet.cs_wallet);
+    FakeChain chain;
+    ScopedRpcWallet rpcWallet(wallet);
+    KeyIO keyIO(Params());
+
+    auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto ua = IssuePq(wallet, account).first;
+    const std::string pqAddr = keyIO.EncodePaymentAddress(ua);
+    uint256 commitment = ua.GetPqReceiver().value().commitment;
+    CScript legacyScript = GetScriptForDestination(wallet.GenerateNewKey(true).GetID());
+
+    // Mine an empty block so height 1 exists before the coinbases (for asOfHeight queries).
+    chain.Extend(1);
+    constexpr CAmount PQ_REWARD = 312500000;
+    constexpr CAmount LEGACY_REWARD = 50000000;
+    const int cbHeight = chainActive.Height() + 1;
+    auto pqCoinbase = BuildV7Coinbase(cbHeight, PQ_REWARD, commitment);
+    const auto& cbBlock = chain.Mine({pqCoinbase});
+    ASSERT_TRUE(Sync(wallet, pqCoinbase, &cbBlock));
+
+    // Depth 99: immature everywhere.
+    chain.Extend(98);
+    ASSERT_EQ(wallet.mapWallet.at(pqCoinbase.GetHash()).GetDepthInMainChain(std::nullopt), 99);
+    EXPECT_EQ(z_gettotalbalance(RpcParams({}), false)["pq"].get_str(), FormatMoney(0));
+    EXPECT_FALSE(z_getbalanceforaccount(RpcParams({(int)account}), false)["pools"].exists("pq"));
+    EXPECT_TRUE(PqEntries(z_listunspent(RpcParams({}), false)).empty());
+    auto tx99 = gettransaction(RpcParams({pqCoinbase.GetHash().GetHex()}), false);
+    EXPECT_EQ(tx99["amountZat"].get_int64(), 0);
+    EXPECT_EQ(tx99["amount"].getValStr(), ValueFromAmount(0).getValStr());
+    ASSERT_EQ(tx99["pqdetails"].size(), 1);
+    EXPECT_EQ(tx99["pqdetails"][0]["category"].get_str(), "immature");
+    EXPECT_EQ(tx99["pqdetails"][0]["amountZat"].get_int64(), PQ_REWARD);
+
+    // Depth 100: mature in all RPCs including gettransaction's top-level amount.
+    chain.Extend(1);
+    ASSERT_EQ(wallet.mapWallet.at(pqCoinbase.GetHash()).GetDepthInMainChain(std::nullopt), 100);
+    EXPECT_EQ(wallet.mapWallet.at(pqCoinbase.GetHash()).GetCredit(std::nullopt, ISMINE_WATCH_ONLY), 0);
+    EXPECT_EQ(z_gettotalbalance(RpcParams({}), false)["pq"].get_str(), FormatMoney(PQ_REWARD));
+    EXPECT_EQ(z_getbalanceforaccount(RpcParams({(int)account}), false)["pools"]["pq"]["valueZat"].get_int64(), PQ_REWARD);
+    auto unspent100 = PqEntries(z_listunspent(RpcParams({}), false));
+    ASSERT_EQ(unspent100.size(), 1);
+    EXPECT_EQ(unspent100[0]["confirmations"].get_int(), 100);
+    EXPECT_EQ(unspent100[0]["outindex"].get_int(), (int)pqCoinbase.vout.size());
+    auto tx100 = gettransaction(RpcParams({pqCoinbase.GetHash().GetHex()}), false);
+    EXPECT_EQ(tx100["amountZat"].get_int64(), PQ_REWARD);
+    EXPECT_EQ(tx100["amount"].getValStr(), ValueFromAmount(PQ_REWARD).getValStr());
+    ASSERT_EQ(tx100["pqdetails"].size(), 1);
+    EXPECT_EQ(tx100["pqdetails"][0]["category"].get_str(), "generate");
+    EXPECT_EQ(tx100["pqdetails"][0]["amountZat"].get_int64(), PQ_REWARD);
+
+    // Depth 101: remains consistent.
+    chain.Extend(1);
+    ASSERT_EQ(wallet.mapWallet.at(pqCoinbase.GetHash()).GetDepthInMainChain(std::nullopt), 101);
+    EXPECT_EQ(z_gettotalbalance(RpcParams({}), false)["pq"].get_str(), FormatMoney(PQ_REWARD));
+    EXPECT_EQ(z_getbalanceforaccount(RpcParams({(int)account}), false)["pools"]["pq"]["valueZat"].get_int64(), PQ_REWARD);
+    auto unspent101 = PqEntries(z_listunspent(RpcParams({}), false));
+    ASSERT_EQ(unspent101.size(), 1);
+    EXPECT_EQ(unspent101[0]["confirmations"].get_int(), 101);
+    auto tx101 = gettransaction(RpcParams({pqCoinbase.GetHash().GetHex()}), false);
+    EXPECT_EQ(tx101["amountZat"].get_int64(), PQ_REWARD);
+    ASSERT_EQ(tx101["pqdetails"].size(), 1);
+    EXPECT_EQ(tx101["pqdetails"][0]["category"].get_str(), "generate");
+
+    // Historical asOfHeight queries reproduce depth 99, depth 100, and pre-coinbase orphan views.
+    EXPECT_FALSE(z_getbalanceforaccount(RpcParams({(int)account, 1, cbHeight + 98}), false)["pools"].exists("pq"));
+    EXPECT_EQ(z_getbalanceforaccount(RpcParams({(int)account, 1, cbHeight + 99}), false)["pools"]["pq"]["valueZat"].get_int64(), PQ_REWARD);
+    EXPECT_TRUE(PqEntries(z_listunspent(RpcParams({1, 9999999, false, RpcParams({pqAddr}), cbHeight + 98}), false)).empty());
+    auto unspentAsOf100 = PqEntries(z_listunspent(RpcParams({1, 9999999, false, RpcParams({pqAddr}), cbHeight + 99}), false));
+    ASSERT_EQ(unspentAsOf100.size(), 1);
+    EXPECT_EQ(unspentAsOf100[0]["confirmations"].get_int(), 100);
+    auto txAsOf99 = gettransaction(RpcParams({pqCoinbase.GetHash().GetHex(), false, false, cbHeight + 98}), false);
+    EXPECT_EQ(txAsOf99["amountZat"].get_int64(), 0);
+    EXPECT_EQ(txAsOf99["pqdetails"][0]["category"].get_str(), "immature");
+    auto txAsOf100 = gettransaction(RpcParams({pqCoinbase.GetHash().GetHex(), false, false, cbHeight + 99}), false);
+    EXPECT_EQ(txAsOf100["amountZat"].get_int64(), PQ_REWARD);
+    EXPECT_EQ(txAsOf100["pqdetails"][0]["category"].get_str(), "generate");
+    auto txBefore = gettransaction(RpcParams({pqCoinbase.GetHash().GetHex(), false, false, cbHeight - 1}), false);
+    EXPECT_EQ(txBefore["amountZat"].get_int64(), 0);
+    ASSERT_EQ(txBefore["pqdetails"].size(), 1);
+    EXPECT_EQ(txBefore["pqdetails"][0]["category"].get_str(), "orphan");
+
+    // A mixed coinbase keeps the legacy output gated at 101 confirmations while its PQ
+    // output matures at 100 confirmations.
+    auto mixedCb = BuildV7Coinbase(chainActive.Height() + 1, PQ_REWARD, commitment, {{LEGACY_REWARD, legacyScript}});
+    const auto& mixedBlock = chain.Mine({mixedCb});
+    ASSERT_TRUE(Sync(wallet, mixedCb, &mixedBlock));
+    chain.Extend(99);
+    auto mixed100 = gettransaction(RpcParams({mixedCb.GetHash().GetHex()}), false);
+    EXPECT_EQ(mixed100["amountZat"].get_int64(), PQ_REWARD);
+    ASSERT_EQ(mixed100["details"].size(), 1);
+    EXPECT_EQ(mixed100["details"][0]["category"].get_str(), "immature");
+    ASSERT_EQ(mixed100["pqdetails"].size(), 1);
+    EXPECT_EQ(mixed100["pqdetails"][0]["category"].get_str(), "generate");
+    chain.Extend(1);
+    auto mixed101 = gettransaction(RpcParams({mixedCb.GetHash().GetHex()}), false);
+    EXPECT_EQ(mixed101["amountZat"].get_int64(), PQ_REWARD + LEGACY_REWARD);
+    ASSERT_EQ(mixed101["details"].size(), 1);
+    EXPECT_EQ(mixed101["details"][0]["category"].get_str(), "generate");
+    ASSERT_EQ(mixed101["pqdetails"].size(), 1);
+    EXPECT_EQ(mixed101["pqdetails"][0]["category"].get_str(), "generate");
+}
+
+// gettransaction's pqdetails honors includeWatchonly (filter) for outgoing sends and omits
+// non-coinbase receives with depth < 0 (matching ListTransactions).
+TEST(WalletPqRpc, GetTransactionFilterAndDepth)
+{
+    RegtestNU8 regtest;
+    ScopedFileWallet fileWallet;
+    CWallet& wallet = *fileWallet.wallet;
+    LOCK2(cs_main, wallet.cs_wallet);
+    FakeChain chain;
+    ScopedRpcWallet rpcWallet(wallet);
+
+    auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+    uint256 commitment = IssuePq(wallet, account).first.GetPqReceiver().value().commitment;
+
+    // A watch-only legacy input spent to a foreign PQ output: visible in pqdetails only
+    // when includeWatchonly=true.
+    CKey watchKey = CKey::TestOnlyRandomKey(true);
+    CScript watchScript = GetScriptForDestination(watchKey.GetPubKey().GetID());
+    ASSERT_TRUE(wallet.AddWatchOnly(watchScript));
+    auto watchFunding = BuildV7({}, {}, {{50000, watchScript}});
+    const auto& watchFunded = chain.Mine({watchFunding});
+    ASSERT_TRUE(Sync(wallet, watchFunding, &watchFunded));
+
+    auto builder = v7_test::new_builder();
+    builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
+    auto sig = OpTrueScriptSig();
+    builder->add_legacy_input(
+        RawBytes(watchFunding.GetHash()), 0, {sig.data(), sig.size()}, SEQUENCE_FINAL, 50000);
+    builder->add_pq_output(40000, RawBytes(Commitment(9)));
+    builder->set_fee(10000);
+    auto watchSpend = Parse(builder->build());
+    const auto& watchSpent = chain.Mine({watchSpend});
+    ASSERT_TRUE(Sync(wallet, watchSpend, &watchSpent));
+
+    auto withoutWatch = gettransaction(RpcParams({watchSpend.GetHash().GetHex(), false}), false);
+    EXPECT_FALSE(withoutWatch.exists("fee"));
+    EXPECT_TRUE(withoutWatch["details"].empty());
+    EXPECT_TRUE(withoutWatch["pqdetails"].empty());
+
+    auto withWatch = gettransaction(RpcParams({watchSpend.GetHash().GetHex(), true}), false);
+    EXPECT_TRUE(withWatch.exists("fee"));
+    ASSERT_EQ(withWatch["pqdetails"].size(), 1);
+    EXPECT_EQ(withWatch["pqdetails"][0]["category"].get_str(), "send");
+    EXPECT_EQ(withWatch["pqdetails"][0]["amountZat"].get_int64(), -40000);
+
+    // Non-coinbase PQ receive mined at height H: omitted from pqdetails at asOfHeight < H
+    // (depth < 0) and when reorged out.
+    auto receive = BuildV7({}, {{70000, commitment}});
+    const auto& recBlock = chain.Mine({receive});
+    const int recHeight = chainActive.Height();
+    ASSERT_TRUE(Sync(wallet, receive, &recBlock));
+
+    auto recBefore = gettransaction(RpcParams({receive.GetHash().GetHex(), false, false, recHeight - 1}), false);
+    EXPECT_TRUE(recBefore["pqdetails"].empty());
+    auto recAt = gettransaction(RpcParams({receive.GetHash().GetHex(), false, false, recHeight}), false);
+    ASSERT_EQ(recAt["pqdetails"].size(), 1);
+    EXPECT_EQ(recAt["pqdetails"][0]["category"].get_str(), "receive");
+
+    // Non-coinbase spend paying a foreign PQ address and change to self: at asOfHeight
+    // before the spend block (depth < 0), the outgoing "send" stays while the "receive"
+    // change output is omitted, matching ListTransactions.
+    const COutPoint coin(receive.GetHash(), receive.vout.size());
+    auto spend = BuildV7({{coin, 70000}}, {{40000, Commitment(10)}, {20000, commitment}});
+    const auto& spendBlock = chain.Mine({spend});
+    const int spendHeight = chainActive.Height();
+    ASSERT_TRUE(Sync(wallet, spend, &spendBlock));
+
+    auto spendBefore = gettransaction(RpcParams({spend.GetHash().GetHex(), false, false, spendHeight - 1}), false);
+    ASSERT_EQ(spendBefore["pqdetails"].size(), 1);
+    EXPECT_EQ(spendBefore["pqdetails"][0]["category"].get_str(), "send");
+    EXPECT_EQ(spendBefore["pqdetails"][0]["amountZat"].get_int64(), -40000);
+
+    auto spendAt = gettransaction(RpcParams({spend.GetHash().GetHex(), false, false, spendHeight}), false);
+    ASSERT_EQ(spendAt["pqdetails"].size(), 2);
+    EXPECT_EQ(spendAt["pqdetails"][0]["category"].get_str(), "send");
+    EXPECT_EQ(spendAt["pqdetails"][1]["category"].get_str(), "receive");
+
+    // Reorg out the receive block: depth < 0 omits the non-coinbase receive.
+    chain.Rewind(recHeight - 1);
+    EXPECT_TRUE(gettransaction(RpcParams({receive.GetHash().GetHex()}), false)["pqdetails"].empty());
+}
+
+// z_listunspent rejects a foreign PQ address in its address filter when includeWatchonly
+// is false, and allows it when includeWatchonly is true.
+TEST(WalletPqRpc, ListUnspentForeignPqFilter)
+{
+    RegtestNU8 regtest;
+    ScopedFileWallet fileWallet;
+    CWallet& wallet = *fileWallet.wallet;
+    LOCK2(cs_main, wallet.cs_wallet);
+    FakeChain chain;
+    ScopedRpcWallet rpcWallet(wallet);
+    KeyIO keyIO(Params());
+
+    auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto ownPqUa = IssuePq(wallet, account).first;
+    const std::string ownPqAddr = keyIO.EncodePaymentAddress(ownPqUa);
+
+    auto payment = BuildV7({}, {{50000, ownPqUa.GetPqReceiver().value().commitment}});
+    const auto& paid = chain.Mine({payment});
+    ASSERT_TRUE(Sync(wallet, payment, &paid));
+
+    // A foreign PQ-only Unified Address.
+    UnifiedAddress foreignPqUa;
+    foreignPqUa.SetRevision(UnifiedAddressRevision::R2);
+    ASSERT_TRUE(foreignPqUa.AddReceiver(PqTransparentReceiver(PQ_SCHEME_BONSAI, Commitment(11))));
+    const std::string foreignPqAddr = keyIO.EncodePaymentAddress(foreignPqUa);
+
+    // A Unified Address combining the wallet's own Orchard receiver with a foreign PQ receiver.
+    auto ownOrchardUa = std::get<AddressAndIndex>(
+        wallet.GenerateUnifiedAddress(account, {ReceiverType::Orchard})).first;
+    UnifiedAddress mixedUa;
+    mixedUa.SetRevision(UnifiedAddressRevision::R2);
+    ASSERT_TRUE(mixedUa.AddReceiver(ownOrchardUa.GetOrchardReceiver().value()));
+    ASSERT_TRUE(mixedUa.AddReceiver(PqTransparentReceiver(PQ_SCHEME_BONSAI, Commitment(12))));
+    const std::string mixedAddr = keyIO.EncodePaymentAddress(mixedUa);
+
+    const std::string expectedErr = "Invalid parameter, spending key for an address does not belong to the wallet.";
+    EXPECT_EQ(
+        RpcError([&]() { return z_listunspent(RpcParams({1, 9999999, false, RpcParams({foreignPqAddr})}), false); }),
+        expectedErr);
+    EXPECT_EQ(
+        RpcError([&]() { return z_listunspent(RpcParams({1, 9999999, false, RpcParams({mixedAddr})}), false); }),
+        expectedErr);
+
+    // includeWatchonly=true accepts the foreign PQ filter and returns no coins.
+    EXPECT_TRUE(PqEntries(
+        z_listunspent(RpcParams({1, 9999999, true, RpcParams({foreignPqAddr})}), false)).empty());
+
+    // The wallet's own PQ address is accepted with includeWatchonly=false.
+    EXPECT_EQ(PqEntries(
+        z_listunspent(RpcParams({1, 9999999, false, RpcParams({ownPqAddr})}), false)).size(), 1);
+}
+
+// z_getbalanceforaccount isolates PQ balances per account via GetUnspentPqCoins; locked
+// PQ coins stay listed in z_listunspent while omitted from balance RPCs; asOfHeight
+// queries reflect historical PQ receives and spends.
+TEST(WalletPqRpc, MultiAccountLockedAndAsOfHeight)
+{
+    RegtestNU8 regtest;
+    ScopedFileWallet fileWallet;
+    CWallet& wallet = *fileWallet.wallet;
+    LOCK2(cs_main, wallet.cs_wallet);
+    FakeChain chain;
+    ScopedRpcWallet rpcWallet(wallet);
+    KeyIO keyIO(Params());
+
+    auto accountA = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto accountB = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto uaA = IssuePq(wallet, accountA).first;
+    auto uaB = IssuePq(wallet, accountB).first;
+    const std::string addrA = keyIO.EncodePaymentAddress(uaA);
+    const std::string addrB = keyIO.EncodePaymentAddress(uaB);
+
+    auto txA = BuildV7({}, {{30000, uaA.GetPqReceiver().value().commitment}});
+    const auto& blockA = chain.Mine({txA});
+    const int heightA = chainActive.Height();
+    ASSERT_TRUE(Sync(wallet, txA, &blockA));
+    const COutPoint coinA(txA.GetHash(), txA.vout.size());
+
+    auto txB = BuildV7({}, {{45000, uaB.GetPqReceiver().value().commitment}});
+    const auto& blockB = chain.Mine({txB});
+    const int heightB = chainActive.Height();
+    ASSERT_TRUE(Sync(wallet, txB, &blockB));
+
+    // Each account sees only its own PQ coins; z_gettotalbalance sums both.
+    EXPECT_EQ(z_getbalanceforaccount(RpcParams({(int)accountA}), false)["pools"]["pq"]["valueZat"].get_int64(), 30000);
+    EXPECT_EQ(z_getbalanceforaccount(RpcParams({(int)accountB}), false)["pools"]["pq"]["valueZat"].get_int64(), 45000);
+    EXPECT_EQ(z_gettotalbalance(RpcParams({}), false)["pq"].get_str(), FormatMoney(75000));
+
+    // Locking account A's coin hides it from z_getbalanceforaccount(A) and z_gettotalbalance,
+    // leaves account B unaffected, and keeps the coin listed in z_listunspent.
+    COutPoint locked = coinA;
+    wallet.LockCoin(locked);
+    EXPECT_FALSE(z_getbalanceforaccount(RpcParams({(int)accountA}), false)["pools"].exists("pq"));
+    EXPECT_EQ(z_getbalanceforaccount(RpcParams({(int)accountB}), false)["pools"]["pq"]["valueZat"].get_int64(), 45000);
+    EXPECT_EQ(z_gettotalbalance(RpcParams({}), false)["pq"].get_str(), FormatMoney(45000));
+    EXPECT_EQ(PqEntries(z_listunspent(RpcParams({}), false)).size(), 2);
+    EXPECT_EQ(PqEntries(z_listunspent(RpcParams({1, 9999999, false, RpcParams({addrA})}), false)).size(), 1);
+    wallet.UnlockCoin(locked);
+
+    // Spend account A's coin in a later block, then query asOfHeight across heights.
+    auto spendA = BuildV7({{coinA, 30000}}, {{20000, Commitment(13)}});
+    const auto& blockSpend = chain.Mine({spendA});
+    const int heightSpend = chainActive.Height();
+    ASSERT_TRUE(Sync(wallet, spendA, &blockSpend));
+
+    EXPECT_FALSE(z_getbalanceforaccount(RpcParams({(int)accountA}), false)["pools"].exists("pq"));
+    EXPECT_EQ(z_getbalanceforaccount(RpcParams({(int)accountB}), false)["pools"]["pq"]["valueZat"].get_int64(), 45000);
+
+    // As of heightA: only account A's coin exists.
+    EXPECT_EQ(z_getbalanceforaccount(RpcParams({(int)accountA, 1, heightA}), false)["pools"]["pq"]["valueZat"].get_int64(), 30000);
+    EXPECT_FALSE(z_getbalanceforaccount(RpcParams({(int)accountB, 1, heightA}), false)["pools"].exists("pq"));
+    auto listAtA = PqEntries(z_listunspent(RpcParams({1, 9999999, false, RpcParams({addrA, addrB}), heightA}), false));
+    ASSERT_EQ(listAtA.size(), 1);
+    EXPECT_EQ(listAtA[0]["txid"].get_str(), txA.GetHash().GetHex());
+    EXPECT_EQ(listAtA[0]["confirmations"].get_int(), 1);
+
+    // As of heightB: both coins are unspent (before spendA).
+    EXPECT_EQ(z_getbalanceforaccount(RpcParams({(int)accountA, 1, heightB}), false)["pools"]["pq"]["valueZat"].get_int64(), 30000);
+    EXPECT_EQ(z_getbalanceforaccount(RpcParams({(int)accountB, 1, heightB}), false)["pools"]["pq"]["valueZat"].get_int64(), 45000);
+    EXPECT_EQ(PqEntries(z_listunspent(RpcParams({1, 9999999, false, RpcParams({addrA, addrB}), heightB}), false)).size(), 2);
+
+    // As of heightSpend: only account B's coin remains unspent.
+    EXPECT_FALSE(z_getbalanceforaccount(RpcParams({(int)accountA, 1, heightSpend}), false)["pools"].exists("pq"));
+    auto listAtSpend = PqEntries(z_listunspent(RpcParams({1, 9999999, false, RpcParams({addrA, addrB}), heightSpend}), false));
+    ASSERT_EQ(listAtSpend.size(), 1);
+    EXPECT_EQ(listAtSpend[0]["txid"].get_str(), txB.GetHash().GetHex());
+}
+
+// z_validateaddress keeps Revision 0 Unified Addresses with an UnknownReceiver valid
+// (D-7), while rejecting Revision 2 Unified Addresses with an UnknownReceiver.
+TEST(WalletPqRpc, ValidateAddressUnknownReceiver)
+{
+    RegtestNU8 regtest;
+    ScopedFileWallet fileWallet;
+    CWallet& wallet = *fileWallet.wallet;
+    LOCK2(cs_main, wallet.cs_wallet);
+    ScopedRpcWallet rpcWallet(wallet);
+    KeyIO keyIO(Params());
+
+    auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto orchardUa = std::get<AddressAndIndex>(
+        wallet.GenerateUnifiedAddress(account, {ReceiverType::Orchard})).first;
+    auto pqUa = IssuePq(wallet, account).first;
+
+    UnknownReceiver unknown(0x50, std::vector<uint8_t>(10, 0x22));
+
+    // Revision 0 UA with an UnknownReceiver stays valid.
+    UnifiedAddress r0Unknown = orchardUa;
+    r0Unknown.SetRevision(UnifiedAddressRevision::R0);
+    ASSERT_TRUE(r0Unknown.AddReceiver(unknown));
+    const std::string r0Str = keyIO.EncodePaymentAddress(r0Unknown);
+    auto r0Res = z_validateaddress(RpcParams({r0Str}), false);
+    EXPECT_TRUE(r0Res["isvalid"].get_bool());
+    EXPECT_EQ(r0Res["address_type"].get_str(), "unified");
+    EXPECT_TRUE(r0Res["ismine"].get_bool());
+
+    // Revision 2 UA with PQ + UnknownReceiver is rejected.
+    UnifiedAddress r2PqUnknown = pqUa;
+    r2PqUnknown.SetRevision(UnifiedAddressRevision::R2);
+    ASSERT_TRUE(r2PqUnknown.AddReceiver(unknown));
+    auto r2PqRes = z_validateaddress(RpcParams({keyIO.EncodePaymentAddress(r2PqUnknown)}), false);
+    EXPECT_FALSE(r2PqRes["isvalid"].get_bool());
+
+    // Revision 2 UA with Orchard + UnknownReceiver is also rejected.
+    UnifiedAddress r2OrchardUnknown = orchardUa;
+    r2OrchardUnknown.SetRevision(UnifiedAddressRevision::R2);
+    ASSERT_TRUE(r2OrchardUnknown.AddReceiver(unknown));
+    auto r2OrchardRes = z_validateaddress(RpcParams({keyIO.EncodePaymentAddress(r2OrchardUnknown)}), false);
+    EXPECT_FALSE(r2OrchardRes["isvalid"].get_bool());
+
+    // Valid Revision 2 PQ UA without UnknownReceiver stays valid.
+    auto r2ValidRes = z_validateaddress(RpcParams({keyIO.EncodePaymentAddress(pqUa)}), false);
+    EXPECT_TRUE(r2ValidRes["isvalid"].get_bool());
+    EXPECT_EQ(r2ValidRes["address_type"].get_str(), "unified");
+    EXPECT_TRUE(r2ValidRes["ismine"].get_bool());
 }

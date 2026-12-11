@@ -1101,6 +1101,47 @@ CAmount CWallet::GetPqDebit(const CTransaction& tx) const
     return debit;
 }
 
+std::vector<PqCoin> CWallet::GetUnspentPqCoins(
+    const std::optional<int>& asOfHeight,
+    int minDepth,
+    int maxDepth,
+    std::optional<libzcash::AccountId> account,
+    bool includeLocked) const
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs_wallet);
+
+    std::vector<PqCoin> coins;
+    for (const auto& [outpoint, origin] : mapPqCoins) {
+        if (account.has_value() && (
+                !mnemonicHDChain.has_value() ||
+                origin.seedFp != mnemonicHDChain.value().GetSeedFingerprint() ||
+                origin.account != account.value())) {
+            continue;
+        }
+        auto it = mapWallet.find(outpoint.hash);
+        if (it == mapWallet.end()) continue;
+        const CWalletTx& wtx = it->second;
+        if (!CheckFinalTx(wtx)) continue;
+        int depth = wtx.GetDepthInMainChain(asOfHeight);
+        if (depth < 0 || depth < minDepth || depth > maxDepth) continue;
+        // A PQ coinbase coin matures at 100 confirmations (iw3-3).
+        if (wtx.IsCoinBase() && depth < COINBASE_MATURITY) continue;
+        if (IsSpent(outpoint.hash, outpoint.n, asOfHeight)) continue;
+        if (!includeLocked && IsLockedCoin(outpoint.hash, outpoint.n)) continue;
+        auto pqOutputs = wtx.GetPqOutputs();
+        if (outpoint.n < wtx.vout.size() || outpoint.n - wtx.vout.size() >= pqOutputs.size()) continue;
+        const CTxOut& out = pqOutputs[outpoint.n - wtx.vout.size()];
+        if (out.nValue == 0) continue;
+        auto parsed = ParsePqOutputScript(out.scriptPubKey);
+        if (!parsed.has_value()) continue;
+        coins.push_back(PqCoin {
+            &wtx, outpoint, out.nValue, parsed.value().scheme, parsed.value().commitment,
+            origin, depth, wtx.IsCoinBase() });
+    }
+    return coins;
+}
+
 std::vector<COutPoint> CWallet::IndexPqCoins(const CWalletTx& wtx)
 {
     std::vector<COutPoint> added;
@@ -5994,8 +6035,13 @@ CAmount CWalletTx::GetDebit(const isminefilter& filter) const
 CAmount CWalletTx::GetCredit(const std::optional<int>& asOfHeight, const isminefilter& filter) const
 {
     // Must wait until coinbase is safely deep enough in the chain before valuing it
-    if (IsCoinBase() && GetBlocksToMaturity(asOfHeight) > 0)
+    if (IsCoinBase() && GetBlocksToMaturity(asOfHeight) > 0) {
+        // A PQ coinbase coin matures at 100 confirmations (iw3-3); legacy coinbase
+        // outputs wait for 101 confirmations (GetBlocksToMaturity == 0).
+        if ((filter & ISMINE_SPENDABLE) && GetDepthInMainChain(asOfHeight) >= COINBASE_MATURITY)
+            return pwallet->GetPqCredit(*this);
         return 0;
+    }
 
     int64_t credit = 0;
     if (filter & ISMINE_SPENDABLE)

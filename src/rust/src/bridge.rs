@@ -39,7 +39,8 @@ use crate::{
         test_only_replace_sapling_output_parts, test_only_v7_builder, test_only_v7_mutate,
         test_only_v7_pq_commitment, test_only_v7_pq_commitment_to, test_only_v7_pq_public_key,
         test_only_v7_pq_seed, test_only_v7_pq_sign, test_only_v7_pq_signing_context,
-        test_only_v7_pq_verify, test_only_v7_set_script_sig, V7TestBuilder,
+        test_only_v7_pq_verify, test_only_v7_set_script_sig, test_only_wallet_pq_sign,
+        V7TestBuilder,
     },
     v7_ffi::{
         test_only_v7_signature_digests, v7_parse, v7_pq_sigops, v7_precompute, Precomputed, Tx,
@@ -663,6 +664,15 @@ pub(crate) mod ffi {
         fn test_only_v7_pq_signing_context() -> Vec<u8>;
         #[cxx_name = "pq_commitment_to"]
         fn test_only_v7_pq_commitment_to(body: &[u8]) -> [u8; 32];
+        #[cxx_name = "wallet_pq_sign"]
+        fn test_only_wallet_pq_sign(
+            network: &str,
+            seed: &[u8],
+            account: u32,
+            index: u32,
+            mode: u8,
+            message: &[u8],
+        ) -> Result<Vec<u8>>;
 
         fn set_header(self: &mut V7TestBuilder, consensus_branch_id: u32, expiry_height: u32);
         fn set_lock_time(self: &mut V7TestBuilder, lock_time: u32);

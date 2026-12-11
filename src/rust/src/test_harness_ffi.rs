@@ -345,6 +345,27 @@ pub(crate) fn test_only_v7_pq_signing_context() -> Vec<u8> {
     transparent::pq::output::SIGNING_CONTEXT.to_vec()
 }
 
+/// Signs `message` under the PQ spend context with the wallet key that ZIP 333 derives
+/// from `seed` on `network` at the external scope, `account`, `index` and `mode`
+/// (`wallet_pq_keys`). A test spends a wallet's PQ coin with it.
+pub(crate) fn test_only_wallet_pq_sign(
+    network: &str,
+    seed: &[u8],
+    account: u32,
+    index: u32,
+    mode: u8,
+    message: &[u8],
+) -> Result<Vec<u8>, String> {
+    use crate::wallet_pq_keys::{network_type, signing_key, EXTERNAL_SCOPE};
+    crate::ffi_guard::guard_result("v7_test::wallet_pq_sign", || {
+        let network = network_type(network).map_err(|e| e.to_string())?;
+        signing_key(network, seed, account, EXTERNAL_SCOPE, index, mode)
+            .map_err(|e| e.to_string())?
+            .sign(message, transparent::pq::output::SIGNING_CONTEXT)
+            .map_err(|_| "Bonsai refused to sign".to_string())
+    })
+}
+
 /// The format 0 commitment to the PQ script `body` ([ZIP 273] "PQ outputs").
 ///
 /// [ZIP 273]: https://zips.z.cash/zip-0273

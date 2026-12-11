@@ -3,6 +3,7 @@
 // file COPYING or https://www.opensource.org/licenses/mit-license.php .
 
 #include "test/nu8_chain_setup.h"
+#include "test/nu8_pq_spend.h"
 
 #include "fs.h"
 #include "script/standard.h"
@@ -19,16 +20,14 @@
 
 // Lane im-wallet-3: the wallet follows PQ coins across a rescan and a reorg of a regtest
 // chain mined across the NU8 height (ZIP 333 "Window", wd-21; case-204, case-205,
-// case-167). Legacy inputs spend P2SH(OP_TRUE) coins, and PQ inputs carry an unsigned
-// OP_TRUE scriptSig, which nothing verifies before lane scripts-1 (ci-5).
+// case-167). Legacy inputs spend P2SH(OP_TRUE) coins, and PQ inputs sign with the wallet's
+// ZIP 333 key, as the PQ script checks of lane scripts-1 require.
 
 #ifdef ENABLE_MINING
 
 using namespace libzcash;
 
 namespace {
-
-constexpr uint32_t SEQUENCE_FINAL = 0xffffffff;
 
 const CScript& OpTrue()
 {
@@ -40,11 +39,6 @@ const CScript& P2shOpTrue()
 {
     static const CScript script = GetScriptForDestination(CScriptID(OpTrue()));
     return script;
-}
-
-std::vector<uint8_t> ToBytes(const CScript& script)
-{
-    return std::vector<uint8_t>(script.begin(), script.end());
 }
 
 std::array<uint8_t, 32> RawBytes(const uint256& hash)
@@ -68,31 +62,42 @@ struct Spent {
     CAmount value;
 };
 
+/** A PQ coin of a wallet's account 0 that a test transaction spends, and its key index. */
+struct PqSpent {
+    COutPoint prevout;
+    CAmount value;
+    uint32_t index;
+};
+
 /**
- * A v7 transaction with no fee that spends `legacyInput` (a P2SH(OP_TRUE) coin) and
- * `pqInputs`, pays `pqOutputs`, and returns the rest to P2SH(OP_TRUE) as legacy output 0.
+ * A v7 transaction with no fee that spends `legacyInput` (a P2SH(OP_TRUE) coin) and the
+ * PQ coins `pqInputs` of `owner`, pays `pqOutputs`, and returns the rest to P2SH(OP_TRUE)
+ * as legacy output 0. Each PQ input signs with the owner's Regular key at its index.
  */
 CMutableTransaction V7(
     const std::optional<Spent>& legacyInput,
-    const std::vector<Spent>& pqInputs,
-    const std::vector<std::pair<CAmount, uint256>>& pqOutputs)
+    const std::vector<PqSpent>& pqInputs,
+    const std::vector<std::pair<CAmount, uint256>>& pqOutputs,
+    const CWallet* owner = nullptr)
 {
-    const auto legacySig = ToBytes(CScript() << ToByteVector(OpTrue()));
-    const auto pqSig = ToBytes(OpTrue());
-    const auto p2sh = ToBytes(P2shOpTrue());
-
-    auto builder = v7_test::new_builder();
-    builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
+    nu8_pq::Spend spend;
     CAmount change = 0;
     if (legacyInput.has_value()) {
-        builder->add_legacy_input(
-            RawBytes(legacyInput->prevout.hash), legacyInput->prevout.n,
-            {legacySig.data(), legacySig.size()}, SEQUENCE_FINAL, legacyInput->value);
+        spend.legacy.push_back({legacyInput->prevout, CTxOut(legacyInput->value, P2shOpTrue()),
+                                CScript() << ToByteVector(OpTrue())});
         change += legacyInput->value;
     }
+    std::vector<CScript> bodies;
     for (const auto& in : pqInputs) {
-        builder->add_pq_input(
-            RawBytes(in.prevout.hash), in.prevout.n, {pqSig.data(), pqSig.size()}, SEQUENCE_FINAL, in.value);
+        BOOST_REQUIRE(owner != nullptr);
+        PqKeyOrigin origin(owner->GetMnemonicHDChain().value().GetSeedFingerprint(), 0, in.index);
+        auto derived = PqDeriveKey(
+            Params().NetworkIDString(), owner->GetMnemonicSeed().value(), origin, PqKeyMode::Regular);
+        BOOST_REQUIRE(std::holds_alternative<PqDerivedKey>(derived));
+        const auto& body = std::get<PqDerivedKey>(derived).body;
+        bodies.emplace_back(body.begin(), body.end());
+        spend.pq.push_back({in.prevout, nu8_pq::PqCoin(in.value, bodies.back()),
+                            nu8_pq::InputScript({}, bodies.back())});
         change += in.value;
     }
     for (const auto& [value, commitment] : pqOutputs) {
@@ -100,21 +105,24 @@ CMutableTransaction V7(
     }
     BOOST_REQUIRE(change >= 0);
     if (change > 0) {
-        builder->add_legacy_output(change, {p2sh.data(), p2sh.size()});
+        spend.outputs.push_back(nu8_pq::LegacyOutput(change, P2shOpTrue()));
     }
     for (const auto& [value, commitment] : pqOutputs) {
-        builder->add_pq_output(value, RawBytes(commitment));
+        spend.outputs.push_back(nu8_pq::PqOutput(value, RawBytes(commitment)));
     }
+    spend.Build();
 
-    const auto bytes = builder->build();
-    CDataStream ss(
-        reinterpret_cast<const char*>(bytes.data()),
-        reinterpret_cast<const char*>(bytes.data() + bytes.size()),
-        SER_NETWORK, PROTOCOL_VERSION);
-    CMutableTransaction mtx;
-    ss >> mtx;
-    BOOST_REQUIRE(mtx.v7Data.has_value());
-    return mtx;
+    for (size_t j = 0; j < pqInputs.size(); j++) {
+        const uint256 digest = spend.PqDigest(j);
+        const auto rawSeed = owner->GetMnemonicSeed().value().RawSeed();
+        const auto signature = v7_test::wallet_pq_sign(
+            Params().NetworkIDString(), {rawSeed.data(), rawSeed.size()}, 0, pqInputs[j].index,
+            static_cast<uint8_t>(PqKeyMode::Regular), {digest.begin(), digest.size()});
+        spend.SetPqScriptSig(
+            j, nu8_pq::InputScript({nu8_pq::Bytes(signature.begin(), signature.end())}, bodies[j]));
+    }
+    BOOST_REQUIRE(spend.tx.IsV7());
+    return CMutableTransaction(spend.tx);
 }
 
 /** A regtest chain across NU8 with funding coins, and wallets in a mock database. */
@@ -293,7 +301,8 @@ BOOST_AUTO_TEST_CASE(rescan_extends_window)
     Mine({pay1});
     const COutPoint coin0(CTransaction(pay0).GetHash(), 1);
     const COutPoint coin1(CTransaction(pay1).GetHash(), 1);
-    const auto spend0 = V7(std::nullopt, {{coin0, 70000}}, {{70000, ForeignCommitment(5)}});
+    const auto spend0 = V7(
+        std::nullopt, {{coin0, 70000, 0}}, {{70000, ForeignCommitment(5)}}, &original);
     Mine({spend0});
     Mine({});
 
@@ -335,7 +344,7 @@ BOOST_AUTO_TEST_CASE(reorg_restores_coin)
     BOOST_REQUIRE_EQUAL(PqCoins(wallet).size(), 1);
 
     const auto payAgain = V7(FundCoin(1), {}, {{30000, c0}});
-    const auto spend = V7(std::nullopt, {{kept, 70000}}, {{70000, ForeignCommitment(6)}});
+    const auto spend = V7(std::nullopt, {{kept, 70000, 0}}, {{70000, ForeignCommitment(6)}}, &wallet);
     Mine({payAgain, spend});
     const COutPoint dropped(CTransaction(payAgain).GetHash(), 1);
     Scan(wallet, chainActive.Height());
@@ -563,7 +572,7 @@ BOOST_AUTO_TEST_CASE(reload_persists_pq_coins_and_spends)
         coin1 = COutPoint(CTransaction(pay1).GetHash(), 1);
         Scan(*wallet, chainActive.Height());
 
-        const auto spend0 = V7(std::nullopt, {{coin0, 70000}}, {{70000, ForeignCommitment(9)}});
+        const auto spend0 = V7(std::nullopt, {{coin0, 70000, 0}}, {{70000, ForeignCommitment(9)}}, wallet.get());
         spendHash = CTransaction(spend0).GetHash();
         Mine({spend0});
         Scan(*wallet, chainActive.Height());
