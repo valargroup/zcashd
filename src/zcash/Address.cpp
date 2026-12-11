@@ -233,6 +233,12 @@ std::optional<PqTransparentReceiver> UnifiedAddress::GetPqReceiver() const {
 std::optional<RecipientAddress> UnifiedAddress::GetPreferredRecipientAddress(
     const Consensus::Params& consensus, int height) const
 {
+    // ZIP 316 Address Expiry items are must-understand; refuse expiring addresses until
+    // the sender can enforce their expiry.
+    if (GetExpiryHeight().has_value() || GetExpiryTime().has_value()) {
+        return std::nullopt;
+    }
+
     // Common proves Orchard only with the NU6.3 circuit (zakura-core/common #553), so
     // zcashd-compat cannot pay an Orchard receiver before NU6.3.
     bool orchardPayable = consensus.NetworkUpgradeActive(height, Consensus::UPGRADE_NU6_3);

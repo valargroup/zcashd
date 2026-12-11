@@ -107,7 +107,10 @@ public:
     }
 
     void operator()(const libzcash::UnknownReceiver &unknown) const {
-        memcpy(data, unknown.data.data(), unknown.data.size());
+        assert(length == unknown.data.size());
+        if (length > 0) {
+            memcpy(data, unknown.data.data(), length);
+        }
     }
 };
 
@@ -138,7 +141,9 @@ static void GetMetadata(const void* ua, size_t index, unsigned char* data, size_
 {
     const auto& item = reinterpret_cast<const libzcash::UnifiedAddress*>(ua)->GetMetadataItems()[index];
     assert(length == item.data.size());
-    memcpy(data, item.data.data(), item.data.size());
+    if (length > 0) {
+        memcpy(data, item.data.data(), length);
+    }
 }
 
 class PaymentAddressEncoder
@@ -196,7 +201,9 @@ public:
             GetMetadata);
         // Common refuses an address that breaks a ZIP 316 rule. The wallet never
         // builds one, and a parsed address re-encodes unchanged.
-        assert(encoded != nullptr);
+        if (encoded == nullptr) {
+            return "";
+        }
         // Copy the C-string into C++.
         std::string res(encoded);
         // Free the C-string.

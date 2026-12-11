@@ -212,7 +212,7 @@ static UniValue OrchardBundleToJSON(const OrchardBundle& rawBundle)
 
 // The help text for the fields of a v7 transaction (ZIP 248), which copy Zakura's shapes
 // (zakura #2921, #2814, #2910).
-static std::string V7TxToJSONHelp()
+static std::string V7TxToJSONHelp(bool trailingComma)
 {
     return
         "  \"pqvin\" : [                 (array of json objects, optional) The PQ inputs of a v7 transaction, omitted when it has none\n"
@@ -264,7 +264,7 @@ static std::string V7TxToJSONHelp()
         "       \"pollDigest\" : \"hex\",      (string) The digest identifying the poll\n"
         "       \"signals\" : [ { \"signalCode\" : n, \"levelOfSupport\" : n }, ... ]\n"
         "     }\n"
-        "  },\n";
+        + std::string(trailingComma ? "  },\n" : "  }\n");
 }
 
 // See https://zips.z.cash/zip-0248. The fields copy Zakura's shapes (decision D-7):
@@ -639,7 +639,7 @@ UniValue getrawtransaction(const UniValue& params, bool fHelp)
             "     \"bindingSig\" : \"hex\"       (string, optional) An Orchard binding signature on the SIGHASH transaction hash\n"
             "  },\n"
             "  \"ironwood\" : {...},             (JSON object, only for version >= 6) Ironwood bundle in the same form as \"orchard\"\n"
-            + V7TxToJSONHelp() +
+            + V7TxToJSONHelp(true) +
             "  \"joinSplitPubKey\" : \"hex\",      (string, optional) An encoding of a JoinSplitSig public validating key\n"
             "  \"joinSplitSig\" : \"hex\",         (string, optional) The Sprout binding signature\n"
             "  \"blockhash\" : \"hash\",           (string) the block hash\n"
@@ -891,7 +891,9 @@ UniValue createrawtransaction(const UniValue& params, bool fHelp)
             if (nExpiryHeight < 0 || nExpiryHeight >= TX_EXPIRY_HEIGHT_THRESHOLD) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Invalid parameter, expiryheight must be nonnegative and less than %d.", TX_EXPIRY_HEIGHT_THRESHOLD));
             }
-            // DoS mitigation: reject transactions expiring soon
+            // Guardrail for newly constructed transactions: avoid creating transactions
+            // that expire too soon to mine reliably (even though sendrawtransaction and
+            // the mempool admit expiring-soon transactions, matching Zakura).
             if (nExpiryHeight != 0 && nextBlockHeight + TX_EXPIRING_SOON_THRESHOLD > nExpiryHeight) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER,
                     strprintf("Invalid parameter, expiryheight should be at least %d to avoid transaction expiring soon",
@@ -1027,7 +1029,7 @@ UniValue decoderawtransaction(const UniValue& params, bool fHelp)
             "     }\n"
             "     ,...\n"
             "  ],\n"
-            + V7TxToJSONHelp() +
+            + V7TxToJSONHelp(false) +
             "}\n"
 
             "\nExamples:\n"
@@ -1437,19 +1439,6 @@ UniValue sendrawtransaction(const UniValue& params, bool fHelp)
     uint256 hashTx = tx.GetHash();
 
     auto chainparams = Params();
-
-    // DoS mitigation: reject transactions expiring soon
-    if (tx.nExpiryHeight > 0) {
-        int nextBlockHeight = chainActive.Height() + 1;
-        if (chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_OVERWINTER)) {
-            if (nextBlockHeight + TX_EXPIRING_SOON_THRESHOLD > tx.nExpiryHeight) {
-                throw JSONRPCError(RPC_TRANSACTION_REJECTED,
-                    strprintf("tx-expiring-soon: expiryheight is %d but should be at least %d to avoid transaction expiring soon",
-                    tx.nExpiryHeight,
-                    nextBlockHeight + TX_EXPIRING_SOON_THRESHOLD));
-            }
-        }
-    }
 
     bool fOverrideFees = false;
     if (params.size() > 1)

@@ -13,7 +13,8 @@
 
 #include <algorithm>
 #include <array>
-#include <cassert>
+#include <cstdint>
+#include <stdexcept>
 
 struct CAddressUnspentKey {
     unsigned int type;
@@ -297,12 +298,14 @@ struct CMempoolAddressDeltaKeyCompare
 // Zakura (zakura #2915, #2927).
 
 /** The lookup key of a PQ coin: its script, `format || scheme || commitment`. */
-typedef std::array<unsigned char, 34> CPqLookupKey;
+typedef std::array<uint8_t, 34> CPqLookupKey;
 
 /** Returns the lookup key of a PQ coin's script, which holds exactly 34 bytes. */
 inline CPqLookupKey PqLookupKeyOf(const CScript& script)
 {
-    assert(script.size() == 34);
+    if (script.size() != 34) {
+        throw std::runtime_error("PQ coin script must be 34 bytes");
+    }
     CPqLookupKey key;
     std::copy(script.begin(), script.end(), key.begin());
     return key;

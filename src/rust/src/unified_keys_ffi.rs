@@ -79,10 +79,13 @@ pub extern "C" fn unified_full_viewing_key_parse(
                 }
                 Box::into_raw(Box::new(fvk))
             }
-            // The C++ wallet stores UFVKs as Revision 0 encodings. Refuse Revision 2 keys
+            // The C++ wallet stores UFVKs as Revision 0 encodings. Refuse non-R0 keys
             // until the wallet supports them, as zcashd did before Common decoded them.
-            Ok((parsed_network, Revision::R2, _)) if parsed_network == network => {
-                error!("Revision 2 unified full viewing keys are not supported");
+            Ok((parsed_network, rev, _)) if parsed_network == network => {
+                error!(
+                    "Revision {} unified full viewing keys are not supported",
+                    rev
+                );
                 std::ptr::null_mut()
             }
             Ok((parsed_network, _, _)) => {

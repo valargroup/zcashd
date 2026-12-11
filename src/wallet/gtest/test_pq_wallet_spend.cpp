@@ -702,20 +702,46 @@ TEST(WalletPqSpend, Case192MergePqCoins)
     EXPECT_EQ(merged.tx->GetPqOutputs()[0].nValue, 400000 - fee + 200000 - merged.fee);
 }
 
-// case-193 (nu8-185, nu8-333, wd-12): PQ change of 1 to 56 zatoshis goes to the fee, and a
-// payment of 56 zatoshis to a PQ receiver is refused.
+// case-193 (nu8-185, nu8-333, wd-12): PQ change of 1 to 56 zatoshis goes to the fee
+// without pulling an extra PQ coin, 57 zatoshis creates PQ change, and a payment of
+// 56 zatoshis to a PQ receiver is refused.
 TEST(WalletPqSpend, Case193Dust)
 {
-    PqSpend s;
-    s.FundPq(0, {1000000});
     CKeyID to = CKeyID(uint160(ParseHex("3132333435363738393a3b3c3d3e3f4041424344")));
     const CAmount fee = PQ_INPUT_ACTIONS * MARGINAL_FEE;
-    auto sent = s.Send(s.PqSelector(), Pay(to, 1000000 - fee - 56), PrivacyPolicy::NoPrivacy, fee);
-    ASSERT_TRUE(sent.tx.has_value()) << sent.error;
-    s.Verify(sent.tx.value());
-    EXPECT_EQ(sent.tx->GetPqOutputs().size(), 0);
-    EXPECT_EQ(sent.fee, fee + 56);
 
+    for (int coinCount : {1, 2}) {
+        PqSpend s;
+        std::vector<CAmount> values(coinCount, 1000000);
+        s.FundPq(0, values);
+        for (CAmount change : {CAmount(1), CAmount(54), CAmount(55), CAmount(56), CAmount(57)}) {
+            const CAmount sendAmt = 1000000 - fee - change;
+            for (const std::optional<CAmount>& explicitFee : {std::optional<CAmount>(fee), std::optional<CAmount>(std::nullopt)}) {
+                auto sent = s.Send(s.PqSelector(), Pay(to, sendAmt), PrivacyPolicy::NoPrivacy, explicitFee);
+                ASSERT_TRUE(sent.tx.has_value())
+                    << "coins=" << coinCount << " change=" << change
+                    << " explicit=" << explicitFee.has_value() << ": " << sent.error;
+                s.Verify(sent.tx.value());
+                // Never pulls a second PQ coin to dodge 1..56 zatoshis of PQ dust change.
+                EXPECT_EQ(sent.tx->GetPqPrevouts().size(), 1)
+                    << "coins=" << coinCount << " change=" << change;
+                if (change < PQ_WALLET_DUST_LIMIT) {
+                    EXPECT_EQ(sent.tx->GetPqOutputs().size(), 0)
+                        << "coins=" << coinCount << " change=" << change;
+                    EXPECT_EQ(sent.fee, fee + change)
+                        << "coins=" << coinCount << " change=" << change;
+                } else {
+                    ASSERT_EQ(sent.tx->GetPqOutputs().size(), 1)
+                        << "coins=" << coinCount << " change=" << change;
+                    EXPECT_EQ(sent.tx->GetPqOutputs()[0].nValue, change);
+                    EXPECT_EQ(sent.fee, fee);
+                }
+            }
+        }
+    }
+
+    PqSpend s;
+    s.FundPq(0, {1000000});
     PqTransparentReceiver pq(PQ_SCHEME_BONSAI, ForeignCommitment(5));
     auto refused = s.Send(s.PqSelector(), Pay(PqAddress(pq), 56));
     EXPECT_TRUE(RefusedWith(refused, PqSendError::PaymentBelowDust));
@@ -1095,15 +1121,41 @@ TEST(WalletPqSpend, Case198SignerBudgetAndLockedWallet)
     EXPECT_FALSE(second.tx.has_value());
     EXPECT_NE(second.error.find("ZIP 274"), std::string::npos) << second.error;
 
+    // Fund an account P2PKH coin so PrepareTransaction succeeds via the UFVK while locked
+    // and BuildV7 exercises the locked-wallet check for legacy-to-PQ spends.
+    CTxDestination accountTaddr;
+    {
+        LOCK2(cs_main, s.wallet.cs_wallet);
+        s.wallet.LoadPqSigCount(s.Origin(0), 0);
+        auto res = s.wallet.GenerateUnifiedAddress(
+            s.account, {ReceiverType::P2PKH, ReceiverType::Orchard}, diversifier_index_t(1));
+        accountTaddr = std::get<AddressAndIndex>(res).first.GetP2PKHReceiver().value();
+        // Pre-derive the account's internal transparent change key while unlocked so
+        // PrepareTransaction succeeds after locking and BuildV7 exercises the locked check.
+        ASSERT_TRUE(s.wallet.GenerateChangeAddressForAccount(
+            s.account, {OutputPool::Transparent}).has_value());
+    }
+    s.MineAndSync(Fund({}, {{500000, GetScriptForDestination(accountTaddr)}}));
     {
         LOCK(s.wallet.cs_wallet);
-        s.wallet.LoadPqSigCount(s.Origin(0), 0);
         ASSERT_TRUE(s.wallet.EncryptWallet("passphrase"));
         ASSERT_TRUE(s.wallet.Lock());
     }
     auto locked = s.Send(s.PqSelector(), Pay(to, 100000));
     EXPECT_FALSE(locked.tx.has_value());
     EXPECT_NE(locked.error.find("walletpassphrase"), std::string::npos) << locked.error;
+
+    // A locked wallet spending legacy P2PKH coins to a PQ receiver also reports walletpassphrase.
+    PqTransparentReceiver pqTo(PQ_SCHEME_BONSAI, ForeignCommitment(4));
+    ZTXOSelector accountTaddrSelector = [&] {
+        LOCK2(cs_main, s.wallet.cs_wallet);
+        return s.wallet.ZTXOSelectorForAccount(
+            s.account, true, TransparentCoinbasePolicy::Disallow,
+            {ReceiverType::P2PKH}).value();
+    }();
+    auto lockedLegacy = s.Send(accountTaddrSelector, Pay(PqAddress(pqTo), 100000));
+    EXPECT_FALSE(lockedLegacy.tx.has_value());
+    EXPECT_NE(lockedLegacy.error.find("walletpassphrase"), std::string::npos) << lockedLegacy.error;
 }
 
 // case-199 (nu8-124, nu8-197, nu8-241, nu8-242): from PQ coins the wallet refuses a Sapling
@@ -1166,44 +1218,252 @@ TEST(WalletPqSpend, FeeCountsPqSizes)
 }
 
 // wd-13: CommitTransaction writes the new signature count before the transaction can
-// relay, and a reloaded wallet reads it.
+// relay, notifies spent PQ parent transactions, and a reloaded wallet reads all counts.
 TEST(WalletPqSpend, SignCountFlushedBeforeCommit)
 {
     PqSpend s("wallet_pq_sigcount.dat");
-    s.FundPq(0, {1000000});
+    // Settle index 0 to PQ_ISSUE_SETTLEMENT_DEPTH so ZIP 333 allows issuing index 1.
+    auto fund0 = s.FundPq(0, {1000000}, PQ_ISSUE_SETTLEMENT_DEPTH);
+    auto fund1 = s.FundPq(1, {1000000});
     CKeyID to = CKeyID(uint160(ParseHex("9192939495969798999a9b9c9d9e9fa0a1a2a3a4")));
-    auto sent = s.Send(s.PqSelector(), Pay(to, 100000));
+    auto sent = s.Send(s.PqSelector(), Pay(to, 1500000));
     ASSERT_TRUE(sent.tx.has_value()) << sent.error;
+    ASSERT_EQ(sent.tx->GetPqPrevouts().size(), 2);
+
+    std::vector<std::pair<uint256, ChangeType>> notifications;
+    auto conn = s.wallet.NotifyTransactionChanged.connect(
+        [&](CWallet*, const uint256& hash, ChangeType status) {
+            notifications.emplace_back(hash, status);
+        });
     ASSERT_TRUE(s.Commit(sent.tx.value()));
+    conn.disconnect();
+
+    EXPECT_NE(
+        std::find(notifications.begin(), notifications.end(), std::make_pair(fund0.GetHash(), CT_UPDATED)),
+        notifications.end());
+    EXPECT_NE(
+        std::find(notifications.begin(), notifications.end(), std::make_pair(fund1.GetHash(), CT_UPDATED)),
+        notifications.end());
     {
         LOCK(s.wallet.cs_wallet);
         EXPECT_EQ(s.wallet.GetPqSigCount(s.Origin(0)), 1);
+        EXPECT_EQ(s.wallet.GetPqSigCount(s.Origin(1)), 1);
     }
     CWallet reloaded(Params(), "wallet_pq_sigcount.dat");
     bool firstRun;
     ASSERT_EQ(reloaded.LoadWallet(firstRun), DB_LOAD_OK);
     LOCK(reloaded.cs_wallet);
     EXPECT_EQ(reloaded.GetPqSigCount(s.Origin(0)), 1);
+    EXPECT_EQ(reloaded.GetPqSigCount(s.Origin(1)), 1);
 }
 
 // wd-10: an account tries its notes first and never spends notes together with PQ coins.
-// A send locks the PQ coins it selected, so a concurrent send cannot sign them again.
+// A send locks the PQ coins it selected, and a concurrent or stale LockSpendable refuses
+// atomically if any selected PQ coin is already locked or spent.
 TEST(WalletPqSpend, SelectedPqCoinsAreLocked)
 {
     PqSpend s;
-    s.FundPq(0, {1000000});
+    s.FundPq(0, {1000000, 1000000});
     CKeyID to = CKeyID(uint160(ParseHex("a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4")));
     auto selector = s.PqSelector();
     TransactionStrategy strategy(PrivacyPolicy::NoPrivacy);
     WalletTxBuilder builder(Params(), minRelayTxFee);
-    auto effects = builder.PrepareTransaction(
-        s.wallet, selector, builder.FindAllSpendableInputs(s.wallet, selector, 1),
-        Pay(to, 100000), chainActive, strategy, std::nullopt, 1);
-    ASSERT_TRUE(effects.has_value());
-    effects->LockSpendable(s.wallet);
-    EXPECT_TRUE(builder.FindAllSpendableInputs(s.wallet, selector, 1).pqCoins.empty());
-    effects->UnlockSpendable(s.wallet);
+    auto spendable = builder.FindAllSpendableInputs(s.wallet, selector, 1);
+    ASSERT_EQ(spendable.pqCoins.size(), 2);
+
+    // Prepare two overlapping effects: effects1 selects one coin, effects2 selects both.
+    auto effects1 = builder.PrepareTransaction(
+        s.wallet, selector, spendable, Pay(to, 100000), chainActive, strategy, std::nullopt, 1);
+    auto effects2 = builder.PrepareTransaction(
+        s.wallet, selector, spendable, Pay(to, 1500000), chainActive, strategy, std::nullopt, 1);
+    ASSERT_TRUE(effects1.has_value());
+    ASSERT_TRUE(effects2.has_value());
+
+    effects1->LockSpendable(s.wallet);
     EXPECT_EQ(builder.FindAllSpendableInputs(s.wallet, selector, 1).pqCoins.size(), 1);
+    // effects2 overlaps effects1's locked coin; LockSpendable must throw atomically without
+    // locking the second coin or disturbing effects1's lock.
+    EXPECT_THROW(effects2->LockSpendable(s.wallet), std::runtime_error);
+    EXPECT_EQ(builder.FindAllSpendableInputs(s.wallet, selector, 1).pqCoins.size(), 1);
+
+    effects1->UnlockSpendable(s.wallet);
+    EXPECT_EQ(builder.FindAllSpendableInputs(s.wallet, selector, 1).pqCoins.size(), 2);
+
+    // Commit and mine effects1's spend; a stale LockSpendable on effects2 must throw
+    // because one of its coins is already spent.
+    auto built1 = effects1->ApproveAndBuild(Params(), s.wallet, chainActive, strategy);
+    ASSERT_TRUE(built1.IsTx()) << built1.GetError();
+    s.MineAndSync(built1.GetTxOrThrow());
+    EXPECT_THROW(effects2->LockSpendable(s.wallet), std::runtime_error);
+    // The unspent second coin (plus effects1's PQ change) must remain unlocked.
+    EXPECT_EQ(builder.FindAllSpendableInputs(s.wallet, selector, 1).pqCoins.size(), 2);
+}
+
+// IterateLimit must never retain a stale change address when later iterations pull in PQ
+// inputs: legacy -> PQ must route change to the spent PQ key (not P2PKH), pulling a
+// lower-index PQ key must route change to the lowest spent index, and Sapling -> PQ with
+// sub-dust change (1..54 zatoshis) must absorb change into the fee instead of keeping
+// Sapling change and failing ZIP 219.
+TEST(WalletPqSpend, IterateLimitRefreshesPqChangeAddress)
+{
+    CKeyID to = CKeyID(uint160(ParseHex("b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4")));
+
+    // 1. Legacy-to-PQ transition: 3 legacy P2PKH coins total 101,100; iteration 1
+    // (target 100,500) covers with legacy coins and raises fee to 3,000; iteration 2
+    // (target 101,500) pulls the 500,000 PQ coin. Change MUST go to PQ key 0, not P2PKH.
+    {
+        PqSpend s("wallet_pq_iter_legacy.dat");
+        auto pq0 = s.IssuePq(0).GetPqReceiver().value().commitment;
+        s.FundPq(0, {500000});
+        CTxDestination taddr;
+        {
+            LOCK2(cs_main, s.wallet.cs_wallet);
+            auto res = s.wallet.GenerateUnifiedAddress(
+                s.account, {ReceiverType::P2PKH, ReceiverType::Orchard}, diversifier_index_t(1));
+            taddr = std::get<AddressAndIndex>(res).first.GetP2PKHReceiver().value();
+        }
+        auto script = GetScriptForDestination(taddr);
+        s.MineAndSync(Fund({}, {{33700, script}, {33700, script}, {33700, script}}));
+        ZTXOSelector selector = [&] {
+            LOCK2(cs_main, s.wallet.cs_wallet);
+            return s.wallet.ZTXOSelectorForAccount(
+                s.account, true, TransparentCoinbasePolicy::Disallow,
+                {ReceiverType::P2PKH, ReceiverType::PQ}).value();
+        }();
+        auto sent = s.Send(selector, Pay(to, 98500));
+        ASSERT_TRUE(sent.tx.has_value()) << sent.error;
+        s.Verify(sent.tx.value());
+        EXPECT_EQ(sent.tx->vin.size(), 3);
+        EXPECT_EQ(sent.tx->GetPqPrevouts().size(), 1);
+        ASSERT_EQ(sent.tx->vout.size(), 1); // Only the recipient; no P2PKH change.
+        EXPECT_EQ(sent.tx->vout[0].nValue, 98500);
+        auto pqOuts = sent.tx->GetPqOutputs();
+        ASSERT_EQ(pqOuts.size(), 1);
+        EXPECT_EQ(pqOuts[0].nValue, 601100 - 98500 - sent.fee);
+        EXPECT_TRUE(std::equal(pq0.begin(), pq0.end(), pqOuts[0].scriptPubKey.begin() + 2));
+    }
+
+    // 2. Higher-index to lower-index PQ key transition: iteration 1 selects the larger
+    // coin at index 1 (200,000); fee jump to 53,000 pulls in index 0 (100,000). Change
+    // MUST go to index 0 (lowest spent origin), not index 1.
+    {
+        PqSpend s("wallet_pq_iter_index.dat");
+        auto pq0 = s.IssuePq(0).GetPqReceiver().value().commitment;
+        // Settle index 0 to PQ_ISSUE_SETTLEMENT_DEPTH so ZIP 333 allows issuing index 1.
+        s.FundPq(0, {100000}, PQ_ISSUE_SETTLEMENT_DEPTH);
+        s.FundPq(1, {200000});
+        auto sent = s.Send(s.PqSelector(), Pay(to, 148000));
+        ASSERT_TRUE(sent.tx.has_value()) << sent.error;
+        s.Verify(sent.tx.value());
+        EXPECT_EQ(sent.tx->GetPqPrevouts().size(), 2);
+        auto pqOuts = sent.tx->GetPqOutputs();
+        ASSERT_EQ(pqOuts.size(), 1);
+        EXPECT_EQ(pqOuts[0].nValue, 300000 - 148000 - sent.fee);
+        EXPECT_TRUE(std::equal(pq0.begin(), pq0.end(), pqOuts[0].scriptPubKey.begin() + 2));
+    }
+
+    // 3. Sapling-to-PQ transition with sub-dust change (1..54 zatoshis): iteration 1
+    // selects a 102,500 Sapling note (target 102,000) and caches Sapling change, raising
+    // the fee to 3,000; iteration 2 drops the note and selects the PQ coin leaving 10 or
+    // 54 zatoshis of change. Must absorb into the fee with no Zip219SaplingOutputError.
+    for (CAmount subDust : {CAmount(10), CAmount(54)}) {
+        PqSpend s("wallet_pq_iter_sapling.dat");
+        const CAmount pqFee = PQ_INPUT_ACTIONS * MARGINAL_FEE;
+        s.FundPq(0, {100000 + pqFee + subDust});
+        ZTXOSelector selector = [&] {
+            LOCK2(cs_main, s.wallet.cs_wallet);
+            return s.wallet.ZTXOSelectorForAccount(
+                s.account, true, TransparentCoinbasePolicy::Disallow,
+                {ReceiverType::Sapling, ReceiverType::PQ}).value();
+        }();
+        WalletTxBuilder builder(Params(), minRelayTxFee);
+        auto inputs = builder.FindAllSpendableInputs(s.wallet, selector, 1);
+        ASSERT_EQ(inputs.pqCoins.size(), 1);
+        SaplingNoteEntry note{
+            SaplingOutPoint(), SaplingPaymentAddress(),
+            SaplingNote(SaplingPaymentAddress(), 102500, Zip212Enabled::AfterZip212), {}, 1};
+        inputs.saplingNoteEntries.push_back(note);
+
+        auto sent = s.Send(selector, Pay(to, 100000), PrivacyPolicy::NoPrivacy, std::nullopt, 1, inputs);
+        ASSERT_TRUE(sent.tx.has_value()) << "subDust=" << subDust << ": " << sent.error;
+        s.Verify(sent.tx.value());
+        EXPECT_EQ(sent.tx->GetPqPrevouts().size(), 1);
+        EXPECT_EQ(sent.tx->GetPqOutputs().size(), 0);
+        EXPECT_EQ(sent.fee, pqFee + subDust);
+    }
+}
+
+// ShieldedOnly must strip ReceiverType::PQ so shielded-only sends never select PQ coins,
+// and a PQ-only UA under ShieldedOnly must return std::nullopt rather than a wildcard.
+TEST(WalletPqSpend, ShieldedOnlyStripsPqReceiver)
+{
+    PqSpend s("wallet_pq_shielded_only.dat");
+    // Showing Orchard at index 0 first causes index 0's PQ address to be PQ-only (wd-7).
+    {
+        LOCK2(cs_main, s.wallet.cs_wallet);
+        auto orchardOnly = s.wallet.GenerateUnifiedAddress(
+            s.account, {ReceiverType::Orchard}, diversifier_index_t(0));
+        ASSERT_NE(std::get_if<AddressAndIndex>(&orchardOnly), nullptr);
+    }
+    // Settle index 0 to PQ_ISSUE_SETTLEMENT_DEPTH so ZIP 333 allows issuing index 1 with Orchard.
+    s.FundPq(0, {1000000}, PQ_ISSUE_SETTLEMENT_DEPTH);
+
+    UnifiedAddress pqOnly = s.IssuePq(0, {ReceiverType::PQ});
+    ASSERT_EQ(pqOnly.GetKnownReceiverTypes(), std::set<ReceiverType>({ReceiverType::PQ}));
+    UnifiedAddress orchardAndPq = s.IssuePq(1, {ReceiverType::Orchard, ReceiverType::PQ});
+    ASSERT_EQ(
+        orchardAndPq.GetKnownReceiverTypes(),
+        std::set<ReceiverType>({ReceiverType::Orchard, ReceiverType::PQ}));
+
+    LOCK2(cs_main, s.wallet.cs_wallet);
+    auto pqOnlySel = s.wallet.ZTXOSelectorForAddress(
+        pqOnly, true, TransparentCoinbasePolicy::Disallow,
+        UnifiedAccountSpendingPolicy::ShieldedOnly);
+    EXPECT_FALSE(pqOnlySel.has_value());
+
+    auto mixedSel = s.wallet.ZTXOSelectorForAddress(
+        orchardAndPq, true, TransparentCoinbasePolicy::Disallow,
+        UnifiedAccountSpendingPolicy::ShieldedOnly);
+    ASSERT_TRUE(mixedSel.has_value());
+    EXPECT_FALSE(mixedSel->SelectsPq());
+    EXPECT_TRUE(s.wallet.FindSpendableInputs(mixedSel.value(), 1, std::nullopt).pqCoins.empty());
+}
+
+// The v7 builder must honour -txexpirydelta and clamp expiry_height before the next
+// network upgrade activation height, matching CreateNewContextualCMutableTransaction.
+TEST(WalletPqSpend, V7ExpiryDeltaAndUpgradeClamping)
+{
+    PqSpend s("wallet_pq_expiry.dat");
+    struct RestoreExpiry {
+        std::optional<unsigned int> savedDelta = expiryDeltaArg;
+        ~RestoreExpiry() {
+            expiryDeltaArg = savedDelta;
+            UpdateNetworkUpgradeParameters(
+                Consensus::UPGRADE_ZFUTURE, Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT);
+        }
+    } restore;
+
+    s.FundPq(0, {1000000});
+    CKeyID to = CKeyID(uint160(ParseHex("c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4")));
+    const uint32_t nextHeight = static_cast<uint32_t>(chainActive.Height() + 1);
+
+    // Default post-NU7 expiry delta (120).
+    expiryDeltaArg = std::nullopt;
+    auto defaultSent = s.Send(s.PqSelector(), Pay(to, 100000));
+    ASSERT_TRUE(defaultSent.tx.has_value()) << defaultSent.error;
+    EXPECT_EQ(defaultSent.tx->nExpiryHeight, nextHeight + DEFAULT_POST_NU7_TX_EXPIRY_DELTA);
+
+    // Custom -txexpirydelta.
+    expiryDeltaArg = 25;
+    auto customSent = s.Send(s.PqSelector(), Pay(to, 100000));
+    ASSERT_TRUE(customSent.tx.has_value()) << customSent.error;
+    EXPECT_EQ(customSent.tx->nExpiryHeight, nextHeight + 25);
+
+    // Upgrade boundary clamping: ZFUTURE at nextHeight + 10 clamps expiry to nextHeight + 9.
+    UpdateNetworkUpgradeParameters(Consensus::UPGRADE_ZFUTURE, static_cast<int>(nextHeight + 10));
+    auto clampedSent = s.Send(s.PqSelector(), Pay(to, 100000));
+    ASSERT_TRUE(clampedSent.tx.has_value()) << clampedSent.error;
+    EXPECT_EQ(clampedSent.tx->nExpiryHeight, nextHeight + 9);
 }
 
 TEST(WalletPqSpend, NeverMixesNotesAndPq)

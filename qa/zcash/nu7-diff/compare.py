@@ -86,7 +86,8 @@ def failed_scenarios(a, b):
     for name, recs in (("zcashd", a), ("zakura", b)):
         for (scenario, quantity, _), values in recs.items():
             if quantity == "SCENARIO" and any(is_err(v) for v in values.values()):
-                failed.setdefault(scenario, []).append(f"{name} {values.get(None)}")
+                errs = ", ".join(v for v in values.values() if is_err(v))
+                failed.setdefault(scenario, []).append(f"{name} {errs}")
     out = {}
     for scenario, sides in failed.items():
         others = sum(1 for k in set(a) | set(b) if k[0] == scenario and k[1] != "SCENARIO")

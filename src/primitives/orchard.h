@@ -11,6 +11,7 @@
 #include <amount.h>
 
 #include <rust/bridge.h>
+#include <rust/ffi_guard.h>
 #include <rust/orchard/wallet.h>
 #include "zcash/address/orchard.hpp"
 
@@ -71,6 +72,11 @@ public:
     void Serialize(Stream& s, orchard::BundleFormat format) const {
         try {
             inner->serialize(*ToRustStream(s), format);
+        } catch (const rust::Error& e) {
+            if (IsRustPanic(e)) {
+                throw RustPanicError(e.what());
+            }
+            throw std::ios_base::failure(e.what());
         } catch (const std::exception& e) {
             throw std::ios_base::failure(e.what());
         }
@@ -80,6 +86,11 @@ public:
     void Unserialize(Stream& s, uint32_t consensusBranchId, orchard::BundleFormat format) {
         try {
             inner = orchard_bundle::parse(*ToRustStream(s), consensusBranchId, format);
+        } catch (const rust::Error& e) {
+            if (IsRustPanic(e)) {
+                throw RustPanicError(e.what());
+            }
+            throw std::ios_base::failure(e.what());
         } catch (const std::exception& e) {
             throw std::ios_base::failure(e.what());
         }

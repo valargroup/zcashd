@@ -101,7 +101,7 @@ Wallet changes from NU8:
   addresses by default.
 - `z_shieldcoinbase` and other sends to a Sapling-only address fail, because
   ZIP 219 forbids new Sapling deposits. Pools that shield coinbase to Sapling
-  must switch to Orchard or Ironwood.
+  must switch to Ironwood (using a Unified Address with an Orchard receiver).
 
 RPC changes from NU8:
 
@@ -205,16 +205,11 @@ does. This has costs for wallets and pruned nodes:
 Mempool around network upgrades
 -------------------------------
 
-Zakura bans a peer that relays a transaction it rejects, and Zakura may be a few
-blocks ahead of the sidecar. The mempool therefore also checks each transaction
-at the highest height Zakura could check it at (3 blocks past the next block,
-or past the block after Zakura's best header), and drops any it holds that are
-no longer valid there.
-
-So in the last few blocks before an upgrade activates, the mempool refuses new
-transactions with `tx-invalid-at-relay-height`, and drops the ones it holds.
-From activation, it accepts transactions for the new upgrade. From NU7 it also
-refuses any transaction that exceeds a ZIP 218 per-block limit.
+As in Zakura, the mempool checks each transaction only for the next block after
+the tip, and drops transactions for the previous consensus branch once the next
+block activates a network upgrade (when the tip reaches the block before
+activation). From activation, it accepts transactions for the new upgrade. From
+NU7 it also refuses any transaction that exceeds a ZIP 218 per-block limit.
 
 Mining
 ------
@@ -416,7 +411,11 @@ manifest and installer checksums to this build.
 Configured Testnet options (testing only)
 -----------------------------------------
 
-With `-testnet`, the new `-testnetmagic=<8 hex digits>` option joins a private fork of Testnet, such as a Zakura configured Testnet, and enables `-nuparams` and `-allowunshieldedcoinbase` on Testnet; without `-testnetmagic`, zcashd refuses both. The fork writes its magic into `testnet3` block files, so give it a `-datadir` of its own.
+With `-testnet`, the new `-testnetmagic=<8 hex digits>` option joins a private
+fork of Testnet, such as a Zakura configured Testnet, and enables `-nuparams`
+and `-allowunshieldedcoinbase` on Testnet; without `-testnetmagic`, zcashd
+refuses both. The fork writes its magic into `testnet3` block files, so give it
+a `-datadir` of its own.
 
 Compatibility support policy
 ----------------------------

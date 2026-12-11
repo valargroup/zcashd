@@ -272,7 +272,7 @@ namespace Consensus {
             return FundingStreamError::CANOPY_NOT_ACTIVE;
         }
 
-        if (endHeight < startHeight) {
+        if (endHeight <= startHeight) {
             return FundingStreamError::ILLEGAL_RANGE;
         }
 
@@ -416,6 +416,9 @@ namespace Consensus {
         int endHeight,
         uint32_t lockboxId)
     {
+        if (endHeight <= startHeight) {
+            GetFundingStreamOrThrow()(FundingStreamError::ILLEGAL_RANGE);
+        }
         auto intervalCount = FundingPeriodIndex(startHeight, endHeight - 1) + 1;
         std::vector<FundingStreamRecipient> recipients(intervalCount, Lockbox(lockboxId));
         auto validationResult = FundingStream::ValidateFundingStream(
@@ -439,6 +442,10 @@ namespace Consensus {
         if (nu8Activation.has_value() && *nu8Activation < endHeight) {
             grantsEnd = std::max(*nu8Activation, startHeight);
         }
+        // Clear both slots first so re-applying the ZIP 1018 split never leaves a stale
+        // grants or FDLDF stream from an earlier configuration.
+        vFundingStreams[FS_FPF_ZCG_H3] = std::nullopt;
+        vFundingStreams[FS_FDLDF_H3] = std::nullopt;
         // The grants recipients for periods before A stay.
         if (grantsEnd > startHeight) {
             AddZIP207FundingStream(keyConstants, FS_FPF_ZCG_H3, startHeight, grantsEnd, grantsAddresses);
