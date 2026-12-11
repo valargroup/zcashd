@@ -190,6 +190,14 @@ std::optional<std::string> ContextualReject(
     return state.GetRejectReason();
 }
 
+/** Arms a panic at a Rust entry point for the lifetime of the object. */
+class ArmedPanic
+{
+public:
+    explicit ArmedPanic(const char* entry) { ffi_guard::test_only_arm_panic(entry); }
+    ~ArmedPanic() { ffi_guard::test_only_disarm_panic(); }
+};
+
 /** Activates every upgrade through NU7 from genesis and NU8 at `nu8Height` for a test. */
 class ActivateNu8
 {
@@ -553,7 +561,7 @@ TEST(NU8Rules, CoinbaseSaplingOutputsRejectFromNU8) {
 
     for (CAmount value : {CAmount(0), CAmount(123456)}) {
         auto saplingAnchor = SaplingMerkleTree::empty_root().GetRawBytes();
-        auto builder = sapling::new_builder(*chainparams.RustNetwork(), H, saplingAnchor, true);
+        auto builder = sapling::new_builder(*chainparams.RustNetwork(), H - 1, saplingAnchor, true);
         builder->add_recipient(
             uint256().GetRawBytes(),
             libzcash::SaplingSpendingKey::random().default_address().GetRawBytes(),
@@ -574,7 +582,7 @@ TEST(NU8Rules, CoinbaseSaplingOutputsRejectFromNU8) {
                     const auto reason = ContextualReject(tx, height, isMined, &dos);
                     if (height >= H) {
                         EXPECT_EQ(reason, std::string("bad-cb-has-output-description"));
-                        EXPECT_EQ(dos, isMined ? 100 : 10);
+                        EXPECT_EQ(dos, 100);
                     } else {
                         EXPECT_EQ(reason, std::nullopt);
                     }
@@ -583,11 +591,19 @@ TEST(NU8Rules, CoinbaseSaplingOutputsRejectFromNU8) {
         }
     }
 
-    auto v7 = V7Coinbase(H, 1000, 0, 500);
-    v7->set_sapling(0, 1, -500);
-    const CTransaction tx = Build(v7);
-    ExpectRuleReject(tx, v7::RuleCode::CoinbaseSaplingOutputs);
-    EXPECT_EQ(ContextualReject(tx, H, true), std::string("bad-cb-has-output-description"));
+    for (CAmount balance : {CAmount(-500), CAmount(0)}) {
+        SCOPED_TRACE(balance);
+        auto v7 = V7Coinbase(H, 1000, 0, 1000 + balance);
+        v7->set_sapling(0, 1, balance);
+        const CTransaction tx = Build(v7);
+        ExpectRuleReject(tx, v7::RuleCode::CoinbaseSaplingOutputs);
+        for (bool isMined : {true, false}) {
+            int dos = 0;
+            EXPECT_EQ(ContextualReject(tx, H, isMined, &dos),
+                      std::string("bad-cb-has-output-description"));
+            EXPECT_EQ(dos, 100);
+        }
+    }
 }
 
 // case-116 (nu8-123): a v7 and a v6 coinbase at H may pay the miner through Ironwood, and
@@ -677,4 +693,91 @@ TEST(NU8Rules, SkippedTransactionChecksSkipTheV7Rules) {
     CValidationState checked;
     EXPECT_FALSE(CheckBlock(block, checked, Params(), verifier, false, false, true));
     EXPECT_EQ(checked.GetRejectReason(), V7RuleRejectReason(v7::RuleCode::FeePositive));
+}
+
+// End-to-end coverage through CheckTransactionWithoutProofVerification for the remaining
+// reachable Common TransactionRuleError variants: UnassignedLockbox,
+// CoinbaseExpiryMismatch, CoinbaseOrchardActions, NoSpendsOrOutputs, and
+// TransparentDeltaMismatch.
+TEST(NU8Rules, RemainingV7LocalRuleVariantsReject) {
+    // UnassignedLockbox: lockbox IDs 0 and 1 are assigned; ID 2 is unassigned.
+    {
+        const std::vector<uint32_t> assignedIds{0, 1};
+        const std::vector<uint64_t> assignedDeposits{100, 200};
+        auto assigned = NewBuilder();
+        assigned->set_coinbase(
+            H, 1000, {assignedIds.data(), assignedIds.size()},
+            {assignedDeposits.data(), assignedDeposits.size()}, 0, Slice(Bytes(8, 0x01)));
+        AddLegacyOutput(assigned, 700);
+        EXPECT_EQ(static_cast<uint32_t>(Rule(Build(assigned))),
+                  static_cast<uint32_t>(v7::RuleCode::Valid));
+
+        const std::vector<uint32_t> unassignedIds{2};
+        const std::vector<uint64_t> unassignedDeposits{100};
+        auto unassigned = NewBuilder();
+        unassigned->set_coinbase(
+            H, 1000, {unassignedIds.data(), unassignedIds.size()},
+            {unassignedDeposits.data(), unassignedDeposits.size()}, 0, Slice(Bytes(8, 0x01)));
+        AddLegacyOutput(unassigned, 900);
+        ExpectRuleReject(Build(unassigned), v7::RuleCode::UnassignedLockbox);
+    }
+
+    // CoinbaseExpiryMismatch: a v7 coinbase must expire at its block height.
+    {
+        auto badExpiry = V7Coinbase(H, 1000, 0, 1000);
+        badExpiry->set_header(Nu8BranchId(), H + 1);
+        ExpectRuleReject(Build(badExpiry), v7::RuleCode::CoinbaseExpiryMismatch);
+    }
+
+    // CoinbaseOrchardActions: a v7 coinbase must not have Orchard actions (even with
+    // spends disabled and zero value balance).
+    {
+        auto orchardCb = V7Coinbase(H, 1000, 0, 1000);
+        orchardCb->set_orchard(1, 0);
+        orchardCb->set_bundle_flags(3, 0b010);
+        ExpectRuleReject(Build(orchardCb), v7::RuleCode::CoinbaseOrchardActions);
+    }
+
+    // NoSpendsOrOutputs: an Orchard or Ironwood bundle with neither spends nor outputs
+    // enabled is invalid.
+    {
+        auto noOrchard = LegacyBuilder();
+        noOrchard->set_orchard(1, 0);
+        noOrchard->set_bundle_flags(3, 0);
+        ExpectRuleReject(Build(noOrchard), v7::RuleCode::NoSpendsOrOutputs);
+
+        auto noIronwood = LegacyBuilder();
+        noIronwood->set_ironwood(1, 0);
+        noIronwood->set_bundle_flags(4, 0);
+        ExpectRuleReject(Build(noIronwood), v7::RuleCode::NoSpendsOrOutputs);
+    }
+
+    // TransparentDeltaMismatch: with inputs, the delta cannot be below the negated output
+    // total; without inputs, it must equal the negated output total.
+    {
+        auto belowOutputs = LegacyBuilder(10000, 1000);
+        belowOutputs->set_delta(0, -9001);
+        ExpectRuleReject(Build(belowOutputs), v7::RuleCode::TransparentDeltaMismatch);
+
+        auto noInputsMismatch = V7Coinbase(H, 1000, 0, 1000);
+        noInputsMismatch->set_delta(0, -999);
+        ExpectRuleReject(Build(noInputsMismatch), v7::RuleCode::TransparentDeltaMismatch);
+    }
+}
+
+// D-16: a Rust panic inside v7::Tx::check_rules becomes CValidationState::Error (not
+// invalid, zero DoS), keeping the block retryable and never aborting the node.
+TEST(NU8Rules, CheckRulesPanicBecomesStateError) {
+    const CTransaction tx = Build(LegacyBuilder());
+    auto verifier = ProofVerifier::Disabled();
+    CValidationState state;
+    {
+        ArmedPanic armed("v7::Tx::check_rules");
+        EXPECT_FALSE(CheckTransaction(tx, state, verifier));
+    }
+    EXPECT_TRUE(state.IsError());
+    int dos = 0;
+    EXPECT_FALSE(state.IsInvalid(dos));
+    EXPECT_EQ(dos, 0);
+    EXPECT_NE(state.GetRejectReason().find("Rust panic in v7::Tx::check_rules"), std::string::npos);
 }

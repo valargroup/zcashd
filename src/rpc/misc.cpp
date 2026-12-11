@@ -34,6 +34,7 @@
 #include "zcash/Address.hpp"
 
 #include <rust/bridge.h>
+#include <rust/ffi_guard.h>
 
 using namespace std;
 
@@ -694,15 +695,16 @@ static AddressesByKind getAddressesByKindFromParams(const UniValue& params)
         try {
             lookup = insight::parse_pq_lookup(network, it);
         } catch (const rust::Error& e) {
+            if (IsRustPanic(e)) {
+                throw JSONRPCError(RPC_INTERNAL_ERROR, e.what());
+            }
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
                 strprintf("Invalid PQ address %s: %s", it, e.what()));
         }
         if (!lookup.is_pq_address) {
             addresses.transparent.push_back(getTransparentIndexKey(it));
         } else if (lookup.has_lock) {
-            CPqLookupKey key;
-            std::copy(lookup.key.begin(), lookup.key.end(), key.begin());
-            addresses.pq.insert(key);
+            addresses.pq.insert(lookup.key);
         }
     }
     return addresses;
@@ -711,9 +713,50 @@ static AddressesByKind getAddressesByKindFromParams(const UniValue& params)
 // insightexplorer: the canonical PQ address of a lookup key.
 static std::string getPqAddressFromIndex(const CPqLookupKey& key)
 {
-    std::array<uint8_t, 34> bytes;
-    std::copy(key.begin(), key.end(), bytes.begin());
-    return std::string(insight::encode_pq_lookup(Params().NetworkIDString(), bytes));
+    try {
+        return std::string(insight::encode_pq_lookup(Params().NetworkIDString(), key));
+    } catch (const rust::Error& e) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, e.what());
+    }
+}
+
+// Snapshot of the active chain tip, used to read transparent and PQ address indexes (and
+// `chainInfo` in `getaddressutxos`) at a single consistent tip without holding `cs_main`
+// across LevelDB scans.
+struct ChainTipSnapshot {
+    uint256 hash;
+    int height;
+
+    bool operator==(const ChainTipSnapshot& other) const {
+        return hash == other.hash && height == other.height;
+    }
+};
+
+static ChainTipSnapshot GetChainTipSnapshot()
+{
+    LOCK(cs_main);  // for chainActive
+    const CBlockIndex* tip = chainActive.Tip();
+    if (tip == nullptr) {
+        return {uint256(), -1};
+    }
+    return {tip->GetBlockHash(), tip->nHeight};
+}
+
+// Runs `readFn(tip)` and verifies the active chain tip did not change during the read,
+// retrying a bounded number of times if a block connected or disconnected mid-scan.
+template <typename ReadFn>
+static ChainTipSnapshot ReadAtConsistentTip(ReadFn&& readFn)
+{
+    static constexpr int MAX_ATTEMPTS = 5;
+    for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        const ChainTipSnapshot before = GetChainTipSnapshot();
+        readFn(before);
+        if (GetChainTipSnapshot() == before) {
+            return before;
+        }
+    }
+    throw JSONRPCError(RPC_INTERNAL_ERROR,
+        "Chain tip changed while reading address index; please retry");
 }
 
 // insightexplorer
@@ -815,17 +858,17 @@ UniValue getaddressutxos(const UniValue& params, bool fHelp)
             "{\n"
             "  \"addresses\":\n"
             "    [\n"
-            "      \"address\"  (string) The base58check encoded address\n"
+            "      \"address\"  (string) The transparent (base58check) or PQ address\n"
             "      ,...\n"
             "    ],\n"
             "  \"chainInfo\"  (boolean, optional, default=false) Include chain info with results\n"
             "}\n"
             "(or)\n"
-            "\"address\"  (string) The base58check encoded address\n"
+            "\"address\"  (string) The transparent (base58check) or PQ address\n"
             "\nResult\n"
             "[\n"
             "  {\n"
-            "    \"address\"  (string) The address base58check encoded\n"
+            "    \"address\"  (string) The transparent (base58check) or canonical PQ address\n"
             "    \"txid\"  (string) The output txid\n"
             "    \"height\"  (number) The block height\n"
             "    \"outputIndex\"  (number) The output index\n"
@@ -838,7 +881,7 @@ UniValue getaddressutxos(const UniValue& params, bool fHelp)
             "  \"utxos\":\n"
             "    [\n"
             "      {\n"
-            "        \"address\"     (string)  The address base58check encoded\n"
+            "        \"address\"     (string)  The transparent (base58check) or canonical PQ address\n"
             "        \"txid\"        (string)  The output txid\n"
             "        \"height\"      (number)  The block height\n"
             "        \"outputIndex\" (number)  The output index\n"
@@ -868,17 +911,25 @@ UniValue getaddressutxos(const UniValue& params, bool fHelp)
     }
     const AddressesByKind addresses = getAddressesByKindFromParams(params);
     std::vector<CAddressUnspentDbEntry> unspentOutputs;
-    for (const auto& it : addresses.transparent) {
-        if (!GetAddressUnspent(it.first, it.second, unspentOutputs)) {
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "No information available for address");
+    std::vector<std::pair<CPqLookupKey, std::vector<CPqAddressUnspentDbEntry>>> pqUnspentOutputs;
+    const ChainTipSnapshot tip = ReadAtConsistentTip([&](const ChainTipSnapshot&) {
+        unspentOutputs.clear();
+        pqUnspentOutputs.clear();
+        for (const auto& it : addresses.transparent) {
+            if (!GetAddressUnspent(it.first, it.second, unspentOutputs)) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "No information available for address");
+            }
         }
-    }
-    std::sort(unspentOutputs.begin(), unspentOutputs.end(),
-        [](const CAddressUnspentDbEntry& a, const CAddressUnspentDbEntry& b) -> bool {
-            return a.second.blockHeight < b.second.blockHeight;
-        });
+        for (const auto& key : addresses.pq) {
+            std::vector<CPqAddressUnspentDbEntry> pqOutputs;
+            if (!GetPqAddressUnspent(key, pqOutputs)) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "No information available for address");
+            }
+            pqUnspentOutputs.emplace_back(key, std::move(pqOutputs));
+        }
+    });
 
-    // Each output with its height, so that the PQ coins merge in by height.
+    // Each output with its height, so that transparent and PQ coins merge by height.
     std::vector<std::pair<int, UniValue>> outputs;
     for (const auto& it : unspentOutputs) {
         UniValue output(UniValue::VOBJ);
@@ -898,13 +949,9 @@ UniValue getaddressutxos(const UniValue& params, bool fHelp)
 
     // A PQ coin's address is its canonical PQ address, and its script is empty, as in
     // Zakura (zakura #2916).
-    for (const auto& key : addresses.pq) {
-        std::vector<CPqAddressUnspentDbEntry> pqOutputs;
-        if (!GetPqAddressUnspent(key, pqOutputs)) {
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "No information available for address");
-        }
-        const std::string address = getPqAddressFromIndex(key);
-        for (const auto& it : pqOutputs) {
+    for (const auto& entry : pqUnspentOutputs) {
+        const std::string address = getPqAddressFromIndex(entry.first);
+        for (const auto& it : entry.second) {
             UniValue output(UniValue::VOBJ);
             output.pushKV("address", address);
             output.pushKV("txid", it.first.txhash.GetHex());
@@ -930,14 +977,12 @@ UniValue getaddressutxos(const UniValue& params, bool fHelp)
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("utxos", utxos);
-
-    LOCK(cs_main);  // for chainActive
-    result.pushKV("hash", chainActive.Tip()->GetBlockHash().GetHex());
-    result.pushKV("height", (int)chainActive.Height());
+    result.pushKV("hash", tip.hash.GetHex());
+    result.pushKV("height", tip.height);
     return result;
 }
 
-static void getHeightRange(const UniValue& params, int& start, int& end)
+static void parseHeightRange(const UniValue& params, int& start, int& end)
 {
     start = 0;
     end = 0;
@@ -959,18 +1004,32 @@ static void getHeightRange(const UniValue& params, int& start, int& end)
             }
         }
     }
+}
 
-    int height;
-    {
-        LOCK(cs_main);  // for chainActive
-        height = chainActive.Height();
-    }
+static void clampHeightRange(int rawStart, int rawEnd, int height, int& start, int& end)
+{
+    start = rawStart;
+    end = rawEnd;
     if (start > height) start = height;
     if (end == 0 || end > height) end = height;
     if (start > end) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
             "End value is expected to be greater than or equal to start");
     }
+}
+
+static void getHeightRange(const UniValue& params, int& start, int& end)
+{
+    int rawStart = 0;
+    int rawEnd = 0;
+    parseHeightRange(params, rawStart, rawEnd);
+
+    int height;
+    {
+        LOCK(cs_main);  // for chainActive
+        height = chainActive.Height();
+    }
+    clampHeightRange(rawStart, rawEnd, height, start, end);
 }
 
 // Parse an address list then fetch the corresponding addressindex information.
@@ -991,13 +1050,14 @@ static void getAddressesInHeightRange(
     }
 }
 
-// Parse an address list of transparent and PQ addresses, then fetch the address index rows
-// of both kinds as (height, txindex, txid, value) entries.
-static std::vector<std::tuple<int, unsigned int, uint256, CAmount>> getAddressIndexRowsByKind(
-    const UniValue& params, int start, int end)
+// Fetch the address index rows of transparent and PQ addresses in `[start, end]` as
+// (height, txindex, txid, value) entries.
+static void readAddressIndexRowsByKind(
+    const AddressesByKind& addresses,
+    int start, int end,
+    std::vector<std::tuple<int, unsigned int, uint256, CAmount>>& rows)
 {
-    const AddressesByKind addresses = getAddressesByKindFromParams(params);
-    std::vector<std::tuple<int, unsigned int, uint256, CAmount>> rows;
+    rows.clear();
     for (const auto& it : addresses.transparent) {
         std::vector<CAddressIndexDbEntry> addressIndex;
         if (!GetAddressIndex(it.first, it.second, addressIndex, start, end)) {
@@ -1018,7 +1078,6 @@ static std::vector<std::tuple<int, unsigned int, uint256, CAmount>> getAddressIn
             rows.emplace_back(row.first.blockHeight, row.first.txindex, row.first.txhash, row.second);
         }
     }
-    return rows;
 }
 
 // insightexplorer
@@ -1172,12 +1231,12 @@ UniValue getaddressbalance(const UniValue& params, bool fHelp)
             "{\n"
             "  \"addresses\":\n"
             "    [\n"
-            "      \"address\"  (string) The base58check encoded address\n"
+            "      \"address\"  (string) The transparent (base58check) or PQ address\n"
             "      ,...\n"
             "    ]\n"
             "}\n"
             "(or)\n"
-            "\"address\"  (string) The base58check encoded address\n"
+            "\"address\"  (string) The transparent (base58check) or PQ address\n"
             "\nResult:\n"
             "{\n"
             "  \"balance\"  (string) The current balance in " + MINOR_CURRENCY_UNIT + "\n"
@@ -1195,7 +1254,11 @@ UniValue getaddressbalance(const UniValue& params, bool fHelp)
 
     // this method doesn't take start and end block height params, so set
     // to zero (full range, entire blockchain)
-    const auto rows = getAddressIndexRowsByKind(params, 0, 0);
+    const AddressesByKind addresses = getAddressesByKindFromParams(params);
+    std::vector<std::tuple<int, unsigned int, uint256, CAmount>> rows;
+    ReadAtConsistentTip([&](const ChainTipSnapshot&) {
+        readAddressIndexRowsByKind(addresses, 0, 0, rows);
+    });
 
     CAmount balance = 0;
     CAmount received = 0;
@@ -1222,7 +1285,7 @@ UniValue getaddresstxids(const UniValue& params, bool fHelp)
     if (fHelp || params.size() != 1)
         throw runtime_error(
             "getaddresstxids {\"addresses\": [\"taddr\", ...], (\"start\": n), (\"end\": n)}\n"
-            "\nReturns the txids for given transparent addresses within the given (inclusive)\n"
+            "\nReturns the txids for given transparent or PQ addresses within the given (inclusive)\n"
             "\nblock height range, default is the full blockchain."
             "\nIf start or end are not specified, they default to zero."
             "\nIf start is greater than the latest block height, it's interpreted as that height.\n"
@@ -1238,14 +1301,14 @@ UniValue getaddresstxids(const UniValue& params, bool fHelp)
             "{\n"
             "  \"addresses\":\n"
             "    [\n"
-            "      \"taddr\"  (string) The base58check encoded address\n"
+            "      \"address\"  (string) The transparent (base58check) or PQ address\n"
             "      ,...\n"
             "    ]\n"
             "  \"start\" (number, optional) The start block height\n"
             "  \"end\" (number, optional) The end block height\n"
             "}\n"
             "(or)\n"
-            "\"address\"  (string) The base58check encoded address\n"
+            "\"address\"  (string) The transparent (base58check) or PQ address\n"
             "\nResult:\n"
             "[\n"
             "  \"transactionid\"  (string) The transaction id\n"
@@ -1261,11 +1324,17 @@ UniValue getaddresstxids(const UniValue& params, bool fHelp)
             "Run './zcash-cli help getaddresstxids' for instructions on how to enable this feature.");
     }
 
-    int start = 0;
-    int end = 0;
-    getHeightRange(params, start, end);
-
-    const auto rows = getAddressIndexRowsByKind(params, start, end);
+    int rawStart = 0;
+    int rawEnd = 0;
+    parseHeightRange(params, rawStart, rawEnd);
+    const AddressesByKind addresses = getAddressesByKindFromParams(params);
+    std::vector<std::tuple<int, unsigned int, uint256, CAmount>> rows;
+    ReadAtConsistentTip([&](const ChainTipSnapshot& tip) {
+        int start = 0;
+        int end = 0;
+        clampHeightRange(rawStart, rawEnd, tip.height, start, end);
+        readAddressIndexRowsByKind(addresses, start, end, rows);
+    });
 
     // This is an ordered set, sorted by (height,txindex) so result also sorted by height.
     std::set<std::tuple<int, int, std::string>> txids;

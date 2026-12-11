@@ -1,10 +1,17 @@
 #include "test/nu8_chain_setup.h"
 
+#include "checkqueue.h"
 #include "coins.h"
 #include "primitives/block.h"
 #include "rust/history.h"
 
 #include <rust/bridge.h>
+#include <rust/ffi_guard.h>
+
+#include <boost/thread.hpp>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 
 // NU8 on a regtest chain mined across the NU8 height: the block commitments (case-129),
 // and the bridge panic guard in ConnectBlock and AcceptToMemoryPool (case-181, D-16).
@@ -86,7 +93,8 @@ BOOST_AUTO_TEST_CASE(bridge_panic_keeps_the_block_retryable)
         // The NU8 history tree holds one node, so the next push calls mmr::append.
         ArmedPanic armed("mmr::append");
         CValidationState state;
-        ProcessNewBlock(state, Params(), NULL, &block, true, NULL);
+        BOOST_CHECK(!ProcessNewBlock(state, Params(), NULL, &block, true, NULL));
+        BOOST_CHECK(state.IsError());
         BOOST_CHECK(!state.IsInvalid());
     }
     BOOST_CHECK_EQUAL(chainActive.Height(), nu8Height);
@@ -122,6 +130,171 @@ BOOST_AUTO_TEST_CASE(bridge_panic_adds_no_mempool_dos_score)
     CValidationState state;
     BOOST_CHECK(Submit(mtx, state));
     BOOST_CHECK(mempool.exists(mtx.GetHash()));
+}
+
+// case-181: a Rust panic in DisconnectBlock (mmr::remove) is caught and mapped to
+// CValidationState::Error / DISCONNECT_FAILED instead of escaping uncaught.
+BOOST_AUTO_TEST_CASE(bridge_panic_during_disconnect_sets_state_error)
+{
+    MineTo(nu8Height + 2);
+    const uint32_t nu8 = BranchId(Consensus::UPGRADE_NU8);
+    // Three NU8 blocks produce a 4-node history tree, so popping calls mmr::remove.
+    BOOST_REQUIRE_EQUAL(pcoinsTip->GetHistoryLength(nu8), 4U);
+    CBlockIndex* const tip = chainActive.Tip();
+    BOOST_REQUIRE(tip != nullptr);
+
+    {
+        ArmedPanic armed("mmr::remove");
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_CHECK(!InvalidateBlock(state, Params(), tip));
+        BOOST_CHECK(state.IsError());
+        BOOST_CHECK(!state.IsInvalid());
+        BOOST_CHECK(state.GetRejectReason().find("Rust panic in mmr::remove") != std::string::npos);
+        BOOST_CHECK_EQUAL(chainActive.Height(), nu8Height + 2);
+        BOOST_CHECK(chainActive.Tip() == tip);
+    }
+
+    {
+        LOCK(cs_main);
+        CValidationState retryState;
+        BOOST_CHECK(InvalidateBlock(retryState, Params(), tip));
+        BOOST_CHECK_EQUAL(chainActive.Height(), nu8Height + 1);
+    }
+}
+
+// case-181: a Rust panic inside ZIP 244 sighash calculation on script-check threads
+// propagates through EvalScript and CCheckQueue::Wait() to ConnectBlock's panic guard.
+BOOST_AUTO_TEST_CASE(bridge_panic_in_script_check_keeps_block_retryable)
+{
+    MineTo(nu8Height);
+    {
+        CValidationState mempoolState;
+        BOOST_REQUIRE(Submit(FeeTransaction(1, FEE), mempoolState));
+    }
+    CBlock block = NextBlock();
+    BOOST_REQUIRE_EQUAL(block.vtx.size(), size_t(2));
+
+    {
+        ArmedPanic armed("zcash_transaction_zip244_signature_digest");
+        CValidationState state;
+        BOOST_CHECK(!ProcessNewBlock(state, Params(), NULL, &block, true, NULL));
+        BOOST_CHECK(state.IsError());
+        BOOST_CHECK(!state.IsInvalid());
+        BOOST_CHECK(
+            state.GetRejectReason().find("Rust panic in zcash_transaction_zip244_signature_digest") !=
+            std::string::npos);
+    }
+    BOOST_CHECK_EQUAL(chainActive.Height(), nu8Height);
+    {
+        LOCK(cs_main);
+        const auto it = mapBlockIndex.find(block.GetHash());
+        BOOST_REQUIRE(it != mapBlockIndex.end());
+        BOOST_CHECK_EQUAL(it->second->nStatus & BLOCK_FAILED_MASK, 0U);
+    }
+
+    CValidationState state;
+    BOOST_CHECK(ActivateBestChain(state, Params()));
+    BOOST_CHECK(chainActive.Tip()->GetBlockHash() == block.GetHash());
+}
+
+// case-181: CCheckQueue captures RustPanicError / panic rust::Error on a worker thread
+// and rethrows it on the master thread from Wait(), leaving the queue reusable afterward.
+BOOST_AUTO_TEST_CASE(checkqueue_propagates_worker_rust_panic)
+{
+    struct WorkerPanicCheck {
+        enum class Mode { Ok, ThrowRustPanicError, ThrowPanicRustError };
+        Mode mode{Mode::Ok};
+        std::atomic<bool>* workerRan{nullptr};
+        std::mutex* mtx{nullptr};
+        std::condition_variable* cv{nullptr};
+
+        WorkerPanicCheck() = default;
+        WorkerPanicCheck(
+            Mode modeIn,
+            std::atomic<bool>* workerRanIn,
+            std::mutex* mtxIn,
+            std::condition_variable* cvIn) :
+            mode(modeIn), workerRan(workerRanIn), mtx(mtxIn), cv(cvIn) {}
+
+        bool operator()()
+        {
+            if (workerRan != nullptr) {
+                {
+                    std::lock_guard<std::mutex> lock(*mtx);
+                    workerRan->store(true);
+                }
+                cv->notify_one();
+            }
+            if (mode == Mode::ThrowRustPanicError) {
+                throw RustPanicError("Rust panic in worker_test");
+            }
+            if (mode == Mode::ThrowPanicRustError) {
+                ffi_guard::test_only_panic_in_guard();
+            }
+            return true;
+        }
+
+        void swap(WorkerPanicCheck& other)
+        {
+            std::swap(mode, other.mode);
+            std::swap(workerRan, other.workerRan);
+            std::swap(mtx, other.mtx);
+            std::swap(cv, other.cv);
+        }
+    };
+
+    CCheckQueue<WorkerPanicCheck> queue(1);
+    boost::thread_group tg;
+    tg.create_thread([&] { queue.Thread(); });
+
+    {
+        std::atomic<bool> workerRan{false};
+        std::mutex mtx;
+        std::condition_variable cv;
+        CCheckQueueControl<WorkerPanicCheck> control(&queue);
+        std::vector<WorkerPanicCheck> checks;
+        checks.emplace_back(WorkerPanicCheck::Mode::ThrowRustPanicError, &workerRan, &mtx, &cv);
+        control.Add(checks);
+        {
+            std::unique_lock<std::mutex> lock(mtx);
+            cv.wait(lock, [&] { return workerRan.load(); });
+        }
+        BOOST_CHECK_THROW(control.Wait(), RustPanicError);
+    }
+
+    {
+        std::atomic<bool> workerRan{false};
+        std::mutex mtx;
+        std::condition_variable cv;
+        CCheckQueueControl<WorkerPanicCheck> control(&queue);
+        std::vector<WorkerPanicCheck> checks;
+        checks.emplace_back(WorkerPanicCheck::Mode::ThrowPanicRustError, &workerRan, &mtx, &cv);
+        control.Add(checks);
+        {
+            std::unique_lock<std::mutex> lock(mtx);
+            cv.wait(lock, [&] { return workerRan.load(); });
+        }
+        bool caughtPanic = false;
+        try {
+            control.Wait();
+        } catch (const rust::Error& e) {
+            caughtPanic = IsRustPanic(e);
+        }
+        BOOST_CHECK(caughtPanic);
+    }
+
+    // Queue remains usable and clean after worker panics.
+    {
+        CCheckQueueControl<WorkerPanicCheck> control(&queue);
+        std::vector<WorkerPanicCheck> checks;
+        checks.emplace_back(WorkerPanicCheck::Mode::Ok, nullptr, nullptr, nullptr);
+        control.Add(checks);
+        BOOST_CHECK(control.Wait());
+    }
+
+    tg.interrupt_all();
+    tg.join_all();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

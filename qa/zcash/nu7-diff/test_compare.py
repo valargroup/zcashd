@@ -126,6 +126,35 @@ class CompareTest(unittest.TestCase):
         b = dump(("testnet-real", "v7_coinbase_delta", "10", 4726000, "26041660"))
         self.assertEqual(tuple(map(len, compare(a, b))), (1, 0))
 
+    def test_quantity_err_differs_even_when_both_sides_report_it(self):
+        failed = dump(("s", "expected_bits", "", 1, "ERR:context too short"))
+        diffs, notes = compare(failed, failed)
+        self.assertEqual((len(diffs), len(notes)), (1, 0))
+        self.assertIn("ERR:context too short", diffs[0])
+
+    def test_err_against_missing_on_tx_version_allowed_differs(self):
+        a = dump(("s", "tx_version_allowed", "v7", 1, "ERR:failed"))
+        b = dump(("s", "tx_version_allowed", "v7", 1, "MISSING:no public function"))
+        self.assertEqual(tuple(map(len, compare(a, b))), (1, 0))
+        self.assertEqual(tuple(map(len, compare(b, a))), (1, 0))
+
+    def test_a_scenario_zakura_cannot_build_is_one_difference(self):
+        a = dump(("testnet-B1", "branch_id", "", 4479990, "0x77190ad9"),
+                 ("testnet-B1", "lockbox_value", "1", 4479990, "0"))
+        b = dump(("testnet-B1", "SCENARIO", "", None, "ERR:unsupported network"))
+        diffs, notes = compare(a, b)
+        self.assertEqual((len(diffs), len(notes)), (1, 0))
+        self.assertIn("zakura ERR:unsupported network", diffs[0])
+        self.assertIn("2 series not compared", diffs[0])
+
+    def test_scenario_err_at_non_null_height_formats_error_value(self):
+        a = dump(("s", "SCENARIO", "", 1, "ERR:bad height"))
+        b = dump(("s", "branch_id", "", 1, "0x42e13092"))
+        diffs, _ = compare(a, b)
+        self.assertEqual(len(diffs), 1)
+        self.assertIn("zcashd ERR:bad height", diffs[0])
+        self.assertNotIn("None", diffs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

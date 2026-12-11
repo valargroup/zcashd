@@ -101,7 +101,7 @@ Wallet changes from NU8:
   addresses by default.
 - `z_shieldcoinbase` and other sends to a Sapling-only address fail, because
   ZIP 219 forbids new Sapling deposits. Pools that shield coinbase to Sapling
-  must switch to Orchard or Ironwood.
+  must switch to Ironwood (using a Unified Address with an Orchard receiver).
 
 RPC changes from NU8:
 
@@ -416,7 +416,11 @@ manifest and installer checksums to this build.
 Configured Testnet options (testing only)
 -----------------------------------------
 
-With `-testnet`, the new `-testnetmagic=<8 hex digits>` option joins a private fork of Testnet, such as a Zakura configured Testnet, and enables `-nuparams` and `-allowunshieldedcoinbase` on Testnet; without `-testnetmagic`, zcashd refuses both. The fork writes its magic into `testnet3` block files, so give it a `-datadir` of its own.
+With `-testnet`, the new `-testnetmagic=<8 hex digits>` option joins a private
+fork of Testnet, such as a Zakura configured Testnet, and enables `-nuparams`
+and `-allowunshieldedcoinbase` on Testnet; without `-testnetmagic`, zcashd
+refuses both. The fork writes its magic into `testnet3` block files, so give it
+a `-datadir` of its own.
 
 Compatibility support policy
 ----------------------------

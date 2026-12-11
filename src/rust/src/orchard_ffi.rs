@@ -6,7 +6,7 @@ use tracing::{debug, error};
 
 use crate::{
     bundlecache::{orchard_bundle_validity_cache, orchard_bundle_validity_cache_mut, CacheEntries},
-    ffi_guard::guard,
+    ffi_guard::{guard, guard_result},
     orchard_bundle::Bundle,
 };
 
@@ -25,33 +25,39 @@ pub(crate) struct BatchValidator(Option<BatchValidatorInner>);
 pub(crate) fn orchard_batch_validation_init(
     cache_store: bool,
     circuit_version: crate::bridge::ffi::OrchardCircuitVersion,
-) -> Box<BatchValidator> {
-    // NOTE(azmr): we convert back to the real type ASAP to try to catch future enum variants
-    let circuit_version = match circuit_version {
-        crate::bridge::ffi::OrchardCircuitVersion::PostNu6_3 => {
-            orchard::circuit::OrchardCircuitVersion::PostNu6_3
-        }
-        crate::bridge::ffi::OrchardCircuitVersion::FixedPostNu6_2 => {
-            orchard::circuit::OrchardCircuitVersion::FixedPostNu6_2
-        }
-        crate::bridge::ffi::OrchardCircuitVersion::InsecurePreNu6_2 => {
-            orchard::circuit::OrchardCircuitVersion::InsecurePreNu6_2
-        }
-        _ => panic!(
-            "invalid orchard circuit version enum value: {}",
-            circuit_version.repr
-        ),
-    };
-    let vk: &'static orchard::circuit::VerifyingKey = match circuit_version {
-        orchard::circuit::OrchardCircuitVersion::PostNu6_3 => &crate::ORCHARD_VK_NU6_3,
-        orchard::circuit::OrchardCircuitVersion::FixedPostNu6_2 => &crate::ORCHARD_VK_FIXED,
-        orchard::circuit::OrchardCircuitVersion::InsecurePreNu6_2 => &crate::ORCHARD_VK_INSECURE,
-    };
-    Box::new(BatchValidator(Some(BatchValidatorInner {
-        validator: orchard::bundle::BatchValidator::new(vk),
-        queued_entries: CacheEntries::new(cache_store),
-        valid: true,
-    })))
+) -> Result<Box<BatchValidator>, String> {
+    guard_result("orchard::init_batch_validator", || {
+        // NOTE(azmr): we convert back to the real type ASAP to try to catch future enum variants
+        let circuit_version = match circuit_version {
+            crate::bridge::ffi::OrchardCircuitVersion::PostNu6_3 => {
+                orchard::circuit::OrchardCircuitVersion::PostNu6_3
+            }
+            crate::bridge::ffi::OrchardCircuitVersion::FixedPostNu6_2 => {
+                orchard::circuit::OrchardCircuitVersion::FixedPostNu6_2
+            }
+            crate::bridge::ffi::OrchardCircuitVersion::InsecurePreNu6_2 => {
+                orchard::circuit::OrchardCircuitVersion::InsecurePreNu6_2
+            }
+            _ => {
+                return Err(format!(
+                    "invalid orchard circuit version enum value: {}",
+                    circuit_version.repr
+                ));
+            }
+        };
+        let vk: &'static orchard::circuit::VerifyingKey = match circuit_version {
+            orchard::circuit::OrchardCircuitVersion::PostNu6_3 => &crate::ORCHARD_VK_NU6_3,
+            orchard::circuit::OrchardCircuitVersion::FixedPostNu6_2 => &crate::ORCHARD_VK_FIXED,
+            orchard::circuit::OrchardCircuitVersion::InsecurePreNu6_2 => {
+                &crate::ORCHARD_VK_INSECURE
+            }
+        };
+        Ok(Box::new(BatchValidator(Some(BatchValidatorInner {
+            validator: orchard::bundle::BatchValidator::new(vk),
+            queued_entries: CacheEntries::new(cache_store),
+            valid: true,
+        }))))
+    })
 }
 
 impl BatchValidatorInner {
@@ -99,6 +105,9 @@ impl BatchValidator {
                 let (entry_digests, digests) = digests()?;
                 let cache = orchard_bundle_validity_cache();
 
+                // Intentionally use V5/V6 (not V7) even for v7 bundles: `Bundle::commitment(TxVersion::V7)`
+                // omits `value_balance` (relying on v7's value-pool delta map instead), whereas V5/V6
+                // commit directly to actions, flags, `value_balance`, anchor, proof, and signatures.
                 let tx_version = match bundle.bundle_version().note_version() {
                     orchard::NoteVersion::V2 => orchard::bundle::TxVersion::V5,
                     orchard::NoteVersion::V3 => orchard::bundle::TxVersion::V6,
@@ -150,8 +159,8 @@ impl BatchValidator {
                     // The bundle has been added to `inner.queued_entries` because it was not
                     // in the cache. We now add its authorization to the validation batch.
                     // Digests of another pool or action count make the bundle invalid.
-                    if batch.validator.add_bundle(bundle, digests).is_err() {
-                        batch.poison("invalid bundle");
+                    if let Err(e) = batch.validator.add_bundle(bundle, digests) {
+                        batch.poison(&format!("invalid bundle: {}", e));
                     }
                 }
             }

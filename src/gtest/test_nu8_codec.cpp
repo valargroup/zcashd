@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "amount.h"
+#include "core_memusage.h"
 #include "main.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
@@ -187,16 +188,34 @@ public:
     ~ArmedPanic() { ffi_guard::test_only_disarm_panic(); }
 };
 
-/** Runs `call` with a panic armed at `entry`, and expects a Rust panic error. */
-void ExpectPanicError(const char* entry, const std::function<void()>& call)
+/** Runs `call` with a panic armed at `entry`, and expects a RustPanicError. */
+void ExpectRustPanicError(const char* entry, const std::function<void()>& call)
 {
     ArmedPanic armed(entry);
     try {
         call();
         ADD_FAILURE() << entry << " returned without an error";
+    } catch (const RustPanicError& e) {
+        const std::string what = e.what();
+        EXPECT_EQ(what.rfind(std::string(entry) + ": " + RUST_PANIC_PREFIX + entry, 0), 0u) << what;
     } catch (const std::exception& e) {
+        ADD_FAILURE() << entry << " threw unexpected exception type: " << e.what();
+    }
+}
+
+/** Runs `call` with a panic armed at `entry`, and expects a rust::Error panic. */
+void ExpectRawRustPanic(const char* entry, const std::function<void()>& call)
+{
+    ArmedPanic armed(entry);
+    try {
+        call();
+        ADD_FAILURE() << entry << " returned without an error";
+    } catch (const rust::Error& e) {
+        EXPECT_TRUE(IsRustPanic(e)) << e.what();
         const std::string what = e.what();
         EXPECT_NE(what.find(std::string(RUST_PANIC_PREFIX) + entry), std::string::npos) << what;
+    } catch (const std::exception& e) {
+        ADD_FAILURE() << entry << " threw unexpected exception type: " << e.what();
     }
 }
 
@@ -212,6 +231,7 @@ TEST(NU8Codec, CommonRoundTripIsByteIdentical) {
         SCOPED_TRACE(name);
         const CTransaction tx = Parse<CTransaction>(bytes);
         ASSERT_TRUE(tx.IsV7());
+        EXPECT_FALSE(tx.IsNull());
         EXPECT_TRUE(tx.fOverwintered);
         EXPECT_EQ(tx.nVersion, V7_TX_VERSION);
         EXPECT_EQ(tx.nVersionGroupId, V7_VERSION_GROUP_ID);
@@ -483,6 +503,74 @@ TEST(NU8Codec, V7DataCopiesAssignsAndDestroys) {
     CMutableTransaction reused(copy);
     ss >> reused;
     EXPECT_FALSE(CTransaction(reused).IsV7());
+
+    // Mutating a v7 CMutableTransaction's header to v5 without calling v7Data.reset()
+    // must not leave stale v7Data on the constructed CTransaction (copy or move).
+    const CTransaction coinbase = Parse<CTransaction>(Build(CoinbaseBuilder(Bytes(94, 0x01))));
+    ASSERT_TRUE(coinbase.IsV7());
+    ASSERT_TRUE(coinbase.IsCoinBase());
+    CMutableTransaction mutatedToV5(coinbase);
+    mutatedToV5.nVersion = ZIP225_TX_VERSION;
+    mutatedToV5.nVersionGroupId = ZIP225_VERSION_GROUP_ID;
+    ASSERT_TRUE(mutatedToV5.v7Data.has_value());
+
+    const CTransaction copiedV5(mutatedToV5);
+    EXPECT_FALSE(copiedV5.IsV7());
+    EXPECT_FALSE(copiedV5.IsCoinBase());
+    EXPECT_EQ(copiedV5.nVersion, ZIP225_TX_VERSION);
+    EXPECT_EQ(copiedV5.nVersionGroupId, ZIP225_VERSION_GROUP_ID);
+
+    CMutableTransaction mutatedMove(mutatedToV5);
+    const CTransaction movedV5(std::move(mutatedMove));
+    EXPECT_FALSE(movedV5.IsV7());
+    EXPECT_FALSE(movedV5.IsCoinBase());
+    EXPECT_EQ(movedV5.GetHash(), copiedV5.GetHash());
+
+    // Conversely, a v7 header without v7Data cannot construct a CTransaction.
+    CMutableTransaction missingV7;
+    missingV7.fOverwintered = true;
+    missingV7.nVersion = V7_TX_VERSION;
+    missingV7.nVersionGroupId = V7_VERSION_GROUP_ID;
+    EXPECT_THROW(CTransaction{missingV7}, std::ios_base::failure);
+}
+
+// RecursiveDynamicUsage accounts for V7Data's Rust transaction and V7Shape vectors so
+// PQ-only and other v7 transactions report their true memory footprint in the mempool.
+TEST(NU8Codec, RecursiveDynamicUsageAccountsForV7Data) {
+    for (const auto& [name, bytes] : Transactions()) {
+        SCOPED_TRACE(name);
+        const CTransaction tx = Parse<CTransaction>(bytes);
+        const CMutableTransaction mtx = Parse<CMutableTransaction>(bytes);
+        EXPECT_GE(RecursiveDynamicUsage(tx), bytes.size());
+        EXPECT_GE(RecursiveDynamicUsage(mtx), bytes.size());
+    }
+
+    auto makePqOnly = [](size_t scriptSigLen) {
+        auto builder = v7_test::new_builder();
+        builder->set_header(NU8_BRANCH_ID, 0);
+        const Bytes sig(scriptSigLen, 0x51);
+        builder->add_pq_input(Filled(4), 0, Slice(sig), SEQUENCE_FINAL, 70000);
+        builder->add_pq_output(60000, v7_test::pq_commitment(1));
+        builder->set_fee(10000);
+        return Build(builder);
+    };
+
+    const Bytes smallBytes = makePqOnly(32);
+    const Bytes largeBytes = makePqOnly(16384);
+    const CTransaction smallTx = Parse<CTransaction>(smallBytes);
+    const CTransaction largeTx = Parse<CTransaction>(largeBytes);
+    ASSERT_TRUE(smallTx.vin.empty() && smallTx.vout.empty());
+    ASSERT_TRUE(largeTx.vin.empty() && largeTx.vout.empty());
+
+    const size_t smallUsage = RecursiveDynamicUsage(smallTx);
+    const size_t largeUsage = RecursiveDynamicUsage(largeTx);
+    EXPECT_GE(smallUsage, smallBytes.size());
+    EXPECT_GE(largeUsage, largeBytes.size());
+    EXPECT_GE(largeUsage - smallUsage, 16384u - 32u);
+
+    const CMutableTransaction smallMtx = Parse<CMutableTransaction>(smallBytes);
+    const CMutableTransaction largeMtx = Parse<CMutableTransaction>(largeBytes);
+    EXPECT_GE(RecursiveDynamicUsage(largeMtx) - RecursiveDynamicUsage(smallMtx), 16384u - 32u);
 }
 
 // SignatureHash refuses v7 transactions, and every caller treats that as a failed
@@ -499,16 +587,53 @@ TEST(NU8Codec, SignatureHashRefusesV7) {
         std::logic_error);
 }
 
-// D-16: each v7 bridge entry that this lane fills returns a panic as an error.
+// D-16: each v7 bridge entry that this lane fills returns a panic as an error, and
+// V7Data codec helpers throw specifically RustPanicError (not std::ios_base::failure).
 TEST(NU8Codec, V7EntriesRunUnderTheGuard) {
     const Bytes bytes = Build(PqBuilder(PushOf20(0x6b)));
     const CTransaction tx = Parse<CTransaction>(bytes);
     for (const char* entry : {"v7::parse", "v7::Tx::shape", "v7::Tx::legacy_transparent",
                               "v7::Tx::sapling_bundle", "v7::Tx::orchard_bundle",
                               "v7::Tx::ironwood_bundle"}) {
-        ExpectPanicError(entry, [&] { Parse<CTransaction>(bytes); });
+        ExpectRustPanicError(entry, [&] { Parse<CTransaction>(bytes); });
     }
-    ExpectPanicError("v7::Tx::write", [&] { Serialize(tx); });
-    ExpectPanicError("v7::Tx::box_clone", [&] { CTransaction copy(tx); });
-    ExpectPanicError("v7_test::build", [&] { Build(LegacyBuilder()); });
+    ExpectRustPanicError("v7::Tx::write", [&] { Serialize(tx); });
+    ExpectRawRustPanic("v7::Tx::box_clone", [&] { CTransaction copy(tx); });
+    ExpectRawRustPanic("v7_test::build", [&] { Build(LegacyBuilder()); });
+    ExpectRawRustPanic("v7_test::mutate", [&] {
+        v7_test::mutate(Slice(bytes), Slice(Bytes{0x5a}), Slice(Bytes{0x5b}));
+    });
+
+    // MapRustPanicToError must map v7 codec and clone panics to state.IsError() (never
+    // state.IsInvalid()), keeping blocks retryable with zero DoS penalty.
+    for (const char* entry : {"v7::parse", "v7::Tx::shape", "v7::Tx::legacy_transparent"}) {
+        ArmedPanic armed(entry);
+        CValidationState state;
+        EXPECT_FALSE(MapRustPanicToError("test", state, [&] {
+            Parse<CTransaction>(bytes);
+            return true;
+        }));
+        EXPECT_TRUE(state.IsError());
+        EXPECT_FALSE(state.IsInvalid());
+    }
+    {
+        ArmedPanic armed("v7::Tx::write");
+        CValidationState state;
+        EXPECT_FALSE(MapRustPanicToError("test", state, [&] {
+            Serialize(tx);
+            return true;
+        }));
+        EXPECT_TRUE(state.IsError());
+        EXPECT_FALSE(state.IsInvalid());
+    }
+    {
+        ArmedPanic armed("v7::Tx::box_clone");
+        CValidationState state;
+        EXPECT_FALSE(MapRustPanicToError("test", state, [&] {
+            CTransaction copy(tx);
+            return true;
+        }));
+        EXPECT_TRUE(state.IsError());
+        EXPECT_FALSE(state.IsInvalid());
+    }
 }
