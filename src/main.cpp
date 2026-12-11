@@ -982,12 +982,23 @@ unsigned int GetP2SHSigOpCount(const CTransaction& tx, const CCoinsViewCache& in
 
 unsigned int GetPqSigOpCount(const CTransaction& tx, const CCoinsViewCache& inputs)
 {
-    if (!tx.IsV7()) {
+    if (!tx.IsV7() || tx.IsCoinBase()) {
+        return 0;
+    }
+    const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
+    if (pqPrevouts.empty()) {
         return 0;
     }
     std::vector<CTxOut> pqPrevOutputs;
-    for (const COutPoint& pqPrevout : tx.GetPqPrevouts()) {
-        pqPrevOutputs.push_back(inputs.GetOutputFor(pqPrevout));
+    pqPrevOutputs.reserve(pqPrevouts.size());
+    for (const COutPoint& pqPrevout : pqPrevouts) {
+        const CTxOut& coin = inputs.GetOutputFor(pqPrevout);
+        const CCoins* coins = inputs.AccessCoins(pqPrevout.hash);
+        // The kind of a coin comes from its index, never from its script bytes (`coins.h`).
+        // Substitute a non-PQ placeholder for a legacy coin whose script happens to be
+        // 34 bytes `[0x00, 0x01, ...]` so it is not counted as PQ before `CheckTxInputs`
+        // rejects the kind mismatch.
+        pqPrevOutputs.push_back(coins && coins->IsPqCoin(pqPrevout.n) ? coin : CTxOut(0, CScript()));
     }
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
     ss << pqPrevOutputs;
@@ -3286,16 +3297,23 @@ bool CScriptCheck::operator()() {
     // input spends a PQ coin, which Common can read, and the caller passes one coin per
     // input. Only a bug or a Rust panic causes one, and ConnectBlock then returns an error
     // rather than an invalid block.
+    auto recordLocalFailure = [&]() noexcept {
+        error = SCRIPT_ERR_UNKNOWN_ERROR;
+        localFailure = true;
+        if (localFailureFlag) {
+            *localFailureFlag = true;
+        }
+    };
     try {
-        if (!txdata->v7Precomputed.has_value()) {
-            throw std::logic_error("v7 input check without v7 signature digests");
+        if (!txdata || !ptxTo || !txdata->v7Precomputed.has_value()) {
+            throw std::logic_error("v7 input check without transaction or v7 signature digests");
         }
         const v7::Precomputed& precomputed = *txdata->v7Precomputed.value();
         uint32_t code;
         if (kind == Kind::Pq) {
             code = precomputed.verify_pq_input(nIn);
         } else {
-            const CTxIn& txin = ptxTo->vin[nIn];
+            const CTxIn& txin = ptxTo->vin.at(nIn);
             auto slice = [](const CScript& script) -> rust::Slice<const uint8_t> {
                 return {script.empty() ? nullptr : &script[0], script.size()};
             };
@@ -3305,12 +3323,21 @@ bool CScriptCheck::operator()() {
         error = code < SCRIPT_ERR_ERROR_COUNT ? ScriptError(code) : SCRIPT_ERR_UNKNOWN_ERROR;
         return code == SCRIPT_ERR_OK;
     } catch (const std::exception& e) {
-        LogPrintf("ERROR: %s: %s input %u of %s could not be verified: %s\n", __func__,
-            kind == Kind::Pq ? "PQ" : "legacy", nIn, ptxTo->GetHash().ToString(), e.what());
-        error = SCRIPT_ERR_UNKNOWN_ERROR;
-        localFailure = true;
-        if (localFailureFlag) {
-            *localFailureFlag = true;
+        recordLocalFailure();
+        try {
+            LogPrintf("ERROR: %s: %s input %u of %s could not be verified: %s\n", __func__,
+                kind == Kind::Pq ? "PQ" : "legacy", nIn,
+                ptxTo ? ptxTo->GetHash().ToString() : "<null>", e.what());
+        } catch (...) {
+        }
+        return false;
+    } catch (...) {
+        recordLocalFailure();
+        try {
+            LogPrintf("ERROR: %s: %s input %u of %s could not be verified: unknown exception\n", __func__,
+                kind == Kind::Pq ? "PQ" : "legacy", nIn,
+                ptxTo ? ptxTo->GetHash().ToString() : "<null>");
+        } catch (...) {
         }
         return false;
     }
@@ -3565,9 +3592,6 @@ bool ContextualCheckInputs(
             return false;
         }
 
-        if (pvChecks)
-            pvChecks->reserve(tx.vin.size());
-
         // The first loop above does all the inexpensive checks.
         // Only if ALL inputs pass do we perform expensive ECDSA signature checks.
         // Helps prevent CPU exhaustion attacks.
@@ -3580,6 +3604,8 @@ bool ContextualCheckInputs(
             return CheckV7Inputs(tx, state, inputs, txdata, pvChecks);
         }
         if (fScriptChecks) {
+            if (pvChecks)
+                pvChecks->reserve(tx.vin.size());
             for (unsigned int i = 0; i < tx.vin.size(); i++) {
                 const COutPoint &prevout = tx.vin[i].prevout;
                 const CCoins* coins = inputs.AccessCoins(prevout.hash);
@@ -4435,7 +4461,7 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
         const CTransaction &tx = block.vtx[i];
         const uint256 hash = tx.GetHash();
 
-        nInputs += tx.vin.size();
+        nInputs += tx.vin.size() + (tx.IsV7() ? tx.GetV7().GetShape().pq_inputs.size() : 0);
         nSigOps += GetLegacySigOpCount(tx);
         if (nSigOps > MAX_BLOCK_SIGOPS)
             return state.DoS(100, error("%s: too many sigops", __func__),
