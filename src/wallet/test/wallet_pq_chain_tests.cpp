@@ -607,7 +607,7 @@ BOOST_AUTO_TEST_CASE(reload_persists_pq_coins_and_spends)
         coin1 = COutPoint(CTransaction(pay1).GetHash(), 1);
         Scan(*wallet, chainActive.Height());
 
-        const auto spend0 = V7(std::nullopt, {{coin0, 70000}}, {{70000, ForeignCommitment(9)}});
+        const auto spend0 = V7(std::nullopt, {{coin0, 70000, 0}}, {{70000, ForeignCommitment(9)}}, wallet.get());
         spendHash = CTransaction(spend0).GetHash();
         Mine({spend0});
         Scan(*wallet, chainActive.Height());
