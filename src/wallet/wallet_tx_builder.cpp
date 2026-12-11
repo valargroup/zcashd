@@ -546,7 +546,7 @@ WalletTxBuilder::GetChangeAddress(
                     }
                     break;
                 case ReceiverType::PQ:
-                    // The wallet sends no PQ change yet (im-wallet-4).
+                    // PQ change is handled by the spendable.HasPqInputs() early return above.
                     break;
             }
         }
@@ -1047,6 +1047,7 @@ WalletTxBuilder::IterateLimit(
         bool allowOrchard,
         uint32_t consensusBranchId) const
 {
+    SpendableInputs spendablePool = spendable;
     SpendableInputs spendableMut;
 
     auto previousFee = MINIMUM_FEE;
@@ -1060,7 +1061,7 @@ WalletTxBuilder::IterateLimit(
 
     do {
         // NB: This makes a fresh copy so that we start from the full set of notes when we re-limit.
-        spendableMut = spendable;
+        spendableMut = spendablePool;
 
         targetAmount = sendAmount + updatedFee;
 
@@ -1075,10 +1076,20 @@ WalletTxBuilder::IterateLimit(
                     allowOrchard);
         changeAmount = spendableMut.Total() - targetAmount;
         if (foundSufficientFunds) {
+            if (spendableMut.HasPqInputs()) {
+                // Once notes could not cover the required amount and PQ coins were selected,
+                // keep notes excluded so a lower PQ fee cannot oscillate back to notes.
+                spendablePool.sproutNoteEntries.clear();
+                spendablePool.saplingNoteEntries.clear();
+                spendablePool.orchardNoteMetadata.clear();
+            }
             // Don’t want to generate a change address if we don’t need one (because it could be
             // fresh) and once we generate it, hold onto it. But we still don’t have a guarantee
             // that we won’t end up discarding it.
-            if (changeAmount > 0 && !changeAddr.has_value()) {
+            // PQ change (`spent_key_change`) is deterministic and allocates no fresh key, so
+            // refresh it whenever PQ inputs are selected (handling legacy/Sapling -> PQ
+            // transitions and lower-index PQ coins pulled in on later iterations).
+            if (changeAmount > 0 && (!changeAddr.has_value() || spendableMut.HasPqInputs())) {
                 auto maybeChangeAddr = GetChangeAddress(
                         wallet,
                         selector,
@@ -1168,6 +1179,8 @@ WalletTxBuilder::IterateLimit(
         if (!changeRes.has_value()) {
             return tl::make_unexpected(changeRes.error());
         }
+    } else {
+        changeAddr = std::nullopt;
     }
 
     return std::make_tuple(spendableMut, updatedFee, changeAddr);
@@ -1775,21 +1788,24 @@ TransactionBuilderResult TransactionEffects::BuildV7(
             "or pay an Orchard receiver yet.");
     }
 
-    // The PQ signing keys come from the mnemonic seed, which a locked wallet does not hold.
+    // Signing any input requires access to spending keys (or the mnemonic seed for PQ keys),
+    // which a locked wallet does not hold.
     std::optional<MnemonicSeed> seed;
-    if (spendable.HasPqInputs()) {
+    if (!spendable.utxos.empty() || spendable.HasPqInputs() || !spendable.saplingNoteEntries.empty()) {
         LOCK(wallet.cs_wallet);
         if (wallet.IsLocked()) {
             return TransactionBuilderResult(
                 "Error: Please enter the wallet passphrase with walletpassphrase first.");
         }
-        seed = wallet.GetMnemonicSeed();
-        if (!seed.has_value()) {
-            return TransactionBuilderResult("The wallet has no mnemonic seed to derive its PQ keys from.");
-        }
-        auto budget = wallet.CheckPqSignatureBudget(spendable.pqCoins);
-        if (budget.has_value()) {
-            return TransactionBuilderResult(budget.value());
+        if (spendable.HasPqInputs()) {
+            seed = wallet.GetMnemonicSeed();
+            if (!seed.has_value()) {
+                return TransactionBuilderResult("The wallet has no mnemonic seed to derive its PQ keys from.");
+            }
+            auto budget = wallet.CheckPqSignatureBudget(spendable.pqCoins);
+            if (budget.has_value()) {
+                return TransactionBuilderResult(budget.value());
+            }
         }
     }
 
@@ -1812,11 +1828,19 @@ TransactionBuilderResult TransactionEffects::BuildV7(
         }
     }
 
+    uint32_t expiryHeight;
+    try {
+        expiryHeight = CreateNewContextualCMutableTransaction(consensus, nextBlockHeight, false).nExpiryHeight;
+    } catch (const std::runtime_error& e) {
+        return TransactionBuilderResult(e.what());
+    }
+
     try {
         auto anchorBytes = saplingAnchor.GetRawBytes();
         auto builder = wallet_v7::new_builder(
                 *params.RustNetwork(),
                 nextBlockHeight,
+                expiryHeight,
                 sapling ? rust::Slice<const uint8_t>(anchorBytes.data(), anchorBytes.size())
                         : rust::Slice<const uint8_t>(),
                 rust::Slice<const uint8_t>());
@@ -1997,6 +2021,12 @@ void TransactionEffects::LockSpendable(CWallet& wallet) const
         if (note.IsIronwood() && (wallet.IsIronwoodNoteLocked(note.GetOutPoint()) ||
                                  wallet.IsOrchardSpent(note.GetOutPoint(), std::nullopt, true))) {
             throw std::runtime_error("An Ironwood note selected for this payout is already spent or reserved.");
+        }
+    }
+    for (const auto& coin : spendable.pqCoins) {
+        if (wallet.IsLockedCoin(coin.outpoint.hash, coin.outpoint.n) ||
+            wallet.IsSpent(coin.outpoint.hash, coin.outpoint.n, std::nullopt)) {
+            throw std::runtime_error("A PQ coin selected for this transaction is already spent or reserved.");
         }
     }
     for (const auto& note : spendable.orchardNoteMetadata) {

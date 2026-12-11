@@ -5077,7 +5077,6 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
 
     std::set<PaymentAddress> recipientAddrs;
     std::vector<Payment> recipients;
-    bool hasTransparentRecipient = false;
     CAmount nTotalOut = 0;
     size_t nOrchardOutputs = 0;
     for (const UniValue& o : outputs.getValues()) {
@@ -5110,19 +5109,33 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, amount must be positive");
         }
 
-        hasTransparentRecipient = hasTransparentRecipient || examine(addr.value(), match {
+        recipients.push_back(Payment(addr.value(), nAmount, memo));
+        nTotalOut += nAmount;
+    }
+    if (recipients.empty()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "No recipients");
+    }
+
+    const bool ironwoodSweep =
+        IsIronwoodSweepPayment(*pwalletMain, recipients) &&
+        chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU6_3);
+    const bool nu8Active =
+        chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU8);
+    bool hasTransparentRecipient = false;
+    for (const auto& recipient : recipients) {
+        hasTransparentRecipient = hasTransparentRecipient || examine(recipient.GetAddress(), match {
             [](const CKeyID &) { return true; },
             [](const CScriptID &) { return true; },
             [&](const UnifiedAddress &ua) {
                 auto preferredRecipient =
                     ua.GetPreferredRecipientAddress(chainparams.GetConsensus(), nextBlockHeight);
-                // From NU8 the wallet pays a Bonsai PQ receiver unless an Orchard receiver
-                // comes first. A PQ receiver is transparent (ZIP 316), so a send to one never
-                // selects coinbase coins.
+                // From NU8 the wallet pays a Bonsai PQ receiver unless Ironwood actually
+                // handles an Orchard receiver first. A PQ receiver is transparent (ZIP 316),
+                // so a send to one never selects coinbase coins.
                 auto pq = ua.GetPqReceiver();
-                if (pq.has_value() && pq->scheme == PQ_SCHEME_BONSAI
-                    && chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU8)
-                    && !(preferredRecipient.has_value()
+                if (pq.has_value() && pq->scheme == PQ_SCHEME_BONSAI && nu8Active
+                    && !(ironwoodSweep
+                         && preferredRecipient.has_value()
                          && std::holds_alternative<libzcash::OrchardRawAddress>(preferredRecipient.value()))) {
                     return true;
                 }
@@ -5135,12 +5148,6 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
             },
             [](const auto &) { return false; }
         });
-
-        recipients.push_back(Payment(addr.value(), nAmount, memo));
-        nTotalOut += nAmount;
-    }
-    if (recipients.empty()) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "No recipients");
     }
 
     // Check that the from address is valid.
@@ -5174,9 +5181,7 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
         [](const CScriptID&) { return true; },
         [](const auto&) { return false; },
     });
-    if (params.size() < 5 && fEnableLegacyPrivacyStrategy && transparentSender &&
-        IsIronwoodSweepPayment(*pwalletMain, recipients) &&
-        chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU6_3)) {
+    if (params.size() < 5 && fEnableLegacyPrivacyStrategy && transparentSender && ironwoodSweep) {
         strategy = TransactionStrategy(PrivacyPolicy::AllowFullyTransparent);
     }
 
@@ -5982,11 +5987,21 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
         if (!allInputs.sproutNoteEntries.empty() || !allInputs.saplingNoteEntries.empty()) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot merge notes together with PQ coins.");
         }
+        auto pqReceiverAccount = [&](const libzcash::UnifiedAddress& ua)
+            -> std::optional<libzcash::AccountId> {
+            auto pq = ua.GetPqReceiver();
+            if (!pq.has_value()) {
+                return std::nullopt;
+            }
+            auto meta = pwalletMain->GetUFVKMetadataForReceiver(pq.value());
+            if (!meta.has_value()) {
+                return std::nullopt;
+            }
+            return pwalletMain->GetUnifiedAccountId(meta->GetUFVKId());
+        };
         std::optional<libzcash::AccountId> account;
         for (const auto& ua : pqSources) {
-            auto selector = pwalletMain->ZTXOSelectorForAddress(
-                    ua, true, TransparentCoinbasePolicy::Allow, UnifiedAccountSpendingPolicy::AnyAddresses);
-            auto sourceAccount = selector.has_value() ? pwalletMain->FindAccountForSelector(selector.value()) : std::nullopt;
+            auto sourceAccount = pqReceiverAccount(ua);
             if (!sourceAccount.has_value() || sourceAccount.value() == ZCASH_LEGACY_ACCOUNT
                 || (account.has_value() && account.value() != sourceAccount.value())) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "PQ addresses to merge must belong to one account of this wallet.");
@@ -5994,14 +6009,8 @@ UniValue z_mergetoaddress(const UniValue& params, bool fHelp)
             account = sourceAccount;
         }
         const auto* destUa = std::get_if<libzcash::UnifiedAddress>(&destaddress.value());
-        std::optional<libzcash::AccountId> destAccount;
-        if (destUa != nullptr && destUa->GetPqReceiver().has_value()) {
-            auto destSelector = pwalletMain->ZTXOSelectorForAddress(
-                    *destUa, true, TransparentCoinbasePolicy::Allow, UnifiedAccountSpendingPolicy::AnyAddresses);
-            if (destSelector.has_value()) {
-                destAccount = pwalletMain->FindAccountForSelector(destSelector.value());
-            }
-        }
+        std::optional<libzcash::AccountId> destAccount =
+            destUa != nullptr ? pqReceiverAccount(*destUa) : std::nullopt;
         if (destAccount != account) {
             throw JSONRPCError(
                     RPC_INVALID_PARAMETER,

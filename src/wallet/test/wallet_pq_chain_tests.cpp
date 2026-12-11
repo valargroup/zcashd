@@ -18,8 +18,8 @@
 
 // Lane im-wallet-3: the wallet follows PQ coins across a rescan and a reorg of a regtest
 // chain mined across the NU8 height (ZIP 333 "Window", wd-21; case-204, case-205,
-// case-167). Legacy inputs spend P2SH(OP_TRUE) coins, and PQ inputs carry an unsigned
-// OP_TRUE scriptSig, which nothing verifies before lane scripts-1 (ci-5).
+// case-167). Funding transactions spend P2SH(OP_TRUE) legacy coins, and PQ spends are
+// signed with the wallet's real PQ key via `wallet_v7::new_builder`.
 
 #ifdef ENABLE_MINING
 
@@ -68,32 +68,22 @@ struct Spent {
 };
 
 /**
- * A v7 transaction with no fee that spends `legacyInput` (a P2SH(OP_TRUE) coin) and
- * `pqInputs`, pays `pqOutputs`, and returns the rest to P2SH(OP_TRUE) as legacy output 0.
+ * A v7 funding transaction with no fee that spends `legacyInput` (a P2SH(OP_TRUE) coin),
+ * pays `pqOutputs`, and returns the rest to P2SH(OP_TRUE) as legacy output 0.
  */
 CMutableTransaction V7(
-    const std::optional<Spent>& legacyInput,
-    const std::vector<Spent>& pqInputs,
+    const Spent& legacyInput,
     const std::vector<std::pair<CAmount, uint256>>& pqOutputs)
 {
     const auto legacySig = ToBytes(CScript() << ToByteVector(OpTrue()));
-    const auto pqSig = ToBytes(OpTrue());
     const auto p2sh = ToBytes(P2shOpTrue());
 
     auto builder = v7_test::new_builder();
     builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
-    CAmount change = 0;
-    if (legacyInput.has_value()) {
-        builder->add_legacy_input(
-            RawBytes(legacyInput->prevout.hash), legacyInput->prevout.n,
-            {legacySig.data(), legacySig.size()}, SEQUENCE_FINAL, legacyInput->value);
-        change += legacyInput->value;
-    }
-    for (const auto& in : pqInputs) {
-        builder->add_pq_input(
-            RawBytes(in.prevout.hash), in.prevout.n, {pqSig.data(), pqSig.size()}, SEQUENCE_FINAL, in.value);
-        change += in.value;
-    }
+    CAmount change = legacyInput.value;
+    builder->add_legacy_input(
+        RawBytes(legacyInput.prevout.hash), legacyInput.prevout.n,
+        {legacySig.data(), legacySig.size()}, SEQUENCE_FINAL, legacyInput.value);
     for (const auto& [value, commitment] : pqOutputs) {
         change -= value;
     }
@@ -106,6 +96,60 @@ CMutableTransaction V7(
     }
 
     const auto bytes = builder->build();
+    CDataStream ss(
+        reinterpret_cast<const char*>(bytes.data()),
+        reinterpret_cast<const char*>(bytes.data() + bytes.size()),
+        SER_NETWORK, PROTOCOL_VERSION);
+    CMutableTransaction mtx;
+    ss >> mtx;
+    BOOST_REQUIRE(mtx.v7Data.has_value());
+    return mtx;
+}
+
+/**
+ * A v7 transaction with fee 0 that spends `pqInput` (committed to `commitment`) using
+ * `wallet`'s real ZIP 333 key (`account`, `index`, Regular mode) and pays `toCommitment`.
+ */
+CMutableTransaction SignedPqSpend(
+    const CWallet& wallet,
+    const Spent& pqInput,
+    uint32_t account,
+    uint32_t index,
+    const uint256& commitment,
+    const uint256& toCommitment)
+{
+    std::optional<MnemonicSeed> seed;
+    {
+        LOCK(wallet.cs_wallet);
+        seed = wallet.GetMnemonicSeed();
+    }
+    BOOST_REQUIRE(seed.has_value());
+    const auto rawSeed = seed->RawSeed();
+    const uint32_t nextHeight = static_cast<uint32_t>(chainActive.Height() + 1);
+    const uint32_t expiryHeight =
+        CreateNewContextualCMutableTransaction(Params().GetConsensus(), nextHeight, false).nExpiryHeight;
+    auto builder = wallet_v7::new_builder(
+        *Params().RustNetwork(),
+        nextHeight,
+        expiryHeight,
+        rust::Slice<const uint8_t>(),
+        rust::Slice<const uint8_t>());
+    builder->add_pq_input(
+        Params().NetworkIDString(),
+        rust::Slice<const uint8_t>(rawSeed.data(), rawSeed.size()),
+        account,
+        index,
+        static_cast<uint8_t>(PqKeyMode::Regular),
+        pqInput.prevout.hash.GetRawBytes(),
+        pqInput.prevout.n,
+        pqInput.value,
+        PQ_SCHEME_BONSAI,
+        commitment.GetRawBytes());
+    builder->add_pq_output(
+        PQ_SCHEME_BONSAI,
+        toCommitment.GetRawBytes(),
+        pqInput.value);
+    const auto bytes = wallet_v7::build(std::move(builder), 0, rust::Slice<const uint8_t>());
     CDataStream ss(
         reinterpret_cast<const char*>(bytes.data()),
         reinterpret_cast<const char*>(bytes.data() + bytes.size()),
@@ -261,15 +305,15 @@ BOOST_AUTO_TEST_CASE(rescan_extends_window)
     // A second holder of the seed, which watches at the ZIP's depth of 100, pays index 1.
     const uint256 c1 = DeriveCommitment(original, 1);
 
-    const auto pay0 = V7(FundCoin(0), {}, {{70000, c0}});
+    const auto pay0 = V7(FundCoin(0), {{70000, c0}});
     Mine({pay0});
     const int paidHeight = chainActive.Height();
     MineTo(paidHeight + 99);
-    const auto pay1 = V7(FundCoin(1), {}, {{30000, c1}});
+    const auto pay1 = V7(FundCoin(1), {{30000, c1}});
     Mine({pay1});
     const COutPoint coin0(CTransaction(pay0).GetHash(), 1);
     const COutPoint coin1(CTransaction(pay1).GetHash(), 1);
-    const auto spend0 = V7(std::nullopt, {{coin0, 70000}}, {{70000, ForeignCommitment(5)}});
+    const auto spend0 = SignedPqSpend(original, {coin0, 70000}, 0, 0, c0, ForeignCommitment(5));
     Mine({spend0});
     Mine({});
 
@@ -304,14 +348,14 @@ BOOST_AUTO_TEST_CASE(reorg_restores_coin)
     CWallet& wallet = NewWallet();
     const uint256 c0 = IssuePq(wallet, 0);
 
-    const auto pay = V7(FundCoin(0), {}, {{70000, c0}});
+    const auto pay = V7(FundCoin(0), {{70000, c0}});
     Mine({pay});
     const COutPoint kept(CTransaction(pay).GetHash(), 1);
     Scan(wallet, chainActive.Height());
     BOOST_REQUIRE_EQUAL(PqCoins(wallet).size(), 1);
 
-    const auto payAgain = V7(FundCoin(1), {}, {{30000, c0}});
-    const auto spend = V7(std::nullopt, {{kept, 70000}}, {{70000, ForeignCommitment(6)}});
+    const auto payAgain = V7(FundCoin(1), {{30000, c0}});
+    const auto spend = SignedPqSpend(wallet, {kept, 70000}, 0, 0, c0, ForeignCommitment(6));
     Mine({payAgain, spend});
     const COutPoint dropped(CTransaction(payAgain).GetHash(), 1);
     Scan(wallet, chainActive.Height());
@@ -378,12 +422,12 @@ BOOST_AUTO_TEST_CASE(unlock_rescans_for_new_keys)
     BOOST_REQUIRE(wallet.EncryptWallet(passphrase));
     BOOST_REQUIRE(wallet.IsLocked());
 
-    const auto pay0 = V7(FundCoin(0), {}, {{70000, c0}});
+    const auto pay0 = V7(FundCoin(0), {{70000, c0}});
     Mine({pay0});
     const int paidHeight = chainActive.Height();
     Scan(wallet, paidHeight);
     MineTo(paidHeight + 99);
-    const auto pay1 = V7(FundCoin(1), {}, {{30000, c1}});
+    const auto pay1 = V7(FundCoin(1), {{30000, c1}});
     Mine({pay1});
     const COutPoint coin1(CTransaction(pay1).GetHash(), 1);
     {

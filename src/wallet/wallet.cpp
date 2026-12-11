@@ -1026,11 +1026,22 @@ bool CWallet::RecordPqSignatures(const CTransaction& tx)
     // never forgets a published signature (ZIP 274 "Signing", wd-13). Closing the
     // database checkpoints its log.
     if (fFileBacked) {
-        bool written = true;
+        bool written = false;
         {
             CWalletDB walletdb(strWalletFile, "r+", true);
-            for (const auto& [origin, count] : counts) {
-                written = written && walletdb.WritePqSigCount(origin, PqSigCount(count));
+            if (walletdb.TxnBegin()) {
+                written = true;
+                for (const auto& [origin, count] : counts) {
+                    if (!walletdb.WritePqSigCount(origin, PqSigCount(count))) {
+                        written = false;
+                        break;
+                    }
+                }
+                if (written) {
+                    written = walletdb.TxnCommit();
+                } else {
+                    walletdb.TxnAbort();
+                }
             }
         }
         if (!written) {
@@ -2670,7 +2681,11 @@ std::optional<ZTXOSelector> CWallet::ZTXOSelectorForAddress(
                             case UnifiedAccountSpendingPolicy::ShieldedOnly:
                                 receiverTypes.erase(ReceiverType::P2SH);
                                 receiverTypes.erase(ReceiverType::P2PKH);
-                                [[fallthrough]];
+                                receiverTypes.erase(ReceiverType::PQ);
+                                if (!receiverTypes.empty()) {
+                                    pattern = AccountZTXOPattern(accountId.value(), receiverTypes);
+                                }
+                                break;
                             case UnifiedAccountSpendingPolicy::AnyAddresses:
                                 pattern = AccountZTXOPattern(accountId.value(), receiverTypes);
                                 break;
@@ -6833,12 +6848,24 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, std::optional<std::reference_
             AddToWallet(wtxNew, pwalletdb);
 
             // Notify that old coins are spent
-            set<CWalletTx*> setCoins;
+            std::set<uint256> notifiedParents;
             for (const CTxIn& txin : wtxNew.vin)
             {
                 CWalletTx &coin = mapWallet[txin.prevout.hash];
                 coin.BindWallet(this);
                 NotifyTransactionChanged(this, coin.GetHash(), CT_UPDATED);
+                notifiedParents.insert(txin.prevout.hash);
+            }
+            for (const COutPoint& prevout : wtxNew.GetPqPrevouts())
+            {
+                if (!notifiedParents.insert(prevout.hash).second) {
+                    continue;
+                }
+                auto it = mapWallet.find(prevout.hash);
+                if (it != mapWallet.end()) {
+                    it->second.BindWallet(this);
+                    NotifyTransactionChanged(this, it->second.GetHash(), CT_UPDATED);
+                }
             }
 
             if (fFileBacked)
@@ -8939,14 +8966,17 @@ bool SpendableInputs::LimitToAmount(
             std::sort(pqCoins.begin(), pqCoins.end(), [](const PqCoin& i, const PqCoin& j) {
                 return i.value > j.value;
             });
+            // Once at least one PQ coin is selected, change will be PQ and sub-dust
+            // change goes to the fee (wd-12), so stop as soon as totalSelected >= amountRequired.
             auto pqIt = pqCoins.begin();
-            while (pqIt != pqCoins.end() && !haveSufficientFunds()) {
+            while (pqIt != pqCoins.end() &&
+                   !(pqIt != pqCoins.begin() ? totalSelected >= amountRequired : haveSufficientFunds())) {
                 totalSelected += pqIt->value;
                 ++pqIt;
             }
             pqCoins.erase(pqIt, pqCoins.end());
             limited = true;
-            return haveSufficientFunds();
+            return !pqCoins.empty() ? totalSelected >= amountRequired : haveSufficientFunds();
         }
     }
 

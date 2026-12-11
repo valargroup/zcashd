@@ -776,16 +776,17 @@ pub(crate) mod ffi {
         #[cxx_name = "Builder"]
         type V7Builder;
 
-        /// Starts a v7 transaction for the block at `target_height`. An empty anchor
-        /// leaves out that pool.
+        /// Starts a v7 transaction for the block at `target_height` with `expiry_height`.
+        /// An empty anchor leaves out that pool.
         #[cxx_name = "new_builder"]
         fn new_v7_wallet_builder(
             network: &Network,
             target_height: u32,
+            expiry_height: u32,
             sapling_anchor: &[u8],
             ironwood_anchor: &[u8],
         ) -> Result<Box<V7Builder>>;
-        /// The ZIP 317 size of an input that spends a single-key coin under `scheme`.
+        /// The single-key `scriptSig` length in bytes for `scheme` (7,858 bytes for Bonsai).
         fn pq_single_key_script_size(scheme: u8) -> Result<u64>;
         fn add_legacy_input(
             self: &mut V7Builder,
@@ -795,6 +796,7 @@ pub(crate) mod ffi {
             value: u64,
             script_pubkey: &[u8],
         ) -> Result<()>;
+        #[allow(clippy::too_many_arguments)]
         fn add_pq_input(
             self: &mut V7Builder,
             network: &str,

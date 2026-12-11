@@ -19,6 +19,7 @@
 #include "wallet/wallet_tx_builder.h"
 
 #include <deque>
+#include <limits>
 
 namespace {
 
@@ -93,7 +94,8 @@ int Build(
     if (req.network != Params().NetworkIDString() || req.network != "regtest") {
         throw MalformedRequest("version 1 builds on Regtest only, with Regtest selected");
     }
-    if (req.nextHeight < 2 || req.nextHeight > MAX_NEXT_HEIGHT || req.nu8Height < 1) {
+    if (req.nextHeight < 2 || req.nextHeight > MAX_NEXT_HEIGHT || req.nu8Height < 1 ||
+        req.nu8Height > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
         throw MalformedRequest("heights out of range");
     }
     if (req.accounts.size() > MAX_ACCOUNTS || req.legacyCoins.size() > MAX_COINS ||
@@ -111,7 +113,7 @@ int Build(
         throw MalformedRequest("unknown privacy policy");
     }
 
-    ScopedUpgrades upgrades(req.nu8Height);
+    ScopedUpgrades upgrades(static_cast<int>(req.nu8Height));
     const auto& params = Params();
     SyntheticChain synthetic(req.nextHeight - 1);
     const CChain& chain = synthetic.chain;
@@ -201,6 +203,9 @@ int Build(
         if (c.account >= req.accounts.size() || c.index >= req.accounts[c.account].pqKeys) {
             throw MalformedRequest("a PQ coin of an unknown key");
         }
+        if (req.fromAccount < 0 || c.account != static_cast<uint32_t>(req.fromAccount)) {
+            continue;
+        }
         int depth = c.height == 0 ? 0 : req.nextHeight - c.height;
         spendable.pqCoins.push_back(PqCoin{
             nullptr, COutPoint(c.txid, c.n), c.value, c.scheme, c.commitment,
@@ -246,6 +251,10 @@ int BuildWalletTransactionForFuzz(
     txOut.clear();
     anchorsOut.clear();
     errorOut.clear();
+    if (request == nullptr) {
+        errorOut = "null request";
+        return WALLET_BUILD_MALFORMED;
+    }
     WalletBuildRequest req;
     try {
         CDataStream ss(
