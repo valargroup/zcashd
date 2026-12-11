@@ -196,10 +196,10 @@ ResolvePayment(
                 if (strategy.AllowRevealedRecipients()) {
                     if (ua.GetP2SHReceiver().has_value()) {
                         return {{
-                            ua, ua.GetP2SHReceiver().value(), payment.GetAmount(), std::nullopt, false}};
+                            ua, ua.GetP2SHReceiver().value(), payment.GetAmount(), payment.GetMemo(), false}};
                     } else if (ua.GetP2PKHReceiver().has_value()) {
                         return {{
-                            ua, ua.GetP2PKHReceiver().value(), payment.GetAmount(), std::nullopt, false}};
+                            ua, ua.GetP2PKHReceiver().value(), payment.GetAmount(), payment.GetMemo(), false}};
                     } else {
                         // This should only occur when we have
                         // • an Orchard-only UA,

@@ -1182,3 +1182,64 @@ TEST(WalletZip219, IterateLimitChangeSwitchFeeIncrease)
         EXPECT_TRUE(res->GetPayments().HasTransparentRecipient());
     }
 }
+
+// Falling back from a UA without a usable shielded receiver (e.g. NU8 default {P2PKH, Orchard}
+// when Orchard sending is not enabled) to its transparent receiver must preserve the caller's
+// memo so ApproveAndBuild rejects it rather than silently dropping the memo.
+TEST(WalletZip219, UaTransparentFallbackPreservesAndRejectsMemo)
+{
+    ScopedNu8Regtest nu8Guard(1);
+    ScopedGlobalWallet globalWallet;
+    LOCK2(cs_main, pwalletMain->cs_wallet);
+
+    auto [ufvk, account] = pwalletMain->GenerateNewUnifiedSpendingKey();
+    auto selector = pwalletMain->ZTXOSelectorForAccount(
+        account, true, TransparentCoinbasePolicy::Allow).value();
+    auto taddr = pwalletMain->GenerateNewKey(true).GetID();
+
+    auto [otherUfvk, otherAccount] = pwalletMain->GenerateNewUnifiedSpendingKey();
+    auto uaRecipient = std::get<std::pair<UnifiedAddress, diversifier_index_t>>(
+        ZcashdUnifiedFullViewingKey::FromUnifiedFullViewingKey(Params(), otherUfvk)
+            .FindAddress(diversifier_index_t{0},
+                {ReceiverType::P2PKH, ReceiverType::Orchard})).first;
+
+    CMutableTransaction mtx =
+        CreateNewContextualCMutableTransaction(Params().GetConsensus(), 1, false);
+    mtx.vout.push_back(CTxOut(COIN, GetScriptForDestination(taddr)));
+    CWalletTx wtx(pwalletMain, mtx);
+    pwalletMain->LoadWalletTx(wtx);
+
+    CBlock block;
+    block.vtx.push_back(wtx);
+    block.hashMerkleRoot = BlockMerkleRoot(block);
+    ScopedFakeTip tip(block);
+    ASSERT_EQ(chainActive.Height(), 0);
+
+    SpendableInputs transparentOnly;
+    transparentOnly.utxos.emplace_back(&wtx, 0, taddr, 100, true);
+    auto memo = Memo::FromBytes({0x68, 0x69});
+    std::vector<Payment> toUaWithMemo{Payment(uaRecipient, COIN / 2, memo)};
+    WalletTxBuilder builder(Params(), minRelayTxFee);
+    auto prepared = builder.PrepareTransaction(
+        *pwalletMain,
+        selector,
+        transparentOnly,
+        toUaWithMemo,
+        chainActive,
+        TransactionStrategy(PrivacyPolicy::AllowFullyTransparent),
+        std::nullopt,
+        1);
+    ASSERT_TRUE(prepared.has_value());
+    ASSERT_FALSE(prepared->GetPayments().GetResolvedPayments().empty());
+    const auto& resolved = prepared->GetPayments().GetResolvedPayments().front();
+    EXPECT_TRUE(std::holds_alternative<CKeyID>(resolved.address));
+    EXPECT_EQ(resolved.memo, memo);
+
+    auto built = prepared->ApproveAndBuild(
+        Params(),
+        *pwalletMain,
+        chainActive,
+        TransactionStrategy(PrivacyPolicy::AllowFullyTransparent));
+    EXPECT_FALSE(built.IsTx());
+    EXPECT_EQ(built.GetError(), "Memos cannot be sent to transparent addresses.");
+}
