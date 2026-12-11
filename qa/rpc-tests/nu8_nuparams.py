@@ -23,9 +23,11 @@ from contextlib import ExitStack
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
-from wallet_ironwood_payouts import free_ports, node_process, ready, rpc
+from wallet_ironwood_payouts import RpcError, free_ports, node_process, ready, rpc
 
+TESTDUMMY = "74736554"
 NU7 = "77190ad9"
 NU8 = "42e13092"
 MAX_HEIGHT = 2**31 - 1
@@ -49,13 +51,19 @@ REFUSED = [
     # NU8 below NU7 (Zakura: OutOfOrderUpgrades).
     ([(NU7, 20), (NU8, 10)], "Network upgrade NU8 activates at height 10, before NU7 at height 20"),
     # Height 0 belongs to the genesis block (Zakura: InvalidHeightZero).
-    ([(NU8, 0)], "Invalid nActivationHeight (0)"),
+    ([(NU8, 0)], "Invalid nActivationHeight (0) for 42e13092: height 0 belongs to the genesis block"),
+    # Negative heights (including -1 / NO_ACTIVATION_HEIGHT and backfill targets).
+    ([(NU8, -1)], "Invalid nActivationHeight (-1) for 42e13092: activation height must be positive"),
+    ([(NU7, -1), (NU8, 10)], "Invalid nActivationHeight (-1) for 77190ad9: activation height must be positive"),
+    ([(NU8, -2)], "Invalid nActivationHeight (-2) for 42e13092: activation height must be positive"),
+    # UPGRADE_TESTDUMMY must also reject height 0 and negative heights.
+    ([(TESTDUMMY, 0)], "Invalid nActivationHeight (0) for 74736554: height 0 belongs to the genesis block"),
+    ([(TESTDUMMY, -5)], "Invalid nActivationHeight (-5) for 74736554: activation height must be positive"),
 ]
 
 
 def start(binary, root, name, nuparams):
-    """Starts zcashd with `nuparams` and returns (stack, proc, call), or the log text if it
-    exits during startup."""
+    """Prepares a regtest datadir, log path, command line, and RPC caller for `nuparams`."""
     datadir = root / name
     datadir.mkdir()
     (datadir / "zcash.conf").touch()
@@ -83,12 +91,29 @@ def check_accepted(binary, root, index, nuparams, nu7, nu8):
         proc.wait(timeout=120)
 
 
-def check_refused(binary, root, index, nuparams, message):
-    cmd, log, _ = start(binary, root, f"refused-{index}", nuparams)
-    with log.open("ab") as output:
-        proc = subprocess.run(cmd, stdout=output, stderr=subprocess.STDOUT, timeout=300)
-    text = log.read_text(errors="replace")
-    if proc.returncode == 0:
+def check_refused(binary, root, index, nuparams, message, timeout=180):
+    cmd, log, call = start(binary, root, f"refused-{index}", nuparams)
+    with ExitStack() as stack:
+        proc = stack.enter_context(node_process(cmd, log))
+        deadline = time.monotonic() + timeout
+        while proc.poll() is None:
+            try:
+                call("getblockcount")
+            except (OSError, RpcError):
+                pass
+            else:
+                try:
+                    call("stop")
+                    proc.wait(timeout=60)
+                except (OSError, RpcError, subprocess.TimeoutExpired):
+                    pass
+                raise AssertionError(f"{nuparams}: zcashd started, see {log}")
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{nuparams}: timed out waiting for zcashd to refuse config, see {log}")
+            time.sleep(0.1)
+        returncode = proc.returncode
+    text = log.read_text(encoding="utf-8", errors="replace")
+    if returncode == 0:
         raise AssertionError(f"{nuparams}: zcashd started, see {log}")
     if message not in text:
         raise AssertionError(f"{nuparams}: expected {message!r}, see {log}")

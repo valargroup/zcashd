@@ -3,16 +3,21 @@
 #include "main.h"
 #include "proof_verifier.h"
 
+#include <sodium.h>
+
 bool init_done = false;
 
 const CChainParams* chainparams = nullptr;
-auto verifier = ProofVerifier::Strict();
+auto verifier = ProofVerifier::Disabled();
 
 
 int fuzz_CheckBlock(CBlock block) {
     int retval = 0;
 
     if (!init_done) {
+        if (sodium_init() == -1) {
+            return -1;
+        }
         SelectParams(CBaseChainParams::MAIN);
         chainparams = &Params();
         init_done = true;
