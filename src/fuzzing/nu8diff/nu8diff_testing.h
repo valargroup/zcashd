@@ -5,6 +5,8 @@
 #ifndef ZCASH_FUZZING_NU8DIFF_NU8DIFF_TESTING_H
 #define ZCASH_FUZZING_NU8DIFF_NU8DIFF_TESTING_H
 
+#include <vector>
+
 namespace nu8diff {
 
 /**
@@ -14,6 +16,9 @@ namespace nu8diff {
  * `ECC_Start` asserts.
  */
 void SkipProcessStartForTesting();
+
+/** Swaps the latest serialized undo data. Returns false if the undo stack is empty. */
+bool SwapUndoForTesting(std::vector<unsigned char>& undo);
 
 } // namespace nu8diff
 

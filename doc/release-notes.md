@@ -101,7 +101,58 @@ Wallet changes from NU8:
   addresses by default.
 - `z_shieldcoinbase` and other sends to a Sapling-only address fail, because
   ZIP 219 forbids new Sapling deposits. Pools that shield coinbase to Sapling
-  must switch to Ironwood (using a Unified Address with an Orchard receiver).
+  must switch to Ironwood using a Unified Address with an Orchard receiver.
+- **PQ addresses (ZIP 333, ZIP 316 Revision 2).** `z_getaddressforaccount`
+  accepts the receiver type `"pq"`. It derives a post-quantum (PQ) transparent
+  key and returns a Revision 2 Unified Address that holds its PQ receiver, and
+  optionally an Orchard receiver. The optional fourth argument `pq_key_mode`
+  chooses `"regular"` (the default) or `"high-volume"` keys; an account's first
+  PQ address fixes the mode. The wallet issues a new PQ address only after a
+  payment to the previous one settles. `z_listunifiedreceivers` returns the PQ
+  receiver as a PQ lookup string, and `listaddresses` and `z_listaccounts` list
+  PQ addresses. `z_listaddresses` still lists no Unified Address.
+- **PQ balances.** The wallet detects payments to its PQ keys and watches the
+  ZIP 333 window of keys after the last settled payment. `z_getbalanceforaccount`
+  adds a `"pq"` pool, `z_gettotalbalance` adds `"pq"` once the wallet has
+  derived a PQ key, `z_listunspent` lists PQ coins with `"pool": "pq"`, and
+  `z_viewtransaction` and `gettransaction` (`"pqdetails"`) show PQ inputs and
+  outputs. The legacy RPCs (`getbalance`, `listunspent`) and the
+  `"transparent"`, `"private"` and `"total"` balances leave PQ coins out. A PQ
+  coinbase coin is spendable at depth 100.
+- **PQ sends (ZIP 248, ZIP 273, ZIP 274).** `z_sendmany` pays PQ addresses and
+  PQ lookup strings, and spends PQ coins from a PQ address; `z_mergetoaddress`
+  merges the PQ coins of one account into one of its PQ addresses. Ironwood
+  notes can pay PQ receivers, and a PQ coin that pays a Unified Address with PQ
+  and Orchard receivers pays the Orchard receiver in Ironwood. Change from a PQ
+  coinbase coin goes to the account's Ironwood address, and `z_shieldcoinbase`
+  shields PQ coinbase into Ironwood. The wallet builds a v7 transaction only
+  when a send has a PQ input or output. Every other send stays v5 or v6.
+  `wallet.dat` counts the signatures of each PQ key. The wallet refuses to sign
+  past the ZIP 274 limit (2^21 regular, 2^28 high-volume). The wallet refuses
+  a PQ payment below 57 zatoshis and adds PQ change below 57 zatoshis to the
+  fee. Zakura's mempool refuses transactions above 320,000 bytes or a fourth
+  chained unconfirmed transaction. The wallet applies both limits to all sends.
+- **A PQ wallet needs this release.** The first PQ key raises the wallet's
+  minimum version to this release, so older releases, including v6.20.1, refuse
+  to open the wallet (`DB_TOO_NEW`) instead of hiding its PQ funds. Back up
+  `wallet.dat` before creating a PQ address.
+- **400-zatoshi mempool floor.** The mempool now charges 400 zatoshis per ZIP
+  317 logical action, as Zakura does, for `-txunpaidactionlimit`, low-fee
+  eviction and block template selection, and caps the size-based minimum relay
+  fee at 800 zatoshis. The wallet still pays 1,000 zatoshis per action. A PQ
+  input counts 36 + 4 + 2 + CompactSize(L) + L bytes towards the action count
+  (7,903 for a Bonsai signature) and a PQ output 42 bytes.
+
+Mempool changes from NU8:
+
+- The mempool admits and relays v7 transactions with Zakura's policy: at most
+  320,000 bytes on every network, PQ input scripts of at most 166,912 bytes, PQ
+  dust below 57 zatoshis, and at most 3 connected unconfirmed transactions
+  (`-limitancestorcount` and `-limitdescendantcount` default to 3).
+- v5 and v6 inputs are checked with the flags that blocks use, as Zakura does.
+- The mempool no longer refuses transactions that expire within 3 blocks
+  (`tx-expiring-soon`); it drops a transaction when the tip reaches its expiry
+  height.
 
 RPC changes from NU8:
 
@@ -110,10 +161,16 @@ RPC changes from NU8:
 
 Known limits of this release, which a later release addresses:
 
-- The wallet cannot hold, receive or spend PQ funds, and it does not build v7
-  transactions. `signrawtransaction` refuses v7 transactions.
-- The mempool refuses v7 transactions as non-standard. The node still
-  validates them in blocks.
+- A v7 send spends no Sprout notes and no Orchard notes from before NU6.3, and
+  an Ironwood spend needs at least one confirmation. When PQ coins are selected
+  beside legacy coins or notes, a payment to a Unified Address with PQ and
+  Orchard receivers goes to the PQ receiver.
+- `signrawtransaction` refuses v7 transactions.
+- `z_importviewingkey` refuses every unified viewing key; its error now names
+  the key's ZIP 316 revision.
+- A wallet watches PQ keys only for accounts that have a PQ address. After a
+  restore from the seed, create a PQ address in the account's key mode before
+  rescanning.
 - `gettxout` returns null for every PQ output. `getaddressdeltas`,
   `getaddressmempool` and `getspentinfo` cover transparent outputs only. A
   node that indexed NU8 blocks under `-insightexplorer` with an older binary
@@ -205,11 +262,13 @@ does. This has costs for wallets and pruned nodes:
 Mempool around network upgrades
 -------------------------------
 
-As in Zakura, the mempool checks each transaction only for the next block after
-the tip, and drops transactions for the previous consensus branch once the next
-block activates a network upgrade (when the tip reaches the block before
-activation). From activation, it accepts transactions for the new upgrade. From
-NU7 it also refuses any transaction that exceeds a ZIP 218 per-block limit.
+The mempool checks each transaction for the next block only, as Zakura does,
+and keeps only transactions for the next block's consensus branch. It no
+longer refuses transactions near an activation with
+`tx-invalid-at-relay-height`, and a better header no longer purges it. Zakura
+never bans the sidecar peer, so the earlier margin is no longer needed. From
+NU7 the mempool also refuses any transaction that exceeds a ZIP 218 per-block
+limit.
 
 Mining
 ------
@@ -297,38 +356,35 @@ confirmation count when estimating the refill balance. On the sweep UA this
 RPC reports confirmed Ironwood funds from NU6.3. Historical Orchard remains
 visible in `z_getbalanceforaccount`. [Stock s-nomp refill](https://github.com/s-nomp/s-nomp/blob/e6498056547d77d684097fe3024eb47110177e30/libs/paymentProcessor.js#L294-L306)
 
-The stock fee covers zcashd's default policy for a refill of up to nine notes
-(10 logical actions). For a refill spending 24 Ironwood notes to one standard
-P2PKH output, the transaction has 25 logical actions. zcashd's default policy
-requires 25,000 zatoshis. To accept the stock fee locally, set
-`-txunpaidactionlimit` to at least 15 for this refill (the default is zero). The Zakura v1.9.0-rc2 peer requires 400 zatoshis per
-action, so the stock fee covers exactly 25 actions. At **25 notes**, the same
-refill needs **10,400 zatoshis** at the peer. Increasing zcashd's local limit
-cannot make the peer relay it. Keep stock refills within 24 notes, or adapt the
-pool software to split larger refills or reserve a fee that covers them.
+This node's mempool and the Zakura peer both require 400 zatoshis per logical
+action, so the stock fee covers 25 actions. A refill spending 24 Ironwood notes
+to one standard P2PKH output has 25 logical actions and needs no
+`-txunpaidactionlimit`. At **25 notes**, the same refill needs **10,400
+zatoshis**. Increasing zcashd's local limit cannot make the peer relay it. Keep
+stock refills within 24 notes, or adapt the pool software to split larger
+refills or reserve a fee that covers them.
 A successful wallet operation reports local submission. Use the Zakura peer's
 mempool to check relay and a mined block to confirm payment.
 
 Stock Miningcore requests eight confirmations, sets a fixed fee of 10,000
-zatoshis and batches up to 50 workers. Under zcashd's default relay policy
-that fee covers up to eight standard P2PKH workers and two padded Ironwood
-actions. With 50 such outputs and two Ironwood actions, the minimums are
-52,000 zatoshis at default zcashd and 20,800 at the Zakura v1.9.0-rc2 peer.
-Adapt Miningcore's fee calculation to the batch it submits. For example, 80
-standard outputs and two Ironwood actions need 82,000 zatoshis at default
-zcashd. The shielding source can be `"*"`. [Stock Miningcore payout handler](https://github.com/oliverw/miningcore/blob/a553f62301f44c6df80891e408b6526d1dd98692/src/Miningcore/Blockchain/Equihash/EquihashPayoutHandler.cs#L41-L123)
+zatoshis and batches up to 50 workers. At 400 zatoshis per action, the rate of
+this node's mempool and the Zakura peer, that fee covers up to 23 standard
+P2PKH workers and two padded Ironwood actions. With 50 such outputs and two
+Ironwood actions, the minimum is 20,800 zatoshis. Adapt Miningcore's fee
+calculation to the batch it submits. For example, 80 standard outputs and two
+Ironwood actions need 32,800 zatoshis. The shielding source can be `"*"`. [Stock Miningcore payout handler](https://github.com/oliverw/miningcore/blob/a553f62301f44c6df80891e408b6526d1dd98692/src/Miningcore/Blockchain/Equihash/EquihashPayoutHandler.cs#L41-L123)
 
-Size batches using the serialized transaction limit of 2,000,000 bytes, the
+Size batches using the wallet's transaction size limit of 320,000 bytes, the
 wallet's maximum fee, and its Orchard action limit (which also applies to
 Ironwood notes). A payout with many recipients or many small input notes can
 reach different limits. From NU7, a block can contain at most 330 Ironwood
 actions. Check the returned operation result before retrying a batch.
 
-Ironwood transfers the wallet supports from NU6.3
--------------------------------------------------
+v6 Ironwood transfers from NU6.3
+--------------------------------
 
-From NU6.3, v1.3.5 and this release create Ironwood transactions for exactly
-three kinds of transfer:
+From NU6.3, the wallet supports three kinds of v6 Ironwood transfer. From NU8,
+it also supports the v7 transfers under “Wallet changes from NU8” above.
 
 - `z_shieldcoinbase` from mature transparent mining rewards into the pool,
   addressed to one of this wallet's Unified Addresses with an Orchard receiver.
@@ -338,17 +394,16 @@ three kinds of transfer:
 - `z_sendmany` from this wallet's Ironwood funds to transparent recipients,
   one or many per call.
 
-The wallet refuses any other transfer that would create an Orchard output or
-spend Ironwood funds, with zcashd's own error:
+For v6, the wallet refuses any other transfer that would pay an Orchard
+receiver or spend Ironwood funds and reports this error:
 
 ```
 This transfer to an Orchard receiver is unsupported from NU6.3. For Ironwood, use z_shieldcoinbase to shield rewards, z_sendmany from transparent funds to one of this wallet's Unified Addresses with transparent change, or z_sendmany to pay transparent recipients.
 ```
 
-In particular, paying a shielded or Unified Address outside this wallet from
-its Ironwood funds is refused this way. To move Ironwood funds out of the
-wallet, pay a transparent address. Spending Orchard notes received before NU6.3
-fails with "Historical Orchard notes cannot be spent from NU6.3."
+To send Ironwood funds to another wallet in a v6 transaction, pay a
+transparent address. The wallet refuses to spend Orchard notes received before
+NU6.3 with "Historical Orchard notes cannot be spent from NU6.3."
 
 A mainnet test on 2026-11-27 with a fresh v1.3.5 wallet mined every supported
 transfer above at 1,000 zatoshis per logical action.
@@ -371,26 +426,25 @@ Lower ZIP 317 fee
 The wallet now charges 1,000 zatoshis per logical action instead of ZIP 317's
 5,000, so the minimum fee for a transaction (two grace actions) is 2,000
 zatoshis instead of 10,000. The same rate sets the default fee of `z_sendmany`,
-`z_shieldcoinbase`, `z_mergetoaddress` and the legacy sending RPCs, and the
-count of unpaid actions that this node's mempool checks against
-`-txunpaidactionlimit`. Zakura accepts 400 zatoshis per action, so the wallet's
-transactions still reach its mempool. Transactions paying between 400 and 1,000
-zatoshis per action are accepted by Zakura but not by this node's mempool.
+`z_shieldcoinbase`, `z_mergetoaddress` and the legacy sending RPCs. This
+node's mempool counts unpaid actions at 400 zatoshis per action, as Zakura
+does, so both accept the same fees.
 
 An explicit fee is refused as a likely mistake only above the limit stock
 zcashd applies: 4 times its 5,000 zatoshis per logical action, which is 20,000
 per action or 20 times this wallet's fee. Every explicit fee that stock zcashd
 accepted, including fees that pool software computes at ZIP 317's rate, is
 still accepted. `-maxtxfee` (0.1 ZEC by default) still bounds a
-transaction's total fee. An explicit fee below 1,000 zatoshis per action is
+transaction's total fee. An explicit fee below 400 zatoshis per action is
 refused by this node's mempool. For pools:
 
-- s-nomp's 0.0001 ZEC fee reserve now covers up to 10 logical actions. Refills
-  of up to nine notes pay the conventional fee without `-txunpaidactionlimit`.
-  A 24-note refill needs a limit of at least 15 (previously 23).
-- Miningcore's fixed 0.0001 ZEC fee also covers 10 logical actions, up to eight
-  workers per batch. A page of 50 transparent recipients with two Ironwood
-  actions needs 52,000 zatoshis, so it still needs a larger fee.
+- s-nomp's 0.0001 ZEC fee reserve covers 25 logical actions at the mempool's
+  400 zatoshis per action, so refills of up to 24 notes need no
+  `-txunpaidactionlimit`.
+- Miningcore's fixed 0.0001 ZEC fee also covers 25 logical actions, up to 23
+  workers per batch with two Ironwood actions. A page of 50 transparent
+  recipients with two Ironwood actions needs 20,800 zatoshis, so it still
+  needs a larger fee.
 
 P2P sidecar hard-lock
 ---------------------

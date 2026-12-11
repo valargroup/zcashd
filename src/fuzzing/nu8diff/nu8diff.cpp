@@ -66,10 +66,6 @@ static_assert(NU8DIFF_HEIGHT_NEVER == Consensus::NetworkUpgrade::NO_ACTIVATION_H
 
 namespace {
 
-/** Whether the PQ coin storage of `coins-1` has landed. `coins-1` sets it to true when
- *  `CCoins` gains `nLegacyOutputs`, and stores PQ coins at `n + j` (decision D-10 A). */
-constexpr bool HAVE_PQ_COINS = false;
-
 bool g_processStarted = false;
 bool g_initialized = false;
 /** Each network's default activation heights, captured before the first override. */
@@ -221,10 +217,12 @@ void FillTx(const CTransaction& tx, nu8diff_verdict& out)
     out.size = ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION);
     out.is_coinbase = tx.IsCoinBase() ? 1 : 0;
     out.legacy_inputs = tx.vin.size();
-    // `codec-1` replaces these with the v7 legacy and PQ counts.
     out.legacy_outputs = tx.vout.size();
-    out.pq_inputs = 0;
-    out.pq_outputs = 0;
+    if (tx.IsV7()) {
+        const auto& shape = tx.GetV7().GetShape();
+        out.pq_inputs = shape.pq_inputs.size();
+        out.pq_outputs = shape.pq_outputs.size();
+    }
 }
 
 CTransaction ParseTx(const uint8_t* bytes, size_t len, nu8diff_verdict& out)
@@ -313,9 +311,6 @@ std::vector<Coin> ParseCoins(const uint8_t* bytes, size_t len)
         if (c.kind != NU8DIFF_COIN_LEGACY && c.kind != NU8DIFF_COIN_PQ) {
             throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, strprintf("unknown coin kind %d", c.kind)};
         }
-        if (c.kind == NU8DIFF_COIN_PQ && !HAVE_PQ_COINS) {
-            throw Stop{NU8DIFF_STAGE_UNAVAILABLE, "PQ coins: coins-1 adds their storage (D-10 A)"};
-        }
         coins.push_back(std::move(c));
     }
     if (r.Left() != 0) {
@@ -330,10 +325,15 @@ void AddCoins(CCoinsViewCache& view, const std::vector<Coin>& coins)
     // Cap total allocated vout slots across all txids to bound memory against sparse indices.
     constexpr size_t MAX_TOTAL_SLOTS = MAX_TX_SIZE_AFTER_SAPLING / 9;
     size_t totalSlots = 0;
-    std::map<uint256, CCoins> byTxid;
+    struct CoinGroup {
+        CCoins entry;
+        uint32_t legacyEnd = 0;
+        std::optional<uint32_t> firstPq;
+    };
+    std::map<uint256, CoinGroup> byTxid;
     for (const Coin& c : coins) {
         auto [it, inserted] = byTxid.try_emplace(c.txid);
-        CCoins& entry = it->second;
+        auto& [entry, legacyEnd, firstPq] = it->second;
         if (inserted) {
             entry.fCoinBase = c.isCoinbase;
             entry.nHeight = c.height;
@@ -355,9 +355,22 @@ void AddCoins(CCoinsViewCache& view, const std::vector<Coin>& coins)
         if (!entry.vout[c.index].IsNull()) {
             throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "duplicate coin"};
         }
+        if (c.kind == NU8DIFF_COIN_PQ) {
+            firstPq = std::min(firstPq.value_or(c.index), c.index);
+        } else {
+            legacyEnd = std::max(legacyEnd, c.index + 1);
+        }
         entry.vout[c.index] = CTxOut(c.value, CScript(c.script.begin(), c.script.end()));
     }
-    for (auto& [txid, entry] : byTxid) {
+    for (auto& [txid, group] : byTxid) {
+        auto& [entry, legacyEnd, firstPq] = group;
+        if (firstPq) {
+            if (legacyEnd > *firstPq) {
+                throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "legacy coin index follows a PQ coin index"};
+            }
+            entry.nVersion = V7_TX_VERSION;
+        }
+        entry.nLegacyOutputs = firstPq.value_or(entry.vout.size());
         CCoinsModifier modifier = view.ModifyCoins(txid);
         *modifier = std::move(entry);
     }
@@ -388,8 +401,7 @@ uint32_t AppendCoins(std::vector<uint8_t>& out, const uint256& txid, const CCoin
         const CTxOut& txout = coins.vout[i];
         out.insert(out.end(), txid.begin(), txid.end());
         AppendLE32(out, i);
-        // `coins-1` reports indices at or above `nLegacyOutputs` as PQ.
-        out.push_back(NU8DIFF_COIN_LEGACY);
+        out.push_back(coins.IsPqCoin(i) ? NU8DIFF_COIN_PQ : NU8DIFF_COIN_LEGACY);
         out.push_back(coins.fCoinBase ? 1 : 0);
         AppendLE32(out, coins.nHeight);
         AppendLE64(out, static_cast<uint64_t>(txout.nValue));
@@ -490,6 +502,13 @@ struct CoinsState {
     std::vector<uint8_t> report;
 };
 CoinsState g_coins;
+
+void FlushCoins(CCoinsViewCache& cache)
+{
+    if (!cache.Flush()) {
+        throw Stop{NU8DIFF_STAGE_EXCEPTION, "coins flush failed"};
+    }
+}
 
 /** Reads every coin back from `g_coins.db` and populates `out`. */
 void ReportCoins(nu8diff_coins_result& out)
@@ -633,7 +652,10 @@ HistoryInput ReadHistoryInput(Reader& r)
 
 rust::Box<v7::Tx> ParseV7(Reader& r)
 {
+    // As CTransaction does, read the header and the version group ID; Common's v7::parse
+    // reads the rest (src/primitives/v7_data.h).
     uint32_t header = PaddedU32(r);
+    PaddedU32(r);
     RustDataStream ss = StreamOf(r);
     return v7::parse(header, *ToRustStream(ss));
 }
@@ -796,6 +818,15 @@ void nu8diff::SkipProcessStartForTesting()
     g_processStarted = true;
 }
 
+bool nu8diff::SwapUndoForTesting(std::vector<unsigned char>& undo)
+{
+    if (g_coins.applied.empty()) {
+        return false;
+    }
+    g_coins.applied.back().undo.swap(undo);
+    return true;
+}
+
 extern "C" {
 
 uint32_t nu8diff_abi_version(void)
@@ -923,23 +954,29 @@ int32_t nu8diff_check_inputs(
             ThrowState(NU8DIFF_STAGE_INPUTS, state, v);
         }
         std::vector<CTxOut> allPrevOutputs;
+        std::vector<CTxOut> pqPrevOutputs;
         try {
             for (const auto& input : parsed.vin) {
                 allPrevOutputs.push_back(view.GetOutputFor(input));
+            }
+            for (const auto& pqPrevout : parsed.GetPqPrevouts()) {
+                pqPrevOutputs.push_back(view.GetOutputFor(pqPrevout));
             }
         } catch (const std::runtime_error&) {
             // AcceptToMemoryPool rejects the same way (src/main.cpp).
             state.DoS(100, false, REJECT_INVALID, "bad-txns-input-value-out-of-range");
             ThrowState(NU8DIFF_STAGE_INPUTS, state, v);
         }
-        PrecomputedTransactionData txdata(parsed, allPrevOutputs);
+        PrecomputedTransactionData txdata(parsed, allPrevOutputs, pqPrevOutputs);
         const Consensus::Params& consensus = Params().GetConsensus();
         uint32_t branchId = CurrentEpochBranchId(height, consensus);
 
         if (!Consensus::CheckTxInputs(parsed, state, view, height, consensus)) {
             ThrowState(NU8DIFF_STAGE_INPUTS, state, v);
         }
-        v.fee = view.GetValueIn(parsed) - parsed.GetValueOut();
+        // A v7 transaction states its fee as a value pool delta (ZIP 2002).
+        v.fee = parsed.IsV7() ? -parsed.GetV7().GetShape().fee_delta
+                              : view.GetValueIn(parsed) - parsed.GetValueOut();
 
         if (mode == NU8DIFF_MODE_BLOCK) {
             unsigned int flags = SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY;
@@ -947,8 +984,8 @@ int32_t nu8diff_check_inputs(
                 ThrowState(NU8DIFF_STAGE_SCRIPTS, state, v);
             }
         } else {
-            if (!ContextualCheckInputs(parsed, state, view, true, STANDARD_SCRIPT_VERIFY_FLAGS, true, txdata, consensus, branchId) ||
-                !ContextualCheckInputs(parsed, state, view, true, MANDATORY_SCRIPT_VERIFY_FLAGS, true, txdata, consensus, branchId)) {
+            // AcceptToMemoryPool checks once, with the consensus flags (mempool-1, mp-5).
+            if (!ContextualCheckInputs(parsed, state, view, true, MEMPOOL_SCRIPT_VERIFY_FLAGS, true, txdata, consensus, branchId)) {
                 ThrowState(NU8DIFF_STAGE_SCRIPTS, state, v);
             }
         }
@@ -995,9 +1032,7 @@ int32_t nu8diff_coins_reset(const uint8_t* coins, size_t coins_len, nu8diff_coin
         auto nextDB = std::make_unique<CoinsDB>();
         CCoinsViewCache cache(nextDB.get());
         AddCoins(cache, parsed);
-        if (!cache.Flush()) {
-            throw Stop{NU8DIFF_STAGE_EXCEPTION, "coins flush failed"};
-        }
+        FlushCoins(cache);
         std::vector<uint8_t> report = nextDB->Report();
         g_coins.db = std::move(nextDB);
         g_coins.applied.clear();
@@ -1045,9 +1080,7 @@ int32_t nu8diff_coins_apply(
         ss << undo;
         CoinsState::Applied entry{parsed, height, std::vector<unsigned char>(ss.begin(), ss.end())};
         g_coins.applied.reserve(g_coins.applied.size() + 1);
-        if (!cache.Flush()) {
-            throw Stop{NU8DIFF_STAGE_EXCEPTION, "coins flush failed"};
-        }
+        FlushCoins(cache);
         g_coins.applied.push_back(std::move(entry));
         ReportCoins(r);
     });
@@ -1064,6 +1097,11 @@ int32_t nu8diff_coins_undo(nu8diff_coins_result* out)
         CTxUndo undo;
         CDataStream ss(last.undo, SER_DISK, CLIENT_VERSION);
         ss >> undo;
+        const auto pqPrevouts = last.tx.GetPqPrevouts();
+        const size_t legacyInputs = last.tx.IsCoinBase() ? 0 : last.tx.vin.size();
+        if (undo.vprevout.size() != legacyInputs + pqPrevouts.size()) {
+            throw Stop{NU8DIFF_STAGE_EXCEPTION, "transaction and undo data inconsistent"};
+        }
 
         // The per-transaction steps of DisconnectBlock (src/main.cpp).
         CCoinsViewCache cache(g_coins.db.get());
@@ -1081,22 +1119,18 @@ int32_t nu8diff_coins_undo(nu8diff_coins_result* out)
             outs->Clear();
         }
         cache.SetNullifiers(last.tx, false);
-        if (!last.tx.IsCoinBase()) {
-            if (undo.vprevout.size() != last.tx.vin.size()) {
-                throw Stop{NU8DIFF_STAGE_EXCEPTION, "transaction and undo data inconsistent"};
-            }
-            for (size_t j = last.tx.vin.size(); j-- > 0;) {
-                clean &= ApplyTxInUndo(undo.vprevout[j], cache, last.tx.vin[j].prevout);
-            }
+        for (size_t j = pqPrevouts.size(); j-- > 0;) {
+            clean &= ApplyTxInUndo(undo.vprevout[legacyInputs + j], cache, pqPrevouts[j]);
         }
-        if (!cache.Flush()) {
-            throw Stop{NU8DIFF_STAGE_EXCEPTION, "coins flush failed"};
+        for (size_t j = legacyInputs; j-- > 0;) {
+            clean &= ApplyTxInUndo(undo.vprevout[j], cache, last.tx.vin[j].prevout);
         }
-        g_coins.applied.pop_back();
-        ReportCoins(r);
         if (!clean) {
             throw Stop{NU8DIFF_STAGE_INPUTS, "undo data did not match the coins view"};
         }
+        FlushCoins(cache);
+        g_coins.applied.pop_back();
+        ReportCoins(r);
     });
 }
 
@@ -1171,17 +1205,25 @@ int32_t nu8diff_policy(
                 v.dust_outputs++;
             }
         }
+        for (const CTxOut& txout : parsed.GetPqOutputs()) {
+            if (txout.IsPqDust()) {
+                v.dust_outputs++;
+            }
+        }
         v.logical_actions = parsed.GetLogicalActionCount();
-        v.conventional_fee = parsed.GetConventionalFee();
-        // CTxMemPoolEntry::GetUnpaidActionCount (src/txmempool.cpp) at the given fee.
+        v.conventional_fee = parsed.GetMempoolConventionalFee();
+        // CTxMemPoolEntry::GetUnpaidActionCount (src/txmempool.cpp) at the given fee, at
+        // the mempool's MEMPOOL_MARGINAL_FEE (mempool-1, mp-3).
         if (!parsed.IsCoinBase()) {
-            int64_t paid = fee / MARGINAL_FEE;
-            int64_t actions = std::max(GRACE_ACTIONS, parsed.GetLogicalActionCount());
-            v.unpaid_actions = std::max<int64_t>(0, actions - paid);
+            v.unpaid_actions = CalculateMempoolUnpaidActionCount(parsed.GetLogicalActionCount(), fee);
         }
         std::string reason;
         if (!IsStandardTx(parsed, reason, Params(), height)) {
             throw Stop{NU8DIFF_STAGE_POLICY, reason};
+        }
+        // AcceptToMemoryPool's size cap, after IsStandardTx, on every network (mp-1).
+        if (::GetSerializeSize(parsed, SER_NETWORK, PROTOCOL_VERSION) > MAX_MEMPOOL_TX_SIZE) {
+            throw Stop{NU8DIFF_STAGE_POLICY, "tx-size"};
         }
     });
 }

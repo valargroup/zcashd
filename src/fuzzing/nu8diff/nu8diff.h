@@ -40,7 +40,7 @@
  * coin's `script` is the 34 bytes `format || scheme || commitment`, and its `index` is
  * `n + j`, where `n` counts the legacy outputs of its transaction and `j` is its place
  * among the PQ outputs (decision D-10 A). All coins with one `txid` must share `height`
- * and `is_coinbase`.
+ * and `is_coinbase`. Every legacy index must precede every PQ index for that `txid`.
  */
 
 #ifndef ZCASH_FUZZING_NU8DIFF_NU8DIFF_H
@@ -137,7 +137,8 @@ enum nu8diff_coin_kind {
 enum nu8diff_mode {
     /** The consensus flags of `ConnectBlock`. */
     NU8DIFF_MODE_BLOCK = 0,
-    /** The standard flags of `AcceptToMemoryPool`, then the mandatory flags. */
+    /** The flags of `AcceptToMemoryPool`: `MEMPOOL_SCRIPT_VERIFY_FLAGS`, which are the
+     *  consensus flags (mempool-1, mp-5). */
     NU8DIFF_MODE_MEMPOOL = 1,
 };
 
@@ -178,9 +179,9 @@ typedef struct nu8diff_verdict {
     /** Every transaction export: `nLegacyOutputs`, the number of legacy transparent
      *  outputs. Before v7 every output is legacy. */
     uint32_t legacy_outputs;
-    /** Every transaction export: the number of PQ inputs. 0 until `codec-1`. */
+    /** Every transaction export: the number of PQ inputs. Zero before v7. */
     uint32_t pq_inputs;
-    /** Every transaction export: the number of PQ outputs. 0 until `codec-1`. */
+    /** Every transaction export: the number of PQ outputs. Zero before v7. */
     uint32_t pq_outputs;
 
     /** `nu8diff_check_inputs`: the value of the inputs less the value of the outputs. */
@@ -193,14 +194,15 @@ typedef struct nu8diff_verdict {
     /** `nu8diff_sigops`: `v7::pq_sigops`, 0 before v7. */
     uint32_t pq_sigops;
 
-    /** `nu8diff_policy`: the number of outputs for which `CTxOut::IsDust()` holds. */
+    /** `nu8diff_policy`: the number of legacy and PQ outputs below their dust thresholds. */
     uint32_t dust_outputs;
     /** `nu8diff_policy`: `CTransaction::GetLogicalActionCount()` (ZIP 317). */
     uint32_t logical_actions;
     /** `nu8diff_policy`: ZIP 317 unpaid actions at the given fee, as the mempool counts
      *  them (`CTxMemPoolEntry::GetUnpaidActionCount`). */
     uint32_t unpaid_actions;
-    /** `nu8diff_policy`: `CTransaction::GetConventionalFee()`. */
+    /** `nu8diff_policy`: `CTransaction::GetMempoolConventionalFee()`, at the mempool's
+     *  400 zatoshis per action (mp-3). */
     int64_t conventional_fee;
 
     /** `nu8diff_parse_tx`: the re-serialization; NULL elsewhere. */

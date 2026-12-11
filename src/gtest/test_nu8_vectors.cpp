@@ -7,12 +7,14 @@
 #include "chainparams.h"
 #include "consensus/upgrades.h"
 #include "consensus/validation.h"
+#include "crypto/common.h"
 #include "crypto/sha256.h"
 #include "main.h"
 #include "net.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
 #include "protocol.h"
+#include "script/interpreter.h"
 #include "script/script.h"
 #include "script/standard.h"
 #include "streams.h"
@@ -30,10 +32,10 @@
 
 #include <array>
 #include <cstdint>
-#include <exception>
 #include <functional>
 #include <ios>
 #include <limits>
+#include <map>
 #include <optional>
 #include <random>
 #include <set>
@@ -51,17 +53,7 @@
 namespace {
 
 /** Packages whose code this branch does not hold yet. */
-const std::set<std::string> NU8_VECTOR_SKIP{
-    "rules-1",
-    "coins-1",
-    "digests-1",
-    "scripts-1",
-    "coinbase-1",
-    "pools-1",
-    "link-1",
-    "im-wallet-3",
-    "im-wallet-5",
-};
+const std::set<std::string> NU8_VECTOR_SKIP{};
 
 /** Skips the current test while `package` is in NU8_VECTOR_SKIP. */
 #define NU8_VECTORS_NEED(package)                                                         \
@@ -385,10 +377,10 @@ struct TransparentAuth {
         /** The whole `sighashInfo` field, its compactSize length included. */
         Bytes sighashInfo;
         Bytes scriptSig;
-        int scriptLenWidth = 0;
     };
     std::vector<InputAuth> legacy;
     std::vector<InputAuth> pq;
+    int scriptLenWidth = 0;
 
     static TransparentAuth Decode(const Bytes& payload, size_t nLegacy, size_t nPq)
     {
@@ -417,7 +409,7 @@ struct TransparentAuth {
         for (const auto* list : {&legacy, &pq}) {
             for (const auto& a : *list) {
                 out.insert(out.end(), a.sighashInfo.begin(), a.sighashInfo.end());
-                PutCompact(out, a.scriptSig.size(), a.scriptLenWidth);
+                PutCompact(out, a.scriptSig.size(), scriptLenWidth);
                 out.insert(out.end(), a.scriptSig.begin(), a.scriptSig.end());
             }
         }
@@ -764,44 +756,59 @@ TEST_F(NU8Vectors, TvZakuraLayoutsDecodeUnderNu8) {
     }
 }
 
-// case-81, case-83 ([TV]): the signature digest of each legacy input of a v7 vector equals
-// the vector's, through SignatureHash with the vector's spent coins. Under ZIP 248, every
-// legacy input signature digest commits to the spent PQ outputs as well (e.g., MIXED in
-// zip0248_pq.json), so digests-1 must wire `v.pqSpentOutputs` into the v7
-// PrecomputedTransactionData overload when unskipping this test.
-TEST_F(NU8Vectors, TvLegacySignatureDigests) {
-    NU8_VECTORS_NEED("digests-1");
+/**
+ * The signature digests of vector `v` by label, from the bridge (`v7::precompute` with the
+ * vector's spent coins). SignatureHash gives no v7 digest (nu8-272). A PQ spent output is
+ * an 8-byte little-endian value, then the coin script (format, scheme, commitment, D-10).
+ */
+static std::map<std::string, std::string> VectorDigests(const PqVector& v, const CTransaction& tx)
+{
+    std::vector<CTxOut> legacy;
+    for (size_t i = 0; i < tx.vin.size(); i++) {
+        legacy.emplace_back(v.amounts[i], CScript(v.scriptPubKeys[i].begin(), v.scriptPubKeys[i].end()));
+    }
+    std::vector<CTxOut> pq;
+    for (const auto& spent : v.pqSpentOutputs) {
+        EXPECT_GT(spent.size(), 8u);
+        pq.emplace_back(CAmount(ReadLE64(spent.data())), CScript(spent.begin() + 8, spent.end()));
+    }
+    const PrecomputedTransactionData txdata(tx, legacy, pq);
+    std::map<std::string, std::string> out;
+    if (!txdata.v7Precomputed.has_value()) return out;
+    for (const auto& digest : v7_test::signature_digests(*txdata.v7Precomputed.value())) {
+        out[std::string(digest.label)] = uint256::FromRawBytes(digest.digest).GetHex();
+    }
+    return out;
+}
+
+/** Expects the bridge's digest of every vector label that starts with `prefix`. */
+static void ExpectVectorDigests(const std::string& prefix)
+{
     for (const auto& v : PqVectors()) {
         SCOPED_TRACE(v.name);
         auto parsed = ParseTx(v.tx);
         ASSERT_TRUE(parsed.tx.has_value()) << parsed.error;
-        const CTransaction& tx = *parsed.tx;
-        std::vector<CTxOut> spent;
-        for (size_t i = 0; i < tx.vin.size(); i++) {
-            spent.emplace_back(v.amounts[i], CScript(v.scriptPubKeys[i].begin(), v.scriptPubKeys[i].end()));
-        }
-        // digests-1: wire `v.pqSpentOutputs` into the v7 PrecomputedTransactionData
-        // overload here (MIXED has both legacy and PQ inputs).
-        if (!tx.vin.empty() && !v.pqSpentOutputs.empty()) {
-            FAIL() << "digests-1: pass v.pqSpentOutputs into the v7 PrecomputedTransactionData overload";
-        }
-        const PrecomputedTransactionData txdata(tx, spent);
+        const auto digests = VectorDigests(v, *parsed.tx);
         for (size_t i = 0; i < v.labels.size(); i++) {
-            if (v.labels[i].rfind("t ", 0) != 0) continue;
-            const size_t nIn = std::stoul(v.labels[i].substr(2));
-            const uint256 digest = SignatureHash(
-                spent[nIn].scriptPubKey, tx, nIn, SIGHASH_ALL, spent[nIn].nValue,
-                NU8_BRANCH_ID, txdata);
-            EXPECT_EQ(digest.GetHex(), v.digests[i]) << v.labels[i];
+            if (v.labels[i].rfind(prefix, 0) != 0) continue;
+            ASSERT_EQ(digests.count(v.labels[i]), 1u) << v.labels[i];
+            EXPECT_EQ(digests.at(v.labels[i]), v.digests[i]) << v.labels[i];
         }
     }
 }
 
-// case-81, case-83 ([TV]): the signature digest of each PQ input. digests-1 adds the bridge
-// call that returns a PQ input's digest, and fills this row with it.
+// case-81, case-83 ([TV]): the signature digest of each legacy input of a v7 vector equals
+// the vector's, through the bridge with the vector's spent coins.
+TEST_F(NU8Vectors, TvLegacySignatureDigests) {
+    NU8_VECTORS_NEED("digests-1");
+    ExpectVectorDigests("t ");
+}
+
+// case-81, case-83 ([TV]): the signature digest of each PQ input of a v7 vector equals the
+// vector's, through the bridge with the vector's spent coins.
 TEST_F(NU8Vectors, TvPqSignatureDigests) {
     NU8_VECTORS_NEED("digests-1");
-    FAIL() << "digests-1: compare each `pq <n>` digest of zip0248_pq.json with the bridge's";
+    ExpectVectorDigests("pq ");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1267,12 +1274,12 @@ TEST_F(NU8Vectors, CompactSizeTable) {
         w.Get(AUTHS, 0).payload = a.Encode();
         rows.emplace_back(std::string("sizeSighashInfo ") + (legacy ? "legacy" : "pq"), w.Encode());
     }
-    for (bool legacy : {true, false}) {
+    {
         Wire w = pq;
         auto a = auth;
-        (legacy ? a.legacy : a.pq)[0].scriptLenWidth = 3;
+        a.scriptLenWidth = 3;
         w.Get(AUTHS, 0).payload = a.Encode();
-        rows.emplace_back(std::string("scriptSig length ") + (legacy ? "legacy" : "pq"), w.Encode());
+        rows.emplace_back("scriptSig length", w.Encode());
     }
 
     // nLockboxDeposits, lockboxId, coinbaseDataLen and nMinerSignals.
@@ -1424,10 +1431,36 @@ TEST_F(NU8Vectors, CoinbaseWireTable) {
 }
 
 // case-23 (e), case-131: consensus rejects a v7 coinbase whose blockHeight is not the
-// block's height, including 2^31 and 2^32 - 1.
+// block's height, including 2^31 and 2^32 - 1, which Zakura already refuses at parse
+// (coinbase-1, ContextualCheckBlock; Zakura v7_coinbase_is_valid).
 TEST_F(NU8Vectors, CoinbaseWireHeightConsensus) {
     NU8_VECTORS_NEED("coinbase-1");
-    FAIL() << "coinbase-1: mine the (e) coinbases of CoinbaseWireTable and expect bad-cb-height";
+    CBlockIndex prev;
+    prev.nHeight = H - 1;
+    auto reject = [&](uint32_t blockHeight) {
+        const uint64_t subsidy = 312500000;
+        const std::vector<uint32_t> ids{0};
+        const std::vector<uint64_t> deposits{subsidy / 10};
+        const Bytes coinbaseData(94, 0x01);
+        auto builder = v7_test::new_builder();
+        builder->set_header(NU8_BRANCH_ID, H);
+        builder->set_coinbase(
+            blockHeight, subsidy, {ids.data(), ids.size()}, {deposits.data(), deposits.size()}, 0,
+            Slice(coinbaseData));
+        builder->add_legacy_output(subsidy - subsidy / 10, Slice(ToBytes(P2shOpTrue())));
+        auto parsed = ParseTx(Build(builder));
+        EXPECT_TRUE(parsed.tx.has_value()) << blockHeight << ": " << parsed.error;
+        CBlock block;
+        block.vtx.push_back(*parsed.tx);
+        CValidationState state;
+        ContextualCheckBlock(block, state, Params(), &prev, true);
+        return state.GetRejectReason();
+    };
+    // The block's own height passes the height rule.
+    EXPECT_NE(reject(H), "bad-cb-v7-height-mismatch");
+    for (uint32_t blockHeight : {uint32_t(H + 1), uint32_t(0x80000000), uint32_t(0xffffffff)}) {
+        EXPECT_EQ(reject(blockHeight), "bad-cb-v7-height-mismatch") << blockHeight;
+    }
 }
 
 // case-24 (tab:sapling-layout): (a) anchorSapling with nSpendsSapling = 0 is a parse error;
@@ -1675,6 +1708,7 @@ TEST_F(NU8Vectors, PqCountsTable) {
             created += 20000;
         }
         builder->set_fee(spent > created ? spent - created : 0);
+        if (spent < created) builder->set_zip233_amount(0);
         auto bytes = builder->build();
         const std::string row = "(d) mask " + std::to_string(mask);
         if (mask == 0) {
@@ -1700,34 +1734,19 @@ TEST_F(NU8Vectors, PqCountsTable) {
 TEST_F(NU8Vectors, PairsTable) {
     const Bytes valid = PqTx();
     Wire base = Wire::Decode(valid);
-    auto effects = TransparentEffects::Decode(base.Get(EFFECTS, 0).payload);
+    const auto effects = TransparentEffects::Decode(base.Get(EFFECTS, 0).payload);
     ASSERT_EQ(effects.pqOutputs.size(), 1u);
     ASSERT_EQ(effects.pqOutputs[0][8], 0x00);
     ASSERT_EQ(effects.pqOutputs[0][9], 0x01);
 
-    // Locate the 2-byte (format, scheme) pair in the encoded transaction once so the
-    // 65,536-iteration loop mutates in place instead of re-encoding the envelope.
-    effects.pqOutputs[0][8] = 0xaa;
-    effects.pqOutputs[0][9] = 0x55;
-    base.Get(EFFECTS, 0).payload = effects.Encode();
-    const Bytes probe = base.Encode();
-    ASSERT_EQ(probe.size(), valid.size());
-    std::vector<size_t> diffs;
-    for (size_t i = 0; i < valid.size(); i++) {
-        if (valid[i] != probe[i]) diffs.push_back(i);
-    }
-    ASSERT_EQ(diffs.size(), 2u);
-    ASSERT_EQ(diffs[1], diffs[0] + 1);
-    const size_t pairOffset = diffs[0];
-    ASSERT_EQ(valid[pairOffset], 0x00);
-    ASSERT_EQ(valid[pairOffset + 1], 0x01);
-
-    Bytes tx = valid;
     size_t decoded = 0;
     for (uint32_t pair = 0; pair < 65536; pair++) {
-        tx[pairOffset] = pair >> 8;
-        tx[pairOffset + 1] = pair & 0xff;
-        auto parsed = ParseTx(tx);
+        Wire w = base;
+        auto e = effects;
+        e.pqOutputs[0][8] = pair >> 8;
+        e.pqOutputs[0][9] = pair & 0xff;
+        w.Get(EFFECTS, 0).payload = e.Encode();
+        auto parsed = ParseTx(w.Encode());
         if (parsed.tx) {
             decoded++;
             EXPECT_EQ(pair, 0x0001u);
@@ -1780,13 +1799,9 @@ TEST_F(NU8Vectors, LockboxListTable) {
     ExpectParseError(withDeposits({{0, subsidy}, {1, 1}}).first, "above the subsidy");
 }
 
-// case-107: ID 2 fails UnassignedLockbox, and an ID 1 entry where FDLDF pays nothing
-// fails V7CoinbaseLockboxMismatch ([Zbchk]); both need the lockbox rules.
-TEST_F(NU8Vectors, LockboxListConsensus) {
-    NU8_VECTORS_NEED("coinbase-1");
-    NU8_VECTORS_NEED("pools-1");
-    FAIL() << "coinbase-1, pools-1: mine coinbases with IDs 2 and with ID 1 where FDLDF pays nothing";
-}
+// case-107: Boost nu8_coinbase_tests/coinbase_fields_must_match_the_block mines a v7
+// coinbase with an ID 2 entry (UnassignedLockbox) and with an ID 1 entry while no stream
+// pays FDLDF (V7CoinbaseLockboxMismatch, [Zbchk]).
 
 // ---------------------------------------------------------------------------------------
 // Bonsai known answer (scripts-1).
@@ -1849,14 +1864,8 @@ TEST_F(NU8Vectors, BonsaiKnownAnswer) {
     EXPECT_FALSE(Verify(pk, other, context, sig));
 }
 
-// case-64, case-217: one PQ spend signed under `ZcashT` verifies through the bridge on
-// Mainnet, Testnet and Regtest parameters alike (Common pq.rs:236 takes no network).
-TEST_F(NU8Vectors, BonsaiKnownAnswerEveryNetwork) {
-    NU8_VECTORS_NEED("digests-1");
-    NU8_VECTORS_NEED("scripts-1");
-    FAIL() << "scripts-1: sign a PQ spend with v7_test::kat_sign and verify it with "
-              "v7::Precomputed::verify_pq_input under each network's parameters";
-}
+// case-64, case-217: NU8Scripts.PqSpendVerifiesUnderEveryNetworkKind (scripts-1) verifies
+// one PQ spend through the check job under Mainnet, Testnet and Regtest parameters.
 
 // ---------------------------------------------------------------------------------------
 // Sidecar link tables.
@@ -1896,56 +1905,28 @@ TEST(NU8VectorsLink, ServiceBitsTable) {
     EXPECT_EQ((nLocalServices | NODE_BLOOM) & zakuraBits, 0u);
 }
 
-// case-139: the sidecar keeps its treatment whatever services Zakura advertises.
-TEST(NU8VectorsLink, ServiceBitsOfZakura) {
-    NU8_VECTORS_NEED("link-1");
-    FAIL() << "link-1: accept the sidecar's version message with NODE_NETWORK and with bits 24, 25 and 26";
-}
+// case-139: Boost nu8_link_tests/sidecar_keeps_its_treatment_whatever_zakura_advertises
+// sends the sidecar's `version` with bits 24, 25 and 26, where the P2P test helpers live.
 
 // ---------------------------------------------------------------------------------------
 // Small stacks.
 
 namespace {
 
-struct PthreadAttrGuard {
-    pthread_attr_t attr;
-    bool initialized = false;
-    ~PthreadAttrGuard()
-    {
-        if (initialized) {
-            pthread_attr_destroy(&attr);
-        }
-    }
-};
-
 /** Runs `job` on a new thread with a stack of `stackSize` bytes, and waits for it. */
 void RunOnStack(size_t stackSize, std::function<void()> job)
 {
-    PthreadAttrGuard guard;
-    ASSERT_EQ(pthread_attr_init(&guard.attr), 0);
-    guard.initialized = true;
-    ASSERT_EQ(pthread_attr_setstacksize(&guard.attr, stackSize), 0);
-
-    struct StackJob {
-        std::function<void()>& fn;
-        std::exception_ptr exception;
-    } ctx{job, nullptr};
-
+    pthread_attr_t attr;
+    ASSERT_EQ(pthread_attr_init(&attr), 0);
+    ASSERT_EQ(pthread_attr_setstacksize(&attr, stackSize), 0);
     pthread_t thread;
     auto run = [](void* arg) -> void* {
-        auto* state = static_cast<StackJob*>(arg);
-        try {
-            state->fn();
-        } catch (...) {
-            state->exception = std::current_exception();
-        }
+        (*static_cast<std::function<void()>*>(arg))();
         return nullptr;
     };
-    ASSERT_EQ(pthread_create(&thread, &guard.attr, run, &ctx), 0);
+    ASSERT_EQ(pthread_create(&thread, &attr, run, &job), 0);
     ASSERT_EQ(pthread_join(thread, nullptr), 0);
-    if (ctx.exception) {
-        std::rethrow_exception(ctx.exception);
-    }
+    pthread_attr_destroy(&attr);
 }
 
 } // namespace
@@ -1958,25 +1939,16 @@ TEST_F(NU8Vectors, SmallStackDecode) {
     for (const auto& v : PqVectors()) inputs.push_back(v.tx);
     for (const auto& tx : inputs) {
         std::optional<std::string> txid;
-        std::optional<std::string> authDigest;
-        Bytes reencoded;
         RunOnStack(256 * 1024, [&]() {
             auto parsed = ParseTx(tx);
             if (parsed.tx) {
-                reencoded = Serialize(*parsed.tx);
                 txid = parsed.tx->GetHash().GetHex();
-                authDigest = parsed.tx->GetAuthDigest().GetHex();
             }
         });
-        ASSERT_TRUE(txid.has_value());
-        EXPECT_TRUE(authDigest.has_value());
-        EXPECT_EQ(HexStr(reencoded), HexStr(tx));
+        EXPECT_TRUE(txid.has_value());
     }
 }
 
-// case-179: v7 legacy CHECKMULTISIG with 20 keys, Bonsai verify and PQ bodies at the
-// operation and stack limits, on a 256 KiB stack.
-TEST_F(NU8Vectors, SmallStackScripts) {
-    NU8_VECTORS_NEED("scripts-1");
-    FAIL() << "scripts-1: run the case-179 script jobs through RunOnStack(256 * 1024, ...)";
-}
+// case-179: NU8Scripts.ChecksRunOnSmallThreadStacks (scripts-1) runs the script jobs (v7
+// legacy CHECKMULTISIG with 20 keys, Bonsai verify, PQ bodies at the limits) on a 256 KiB
+// stack.

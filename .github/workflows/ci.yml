@@ -366,6 +366,11 @@ jobs:
         run: |
           python3 qa/rpc-tests/wallet_nu8_sends.py \
             --zcashd ./src/zcashd --workdir "$RUNNER_TEMP/nu8-sends"
+      - name: Accept and refuse the NU8 -nuparams orders that Zakura does
+        timeout-minutes: 10
+        run: |
+          python3 qa/rpc-tests/nu8_nuparams.py \
+            --zcashd ./src/zcashd --workdir "$RUNNER_TEMP/nu8-nuparams"
       # No Zakura release has NU8, so the PQ send scripts pair with zakurad built at the
       # commit that qa/zcash/nu8-diff/run.sh pins (ZAKURA_REV).
       - name: Restore zakurad with NU8
@@ -403,11 +408,6 @@ jobs:
           python3 qa/rpc-tests/wallet_nu8_fees.py \
             --zcashd ./src/zcashd --zakurad "$RUNNER_TEMP/zakura-nu8/bin/zakurad" \
             --workdir "$RUNNER_TEMP/nu8-fees"
-      - name: Accept and refuse the NU8 -nuparams orders that Zakura does
-        timeout-minutes: 10
-        run: |
-          python3 qa/rpc-tests/nu8_nuparams.py \
-            --zcashd ./src/zcashd --workdir "$RUNNER_TEMP/nu8-nuparams"
       - name: Show regtest diagnostics on failure
         if: failure()
         run: |
@@ -416,9 +416,9 @@ jobs:
           tail -n 60 "$RUNNER_TEMP"/pq-addresses/{wallet.log,previous.log,wallet/regtest/debug.log} || true
           tail -n 60 "$RUNNER_TEMP"/pq-rpc/{wallet.log,wallet/regtest/debug.log} || true
           tail -n 60 "$RUNNER_TEMP"/nu8-sends/{wallet.log,wallet/regtest/debug.log} || true
+          tail -n 30 "$RUNNER_TEMP"/nu8-nuparams/*.log || true
           tail -n 60 "$RUNNER_TEMP"/pq-spend/{wallet.log,wallet/regtest/debug.log,zakura.log} || true
           tail -n 60 "$RUNNER_TEMP"/nu8-fees/{wallet.log,wallet/regtest/debug.log,zakura.log} || true
-          tail -n 30 "$RUNNER_TEMP"/nu8-nuparams/*.log || true
 
       - name: Test the NU7 dump comparer
         run: python3 qa/zcash/nu7-diff/test_compare.py

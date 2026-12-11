@@ -197,11 +197,11 @@ CTransaction DuplicateInputTransaction(CAmount value)
 }
 
 /** Sends a `version` message with protocol version `nVersion` from `peer`. */
-void SendVersion(CNode& peer, int nVersion)
+void SendVersion(CNode& peer, int nVersion, uint64_t nServices = NODE_NETWORK)
 {
     // A `version` message is serialized before the versions are known.
     CDataStream payload(SER_NETWORK, INIT_PROTO_VERSION);
-    payload << nVersion << uint64_t(NODE_NETWORK) << GetTime() << CAddress(CService()) << CAddress(CService())
+    payload << nVersion << nServices << GetTime() << CAddress(CService()) << CAddress(CService())
             << uint64_t(0x1234567890abcdef) << std::string("/Zakura:test/") << int(0) << true;
     ReceiveRawMessage(peer, "version", payload);
     Process(peer);
@@ -709,6 +709,26 @@ BOOST_AUTO_TEST_CASE(old_sidecar_skips_wtx_inv_relay)
     BOOST_CHECK_EQUAL(CountOutbound(*oldSidecar, "inv"), 0u);
     BOOST_CHECK(!capableMempool->fDisconnect);
     BOOST_CHECK_EQUAL(CountOutbound(*capableMempool, "inv"), 1u);
+}
+
+BOOST_AUTO_TEST_CASE(sidecar_keeps_its_treatment_whatever_zakura_advertises)
+{
+    // case-139: Zakura may advertise bit 24 (NODE_P2P_V2), 25 (NODE_PRUNED) or 26
+    // (NODE_BLOCK_PUSH) beside NODE_NETWORK (zakura #2537). zcashd-compat accepts the
+    // sidecar's `version` with each of them, records the bits, and keeps the sidecar
+    // connected, whitelisted and unpunished.
+    for (uint64_t bit : {uint64_t(0), uint64_t(1) << 24, uint64_t(1) << 25, uint64_t(1) << 26,
+                         (uint64_t(1) << 24) | (uint64_t(1) << 25) | (uint64_t(1) << 26)}) {
+        auto sidecar = MakePeer(0xa0b0c001, SIDECAR, 0);
+        SendVersion(*sidecar, PROTOCOL_VERSION, NODE_NETWORK | bit);
+        BOOST_CHECK_EQUAL(sidecar->nVersion, PROTOCOL_VERSION);
+        BOOST_CHECK_EQUAL(sidecar->nServices, NODE_NETWORK | bit);
+        BOOST_CHECK(sidecar->fSidecarPeer && sidecar->fWhitelisted);
+        BOOST_CHECK(!sidecar->fDisconnect);
+        BOOST_CHECK_EQUAL(Misbehavior(*sidecar), 0);
+        SendPing(*sidecar);
+        BOOST_CHECK(!sidecar->fDisconnect);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(rejections_never_punish_the_sidecar)
