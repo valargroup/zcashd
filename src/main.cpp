@@ -1925,16 +1925,6 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         }
     }
 
-    // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
-    // coinbase input, so it would otherwise fail the vin[0] checks later in this
-    // function and in ContextualCheckBlock. Keeping this after check_rules() lets
-    // v7 coinbase rule violations report their specific rule reason first. No
-    // public network activates NU8 before coinbase-1 lands.
-    if (tx.IsV7() && tx.IsCoinBase()) {
-        return state.DoS(100, error("CheckTransaction(): v7 coinbase transactions are not supported yet"),
-                         REJECT_INVALID, "bad-cb-v7-unsupported");
-    }
-
     auto orchard_bundle = tx.GetOrchardBundle();
     // The Ironwood checks in this function are mirrored from Orchard's.
     const auto& ironwood_bundle = tx.GetIronwoodBundle();
@@ -2289,6 +2279,10 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
 
     if (tx.IsCoinBase())
     {
+        // A v7 coinbase transaction has a coinbase bundle instead of a coinbase input
+        // (ZIP 248). Common's decoder already rejected one that spends from any pool
+        // (`BundleRuleError::CoinbaseSpends`), so it has no legacy or PQ inputs.
+
         // There should be no joinsplits in a coinbase transaction
         if (tx.vJoinSplit.size() > 0)
             return state.DoS(100, error("CheckTransaction(): coinbase has joinsplits"),
@@ -2325,7 +2319,9 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
             return state.DoS(100, error("CheckTransaction(): coinbase has positive Ironwood value balance"),
                              REJECT_INVALID, "bad-cb-positive-ironwood-valuebalance");
 
-        if (tx.vin[0].scriptSig.size() < 2 || tx.vin[0].scriptSig.size() > 100)
+        // A coinbase script is 2 to 100 bytes. A v7 coinbase transaction has none; its
+        // `coinbaseData` is at most 94 bytes, which Common's decoder checks.
+        if (!tx.IsV7() && (tx.vin[0].scriptSig.size() < 2 || tx.vin[0].scriptSig.size() > 100))
             return state.DoS(100, false, REJECT_INVALID, "bad-cb-length");
     }
     else
@@ -3949,6 +3945,256 @@ void ThreadScriptCheck() {
     scriptcheckqueue.Thread();
 }
 
+CAmount V7CoinbaseIssuance::CoinbaseDelta() const
+{
+    CAmount delta = blockSubsidy - nsmFeeContribution;
+    for (const auto& deposit : lockboxDeposits) {
+        delta -= deposit.second;
+    }
+    return delta;
+}
+
+V7CoinbaseIssuance GetV7CoinbaseIssuance(
+    const Consensus::Params& params, int nHeight, CAmount blockSubsidy, CAmount fees)
+{
+    assert(MoneyRange(blockSubsidy));
+    assert(MoneyRange(fees));
+    // ZIP 248 Lockbox Identifier Registry: DEFERRED_POOL is lockbox 0. zcashd has one
+    // lockbox, so every lockbox funding stream deposits into it, as in ComputePoolDeltas.
+    // No stream pays FDLDF_POOL (lockbox 1) before pools-1 adds it.
+    static constexpr uint32_t DEFERRED_POOL = 0;
+    std::map<uint32_t, CAmount> deposits;
+    for (const auto& [recipient, value] : params.GetActiveFundingStreamElements(nHeight, blockSubsidy)) {
+        if (std::holds_alternative<Consensus::Lockbox>(recipient)) {
+            deposits[DEFERRED_POOL] += value;
+        }
+    }
+
+    V7CoinbaseIssuance issuance;
+    issuance.blockSubsidy = blockSubsidy;
+    for (const auto& deposit : deposits) {
+        // ZIP 248 elides a zero deposit.
+        if (deposit.second != 0) {
+            issuance.lockboxDeposits.push_back(deposit);
+        }
+    }
+    issuance.fees = fees;
+    issuance.nsmFeeContribution = fees - params.MinerFeeShare(nHeight, fees);
+    return issuance;
+}
+
+/**
+ * Whether a v7 coinbase transaction's `blockHeight`, an unsigned 32-bit field, is
+ * `nHeight`. It is never cast to int, so heights from 2^31 cannot wrap to a match.
+ */
+static bool V7CoinbaseHeightIs(const v7::V7Shape& shape, int nHeight)
+{
+    return nHeight >= 0 && shape.block_height == static_cast<uint32_t>(nHeight);
+}
+
+/**
+ * Checks a v7 coinbase transaction's coinbase bundle and value pool deltas against its
+ * block, in the order of Zakura's `v7_coinbase_is_valid`
+ * (zakura-consensus/src/block/check.rs). ZIP 248 "Cross-bundle and chain-context rules":
+ *
+ * > For a v7 coinbase transaction, its fee bundle value MUST equal this sum.
+ * > The `blockHeight` field [...] MUST equal the height of the block [...].
+ * > The `blockSubsidy` field [...] MUST equal the block subsidy for that block [...].
+ * > [mLockboxDeposits:] every entry MUST have a `lockboxId` that is assigned [...];
+ * > every entry MUST have `value` equal to LockboxDeposit(lockboxId, height) [...];
+ * > for every assigned lockbox identifier id for which LockboxDeposit(id, height) is
+ * > nonzero, an entry with `lockboxId` equal to id MUST be present.
+ * > The value of mValuePoolDeltas[CoinbaseBundleId] MUST equal the block subsidy less
+ * > the total of the lockbox deposits and NSMFeeContribution(height) [...].
+ *
+ * Comparing the whole deposit list also rejects an unassigned lockbox ID and an ID 1
+ * entry while no funding stream pays FDLDF_POOL. A v7 coinbase transaction cannot pay a
+ * ZIP 271 disbursement: ZIP 248's coinbase delta has no term for it, so the total output
+ * check then fails.
+ */
+static bool CheckV7CoinbaseBundle(
+    const CTransaction& coinbase,
+    int nHeight,
+    const V7CoinbaseIssuance& expected,
+    CValidationState& state)
+{
+    const v7::V7Shape& shape = coinbase.GetV7().GetShape();
+    // ContextualCheckBlock checks this first; it keeps this check whole for other callers.
+    if (!V7CoinbaseHeightIs(shape, nHeight)) {
+        return state.DoS(100, error("%s: v7 coinbase blockHeight %u is not the block height %d", __func__,
+                                    shape.block_height, nHeight),
+                         REJECT_INVALID, "bad-cb-v7-height-mismatch");
+    }
+    if (shape.block_subsidy != expected.blockSubsidy) {
+        return state.DoS(100, error("%s: v7 coinbase blockSubsidy %d is not the block subsidy %d at height %d", __func__,
+                                    shape.block_subsidy, expected.blockSubsidy, nHeight),
+                         REJECT_INVALID, "bad-cb-v7-subsidy-mismatch");
+    }
+    bool depositsMatch = shape.lockbox_deposits.size() == expected.lockboxDeposits.size();
+    for (size_t i = 0; depositsMatch && i < expected.lockboxDeposits.size(); i++) {
+        depositsMatch = shape.lockbox_deposits[i].lockbox_id == expected.lockboxDeposits[i].first &&
+                        shape.lockbox_deposits[i].value == expected.lockboxDeposits[i].second;
+    }
+    if (!depositsMatch) {
+        return state.DoS(100, error("%s: v7 coinbase lockbox deposits do not match the funding streams at height %d", __func__,
+                                    nHeight),
+                         REJECT_INVALID, "bad-cb-v7-lockbox-mismatch");
+    }
+    // Common's local rules tie the coinbase delta to the bundle's subsidy, deposits and fee
+    // delta, so the fee delta is checked first: a wrong fee then fails as a fee mismatch.
+    if (shape.fee_delta != expected.fees) {
+        return state.DoS(100, error("%s: v7 coinbase fee delta %d is not the block's fees %d at height %d", __func__,
+                                    shape.fee_delta, expected.fees, nHeight),
+                         REJECT_INVALID, "bad-cb-v7-fees-mismatch");
+    }
+    // ZIP 235 can make the coinbase delta negative.
+    if (shape.coinbase_delta != expected.CoinbaseDelta()) {
+        return state.DoS(100, error("%s: v7 coinbase delta %d is not %d at height %d", __func__,
+                                    shape.coinbase_delta, expected.CoinbaseDelta(), nHeight),
+                         REJECT_INVALID, "bad-cb-v7-delta-mismatch");
+    }
+    // Defense-in-depth matching CheckTxInputs for non-coinbase v7 transactions:
+    // verify transparent_delta against the coinbase's legacy and PQ outputs and check
+    // that all seven value pool deltas sum to zero. Common's local v7 rules (lane
+    // rules-1) also enforce these in CheckTransaction; keeping them here ensures
+    // CheckCoinbaseClaim stays sound for direct callers and standalone builds.
+    CAmount nTransparentValueOut = 0;
+    for (const CTxOut& out : coinbase.vout) {
+        if (!MoneyRange(out.nValue)) {
+            return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+                             REJECT_INVALID, "bad-cb-output-value-out-of-range");
+        }
+        nTransparentValueOut += out.nValue;
+        if (!MoneyRange(nTransparentValueOut)) {
+            return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+                             REJECT_INVALID, "bad-cb-output-value-out-of-range");
+        }
+    }
+    for (const auto& out : shape.pq_outputs) {
+        if (!MoneyRange(out.value)) {
+            return state.DoS(100, error("%s: coinbase PQ output value out of range at height %d", __func__, nHeight),
+                             REJECT_INVALID, "bad-cb-output-value-out-of-range");
+        }
+        nTransparentValueOut += out.value;
+        if (!MoneyRange(nTransparentValueOut)) {
+            return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+                             REJECT_INVALID, "bad-cb-output-value-out-of-range");
+        }
+    }
+    if (shape.transparent_delta != -nTransparentValueOut) {
+        return state.DoS(100, error("%s: v7 coinbase transparent delta %d does not match outputs %d at height %d", __func__,
+                                    shape.transparent_delta, -nTransparentValueOut, nHeight),
+                         REJECT_INVALID, "bad-tx-v7-transparent-delta-mismatch");
+    }
+    if (!MoneyDeltaRange(shape.transparent_delta) ||
+        !MoneyDeltaRange(shape.coinbase_delta) ||
+        !MoneyDeltaRange(shape.sapling_delta) ||
+        !MoneyDeltaRange(shape.orchard_delta) ||
+        !MoneyDeltaRange(shape.ironwood_delta) ||
+        !MoneyDeltaRange(shape.fee_delta) ||
+        !MoneyDeltaRange(shape.nsm_delta)) {
+        return state.DoS(100, error("%s: v7 coinbase value pool delta out of range at height %d", __func__, nHeight),
+                         REJECT_INVALID, "bad-tx-v7-unbalanced");
+    }
+    const int64_t deltaSum =
+        shape.transparent_delta +
+        shape.coinbase_delta +
+        shape.sapling_delta +
+        shape.orchard_delta +
+        shape.ironwood_delta +
+        shape.fee_delta +
+        shape.nsm_delta;
+    if (deltaSum != 0) {
+        return state.DoS(100, error("%s: v7 coinbase value pool deltas sum to %d (must be 0) at height %d", __func__,
+                                    deltaSum, nHeight),
+                         REJECT_INVALID, "bad-tx-v7-unbalanced");
+    }
+    return true;
+}
+
+bool CheckCoinbaseClaim(
+    const CTransaction& coinbase,
+    int nHeight,
+    CAmount blockSubsidy,
+    CAmount fees,
+    CAmount lockboxValue,
+    const Consensus::Params& params,
+    CValidationState& state)
+{
+    if (!MoneyRange(blockSubsidy) || !MoneyRange(fees)) {
+        return state.DoS(100, error("%s: coinbase input value out of range at height %d", __func__, nHeight),
+            REJECT_INVALID, "bad-cb-input-value-out-of-range");
+    }
+    if (!MoneyDeltaRange(lockboxValue)) {
+        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+            REJECT_INVALID, "bad-cb-output-value-out-of-range");
+    }
+
+    if (coinbase.IsV7() &&
+        !CheckV7CoinbaseBundle(coinbase, nHeight, GetV7CoinbaseIssuance(params, nHeight, blockSubsidy, fees), state)) {
+        return false;
+    }
+
+    CAmount cbTotalOutputValue;
+    try {
+        cbTotalOutputValue = coinbase.GetValueOut();
+    } catch (const std::runtime_error& e) {
+        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+            REJECT_INVALID, "bad-cb-output-value-out-of-range");
+    }
+    // ZIP 233 adds the coinbase transaction's own `zip233_amount` to its total output
+    // value. It is the negated NSM delta of a v7 coinbase transaction, and 0 before v7,
+    // as in Zakura's `miner_fees_are_valid`. GetValueOut already counts PQ outputs.
+    // Accumulate `-nsmDelta` before `lockboxValue` so a negative `lockboxValue`
+    // (disbursement > deposit) does not falsely fail the intermediate MoneyRange check.
+    if (coinbase.IsV7()) {
+        const CAmount nsmDelta = coinbase.GetV7().GetShape().nsm_delta;
+        if (nsmDelta > 0) {
+            return state.DoS(100, error("%s: v7 coinbase has positive NSM delta %d at height %d", __func__,
+                                        nsmDelta, nHeight),
+                             REJECT_INVALID, "bad-tx-v7-nsm-delta-positive");
+        }
+        if (!MoneyDeltaRange(nsmDelta)) {
+            return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+                REJECT_INVALID, "bad-cb-output-value-out-of-range");
+        }
+        cbTotalOutputValue -= nsmDelta;
+        if (!MoneyRange(cbTotalOutputValue)) {
+            return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+                REJECT_INVALID, "bad-cb-output-value-out-of-range");
+        }
+    }
+    cbTotalOutputValue += lockboxValue;
+    if (!MoneyRange(cbTotalOutputValue)) {
+        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, nHeight),
+            REJECT_INVALID, "bad-cb-output-value-out-of-range");
+    }
+    // ZIP 235: from NU7 the coinbase claims only the miner's share of the block's fees.
+    CAmount cbTotalInputValue = blockSubsidy + params.MinerFeeShare(nHeight, fees);
+    if (!MoneyRange(cbTotalInputValue)) {
+        return state.DoS(100, error("%s: coinbase input value out of range at height %d", __func__, nHeight),
+            REJECT_INVALID, "bad-cb-input-value-out-of-range");
+    }
+    if (cbTotalOutputValue > cbTotalInputValue) {
+        return state.DoS(100,
+            error("%s: coinbase pays too much (actual=%d vs limit=%d)", __func__,
+                cbTotalOutputValue - lockboxValue, cbTotalInputValue - lockboxValue),
+                REJECT_INVALID, "bad-cb-amount");
+    } else if (
+        params.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6) &&
+        cbTotalOutputValue != cbTotalInputValue
+    ) {
+        return state.DoS(100,
+            error(
+                "%s: coinbase pays the wrong amount (actual=%d vs expected=%d; lockbox value is %d)", __func__,
+                cbTotalOutputValue - lockboxValue,
+                cbTotalInputValue - lockboxValue,
+                lockboxValue),
+            REJECT_INVALID, "bad-cb-not-exact");
+    }
+    return true;
+}
+
 static int64_t nTimeVerify = 0;
 static int64_t nTimeConnect = 0;
 static int64_t nTimeIndex = 0;
@@ -4953,18 +5199,6 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     int64_t nTime1 = GetTimeMicros(); nTimeConnect += nTime1 - nTimeStart;
     LogPrint("bench", "      - Connect %u transactions: %.2fms (%.3fms/tx, %.3fms/txin) [%.2fs]\n", (unsigned)block.vtx.size(), 0.001 * (nTime1 - nTimeStart), 0.001 * (nTime1 - nTimeStart) / block.vtx.size(), nInputs <= 1 ? 0 : 0.001 * (nTime1 - nTimeStart) / (nInputs-1), nTimeConnect * 0.000001);
 
-    CAmount cbTotalOutputValue;
-    try {
-        cbTotalOutputValue = block.vtx[0].GetValueOut();
-    } catch (const std::runtime_error& e) {
-        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, pindex->nHeight),
-            REJECT_INVALID, "bad-cb-output-value-out-of-range");
-    }
-    cbTotalOutputValue += pindex->nLockboxValue;
-    if (!MoneyRange(cbTotalOutputValue)) {
-        return state.DoS(100, error("%s: coinbase output value out of range at height %d", __func__, pindex->nHeight),
-            REJECT_INVALID, "bad-cb-output-value-out-of-range");
-    }
     // ZIP 237: once reissuance starts, the block subsidy also pays out part of the NSM
     // value balance after the parent block.
     const std::optional<CAmount> parentNSMValueBalance =
@@ -4983,30 +5217,11 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
         }
         additionalSubsidy = consensusParams.AdditionalBlockSubsidy(pindex->nHeight, parentNSMValueBalance.value());
     }
-    // ZIP 235: from NU7 the coinbase claims only the miner's share of the block's fees.
-    CAmount cbTotalInputValue =
-        consensusParams.GetBlockSubsidy(pindex->nHeight) + additionalSubsidy +
-        consensusParams.MinerFeeShare(pindex->nHeight, nFees);
-    if (!MoneyRange(cbTotalInputValue)) {
-        return state.DoS(100, error("%s: coinbase input value out of range at height %d", __func__, pindex->nHeight),
-            REJECT_INVALID, "bad-cb-input-value-out-of-range");
-    }
-    if (cbTotalOutputValue > cbTotalInputValue) {
-        return state.DoS(100,
-            error("%s: coinbase pays too much (actual=%d vs limit=%d)", __func__,
-                cbTotalOutputValue - pindex->nLockboxValue, cbTotalInputValue - pindex->nLockboxValue),
-                REJECT_INVALID, "bad-cb-amount");
-    } else if (
-        consensusParams.NetworkUpgradeActive(pindex->nHeight, Consensus::UPGRADE_NU6) &&
-        cbTotalOutputValue != cbTotalInputValue
-    ) {
-        return state.DoS(100,
-            error(
-                "%s: coinbase pays the wrong amount (actual=%d vs expected=%d; lockbox value is %d)", __func__,
-                cbTotalOutputValue - pindex->nLockboxValue,
-                cbTotalInputValue - pindex->nLockboxValue,
-                pindex->nLockboxValue),
-            REJECT_INVALID, "bad-cb-not-exact");
+    if (!CheckCoinbaseClaim(
+            block.vtx[0], pindex->nHeight,
+            consensusParams.GetBlockSubsidy(pindex->nHeight) + additionalSubsidy,
+            nFees, pindex->nLockboxValue, consensusParams, state)) {
+        return false;
     }
 
     // ZIP 237: track the NSM value balance, which must never become negative.
@@ -6963,24 +7178,29 @@ static bool ContextualCheckBlockUnguarded(
     // section '6.8 Bitcoin Improvement Proposals').
     if (nHeight > 0)
     {
-        // TEMPORARY (lane coinbase-1 replaces this): a v7 coinbase transaction has no
-        // vin[0]; its coinbase bundle carries the block height.
+        // ZIP 248: a v7 coinbase transaction has no coinbase script. Its coinbase bundle's
+        // `blockHeight` MUST equal the block height, compared as an unsigned 32-bit value.
         if (block.vtx[0].IsV7()) {
-            return state.DoS(100, error("%s: v7 coinbase transactions are not supported yet", __func__),
-                             REJECT_INVALID, "bad-cb-v7-unsupported");
-        }
-        CScript expect = CScript() << nHeight;
-        if (block.vtx[0].vin[0].scriptSig.size() < expect.size() ||
-            !std::equal(expect.begin(), expect.end(), block.vtx[0].vin[0].scriptSig.begin())) {
-            return state.DoS(100, error("%s: block height mismatch in coinbase", __func__),
-                             REJECT_INVALID, "bad-cb-height");
+            const v7::V7Shape& shape = block.vtx[0].GetV7().GetShape();
+            if (!V7CoinbaseHeightIs(shape, nHeight)) {
+                return state.DoS(100, error("%s: v7 coinbase blockHeight %u is not the block height %d", __func__,
+                                            shape.block_height, nHeight),
+                                 REJECT_INVALID, "bad-cb-v7-height-mismatch");
+            }
+        } else {
+            CScript expect = CScript() << nHeight;
+            if (block.vtx[0].vin[0].scriptSig.size() < expect.size() ||
+                !std::equal(expect.begin(), expect.end(), block.vtx[0].vin[0].scriptSig.begin())) {
+                return state.DoS(100, error("%s: block height mismatch in coinbase", __func__),
+                                 REJECT_INVALID, "bad-cb-height");
+            }
         }
     }
 
     // ZIP 203: From NU5 onwards, nExpiryHeight is set to the block height in coinbase
     // transactions.
     if (consensusParams.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU5)) {
-        if (block.vtx[0].nExpiryHeight != nHeight) {
+        if (nHeight < 0 || block.vtx[0].nExpiryHeight != static_cast<uint32_t>(nHeight)) {
             return state.DoS(100, error("%s: block height mismatch in nExpiryHeight", __func__),
                              REJECT_INVALID, "bad-cb-height");
         }

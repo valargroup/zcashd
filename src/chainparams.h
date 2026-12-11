@@ -222,11 +222,12 @@ void UpdateFundingStreamParameters(
     std::optional<Consensus::FundingStream> fs);
 
 /**
- * Allows modifying the regtest one-time lockbox disbursement parameters.
+ * Allows modifying the regtest one-time lockbox disbursement parameters. `std::nullopt`
+ * removes the disbursement, so a test can restore the default.
  */
 void UpdateOnetimeLockboxDisbursementParameters(
     Consensus::OnetimeLockboxDisbursementIndex idx,
-    Consensus::OnetimeLockboxDisbursement ld);
+    std::optional<Consensus::OnetimeLockboxDisbursement> ld);
 
 /**
  * Allows modifying the regtest temporary Orchard disabling soft fork.

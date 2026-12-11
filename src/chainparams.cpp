@@ -1062,7 +1062,7 @@ public:
 
     void UpdateOnetimeLockboxDisbursementParameters(
         Consensus::OnetimeLockboxDisbursementIndex idx,
-        Consensus::OnetimeLockboxDisbursement ld)
+        std::optional<Consensus::OnetimeLockboxDisbursement> ld)
     {
         assert(idx >= Consensus::FIRST_ONETIME_LOCKBOX_DISBURSEMENT && idx < Consensus::MAX_ONETIME_LOCKBOX_DISBURSEMENTS);
         consensus.vOnetimeLockboxDisbursements[idx] = ld;
@@ -1244,7 +1244,7 @@ void UpdateFundingStreamParameters(
 
 void UpdateOnetimeLockboxDisbursementParameters(
     Consensus::OnetimeLockboxDisbursementIndex idx,
-    Consensus::OnetimeLockboxDisbursement ld)
+    std::optional<Consensus::OnetimeLockboxDisbursement> ld)
 {
     regTestParams.UpdateOnetimeLockboxDisbursementParameters(idx, ld);
 }

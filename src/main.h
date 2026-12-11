@@ -635,6 +635,59 @@ bool ContextualCheckBlock(const CBlock& block, CValidationState& state,
                           bool fCheckTransactions);
 
 /**
+ * What a ZIP 248 v7 coinbase transaction states about its block's issuance and fees.
+ * Zakura derives the same amounts in `V7CoinbaseIssuance`
+ * (zakura-chain/src/parameters/network/subsidy/v7_coinbase.rs).
+ */
+struct V7CoinbaseIssuance {
+    /** `blockSubsidy`: the block subsidy, including the ZIP 237 reissuance bonus. */
+    CAmount blockSubsidy = 0;
+    /**
+     * `mLockboxDeposits`: what the funding streams deposit into each lockbox, as
+     * (lockboxId, value) pairs, one per nonzero deposit, in ascending lockboxId.
+     */
+    std::vector<std::pair<uint32_t, CAmount>> lockboxDeposits;
+    /** The fees of the block's other transactions before ZIP 235; the fee delta. */
+    CAmount fees = 0;
+    /** `NSMFeeContribution(height)`: the part of `fees` that ZIP 235 removes. */
+    CAmount nsmFeeContribution = 0;
+
+    /**
+     * The coinbase delta: `blockSubsidy` less the deposits and `nsmFeeContribution`. It
+     * can be negative.
+     */
+    CAmount CoinbaseDelta() const;
+};
+
+/**
+ * Returns what a v7 coinbase transaction states for the block at `nHeight`, whose block
+ * subsidy is `blockSubsidy` (0 to MAX_MONEY) and whose other transactions pay `fees`
+ * (0 to MAX_MONEY).
+ */
+V7CoinbaseIssuance GetV7CoinbaseIssuance(
+    const Consensus::Params& params, int nHeight, CAmount blockSubsidy, CAmount fees);
+
+/**
+ * Checks that the coinbase transaction of the block at `nHeight` claims what the block
+ * issues: its total output value plus the lockbox change must equal `blockSubsidy` plus
+ * the miner's ZIP 235 share of `fees` from NU6, and must not exceed it before NU6. A v7
+ * coinbase transaction must also state the block height, `blockSubsidy`, the lockbox
+ * deposits, `fees` and its coinbase delta, as GetV7CoinbaseIssuance gives them (ZIP 248).
+ *
+ * `blockSubsidy` includes the ZIP 237 reissuance bonus, `fees` (0 to MAX_MONEY) is the
+ * total fee of the block's other transactions, and `lockboxValue` is the block's net
+ * change to the lockbox: the funding stream deposits less any ZIP 271 disbursement.
+ */
+bool CheckCoinbaseClaim(
+    const CTransaction& coinbase,
+    int nHeight,
+    CAmount blockSubsidy,
+    CAmount fees,
+    CAmount lockboxValue,
+    const Consensus::Params& params,
+    CValidationState& state);
+
+/**
  * How a given block should be checked.
  *
  * - `CheckAs::Block` applies all relevant block checks.
