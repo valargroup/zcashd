@@ -738,6 +738,7 @@ if test x$use_fuzz_main == xyes; then
     CXXFLAGS="$CXXFLAGS -DZCASH_FUZZ=1"
 fi
 
+NU8DIFF_CXX_LIBS=
 dnl libzcashd_nu8diff.so links every object into one shared library, so every object
 dnl needs -fPIC, and the PIE flags of a hardened build must stay out.
 if test x$use_nu8diff = xyes; then
@@ -749,6 +750,36 @@ if test x$use_nu8diff = xyes; then
   fi
   CFLAGS="$CFLAGS -fPIC"
   CXXFLAGS="$CXXFLAGS -fPIC"
+
+  dnl Probe the C++ standard/ABI library flags for linking libzcashd_nu8diff.so.
+  dnl TSan does not support -static-libstdc++, and -lc++abi is only used with libc++.
+  case $use_sanitizers in
+    *thread*)
+      ;;
+    *)
+      AX_CHECK_LINK_FLAG([-static-libstdc++],
+        [NU8DIFF_CXX_LIBS="$NU8DIFF_CXX_LIBS -static-libstdc++"],
+        [],
+        [-shared],
+        [AC_LANG_PROGRAM([[#include <stdexcept>]], [[try { throw std::runtime_error(""); } catch (const std::exception&) {}]])])
+      ;;
+  esac
+  AC_MSG_CHECKING([whether C++ standard library is libc++])
+  AC_COMPILE_IFELSE(
+    [AC_LANG_PROGRAM([[#include <cstddef>
+#ifndef _LIBCPP_VERSION
+#error not libcxx
+#endif]], [[]])],
+    [nu8diff_use_libcxx=yes],
+    [nu8diff_use_libcxx=no])
+  AC_MSG_RESULT([$nu8diff_use_libcxx])
+  if test x$nu8diff_use_libcxx = xyes; then
+    AX_CHECK_LINK_FLAG([-lc++abi],
+      [NU8DIFF_CXX_LIBS="$NU8DIFF_CXX_LIBS -lc++abi"],
+      [],
+      [-shared],
+      [AC_LANG_PROGRAM([[#include <stdexcept>]], [[try { throw std::runtime_error(""); } catch (const std::exception&) {}]])])
+  fi
 fi
 
 if test x$use_nu8diff_coverage = xyes; then
@@ -1269,6 +1300,7 @@ AC_SUBST(ZMQ_LIBS)
 AC_SUBST(HAVE_GMTIME_R)
 AC_SUBST(LIBZCASH_LIBS)
 AC_SUBST(NU8DIFF_COVERAGE_CXXFLAGS)
+AC_SUBST(NU8DIFF_CXX_LIBS)
 AC_SUBST(HAVE_FDATASYNC)
 AC_SUBST(HAVE_FULLFSYNC)
 AC_SUBST(HAVE_O_CLOEXEC)

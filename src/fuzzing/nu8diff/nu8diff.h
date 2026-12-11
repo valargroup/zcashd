@@ -21,7 +21,10 @@
  *   which is the order on the wire and in Common's `TxId`. The hex that RPCs show is
  *   that order reversed.
  * - The library is not thread-safe. Call it from one thread at a time.
- * - A pointer that a result returns stays valid until the next call of the same export.
+ * - A pointer that a result returns stays valid until the next call of the same export,
+ *   except that `nu8diff_coins_reset`, `nu8diff_coins_apply`, and `nu8diff_coins_undo`
+ *   share one report buffer: a `coins` pointer they return stays valid only until the
+ *   next call to any `nu8diff_coins_*` export.
  * - The library keeps zcashd-compat's signature and bundle caches across calls, as a
  *   node does, so that a wrong cache key shows up on a later input.
  *
@@ -217,7 +220,8 @@ typedef struct nu8diff_coins_result {
     /** Why the export stopped, or empty. */
     char reason[NU8DIFF_REASON_SIZE];
     /** Every spendable outpoint, read back from the flushed database, as a coin list
-     *  sorted by txid and index. */
+     *  sorted by txid and index. Valid until the next call to any `nu8diff_coins_*`
+     *  export. */
     const uint8_t* coins;
     /** The length of `coins`. */
     size_t coins_len;
@@ -348,14 +352,17 @@ uint32_t nu8diff_abi_version(void);
  * Selects `network` and sets its activation heights. `heights` holds
  * `NU8DIFF_UPGRADE_COUNT` entries indexed by `nu8diff_upgrade`; entries 0 and 1 are
  * ignored. An entry of `NU8DIFF_HEIGHT_DEFAULT` keeps the network's default, as does a
- * null `heights`. Regtest and Testnet accept other heights; Testnet's are a test-only
- * override for replaying a configured NU8 fork. Mainnet accepts only defaults.
+ * null `heights`. Regtest accepts other heights for `NU8DIFF_UPGRADE_OVERWINTER` through
+ * `NU8DIFF_UPGRADE_NU8`; Testnet accepts overrides for `NU8DIFF_UPGRADE_NU8` only (a
+ * test-only override for replaying a configured NU8 fork); Mainnet accepts only defaults.
+ * Every non-default height must be `NU8DIFF_HEIGHT_NEVER` or at least 1 (height 0 is
+ * rejected).
  *
- * The first call also starts the process state: libsodium, the secp256k1 context, and
- * the signature and bundle caches, and points the data directory at a new temporary
- * directory. Later calls reset every height to the values this call gives, so one call
- * fully determines the parameters. Heights must keep the upgrades in order: an upgrade
- * never activates before, or without, the one before it.
+ * The first call also starts the process state: libsodium, the secp256k1 context, the
+ * signature and bundle caches, and the zk-SNARK verifying keys, and points the data
+ * directory at a new temporary directory. Later calls reset every height to the values
+ * this call gives, so one call fully determines the parameters. Heights must keep the
+ * upgrades in order: an upgrade never activates before, or without, the one before it.
  */
 int32_t nu8diff_init(uint32_t network, const int32_t* heights);
 
@@ -369,8 +376,8 @@ int32_t nu8diff_check_tx(
     const uint8_t* tx, size_t tx_len, int32_t height, int32_t is_mined, nu8diff_verdict* out);
 
 /**
- * Checks the inputs of a transaction in a block at `height` whose median time past is
- * `mtp`, over a view that holds exactly `coins`: `IsFinalTx`, then
+ * Checks the inputs of a transaction in a block at `height` (at least 1) whose median
+ * time past is `mtp`, over a view that holds exactly `coins`: `IsFinalTx`, then
  * `ContextualCheckInputs` (with `Consensus::CheckTxInputs`) under the flags of `mode`,
  * running every script check inline. Fills `fee`.
  */
@@ -389,8 +396,9 @@ int32_t nu8diff_sigops(
     nu8diff_verdict* out);
 
 /** Replaces the coins database with an in-memory one (`fMemory`) that holds `coins`,
- *  clears the undo stack, and reports the set. Every coin height must be at least 1,
- *  because zcashd's undo data cannot restore a coin at height 0. */
+ *  clears the undo stack, and reports the set. Every coin height must be at least 1
+ *  (because zcashd's undo data cannot restore a coin at height 0), and every script must
+ *  be at most `MAX_SCRIPT_SIZE` bytes (the limit that `CScriptCompressor` preserves). */
 int32_t nu8diff_coins_reset(const uint8_t* coins, size_t coins_len, nu8diff_coins_result* out);
 
 /** Applies a transaction at `height` (at least 1) with `UpdateCoins`, keeps its undo
@@ -423,8 +431,8 @@ int32_t nu8diff_check_block(
 
 /**
  * Runs `IsStandardTx` at `height`, counts dust outputs, and computes the ZIP 317
- * logical actions, conventional fee, and unpaid actions at `fee`. `mempool-1` adds the
- * PQ policy checks that these calls do not reach.
+ * logical actions, conventional fee, and unpaid actions at `fee` (which must be in
+ * `[0, MAX_MONEY]`). `mempool-1` adds the PQ policy checks that these calls do not reach.
  */
 int32_t nu8diff_policy(
     const uint8_t* tx, size_t tx_len, int32_t height, int64_t fee, nu8diff_verdict* out);

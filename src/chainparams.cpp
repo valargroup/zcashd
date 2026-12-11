@@ -945,7 +945,9 @@ public:
 
     void UpdateNetworkUpgradeParametersForTesting(Consensus::UpgradeIndex idx, int nActivationHeight)
     {
-        assert(idx > Consensus::BASE_SPROUT && idx < Consensus::MAX_NETWORK_UPGRADES);
+        // Only NU8 has no constructor-derived state in CTestNetParams (funding streams,
+        // future timestamp soft fork height, etc.).
+        assert(idx == Consensus::UPGRADE_NU8);
         consensus.vUpgrades[idx].nActivationHeight = nActivationHeight;
     }
 };

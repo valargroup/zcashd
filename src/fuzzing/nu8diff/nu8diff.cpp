@@ -16,6 +16,7 @@
 #include "consensus/validation.h"
 #include "crypto/common.h"
 #include "crypto/sha256.h"
+#include "fs.h"
 #include "key.h"
 #include "main.h"
 #include "policy/policy.h"
@@ -38,19 +39,20 @@
 #include <rust/bridge.h>
 #include <rust/ffi_guard.h>
 #include <rust/history.h>
+#include <rust/init.h>
 #include <rust/transaction.h>
 
 #include <sodium.h>
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
-#include <limits>
-#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -66,7 +68,6 @@ namespace {
 
 bool g_processStarted = false;
 bool g_initialized = false;
-std::optional<std::string> g_network;
 /** Each network's default activation heights, captured before the first override. */
 std::map<std::string, std::array<int, NU8DIFF_UPGRADE_COUNT>> g_defaultHeights;
 
@@ -76,61 +77,79 @@ struct Stop {
     std::string reason;
 };
 
-void CopyReason(char (&dst)[NU8DIFF_REASON_SIZE], const std::string& reason)
+void CopyReason(char (&dst)[NU8DIFF_REASON_SIZE], const char* msg) noexcept
 {
-    size_t n = std::min(reason.size(), sizeof(dst) - 1);
-    std::memcpy(dst, reason.data(), n);
+    if (msg == nullptr) {
+        dst[0] = '\0';
+        return;
+    }
+    const char* end = static_cast<const char*>(std::memchr(msg, '\0', sizeof(dst) - 1));
+    size_t n = end != nullptr ? static_cast<size_t>(end - msg) : sizeof(dst) - 1;
+    if (n > 0) {
+        std::memcpy(dst, msg, n);
+    }
     dst[n] = '\0';
 }
 
-bool MentionsRustPanic(const std::string& what)
+void CopyReason(char (&dst)[NU8DIFF_REASON_SIZE], const std::string& reason) noexcept
+{
+    size_t n = std::min(reason.size(), sizeof(dst) - 1);
+    if (n > 0) {
+        std::memcpy(dst, reason.data(), n);
+    }
+    dst[n] = '\0';
+}
+
+bool MentionsRustPanic(const char* what) noexcept
+{
+    return what != nullptr && std::strstr(what, RUST_PANIC_PREFIX) != nullptr;
+}
+
+bool MentionsRustPanic(const std::string& what) noexcept
 {
     return what.find(RUST_PANIC_PREFIX) != std::string::npos;
 }
 
-/** Maps the exception in flight to a stage and a reason. */
-Stop StopForCurrentException()
-{
-    try {
-        throw;
-    } catch (const Stop& stop) {
-        return stop;
-    } catch (const RustPanicError& e) {
-        return {NU8DIFF_STAGE_FATAL, e.what()};
-    } catch (const rust::Error& e) {
-        return {IsRustPanic(e) ? NU8DIFF_STAGE_FATAL : NU8DIFF_STAGE_BRIDGE, e.what()};
-    } catch (const std::exception& e) {
-        // A bundle parse error reaches C++ as std::ios_base::failure, with the Rust
-        // message, a caught panic included, inside.
-        return {MentionsRustPanic(e.what()) ? NU8DIFF_STAGE_FATAL : NU8DIFF_STAGE_EXCEPTION, e.what()};
-    } catch (...) {
-        return {NU8DIFF_STAGE_EXCEPTION, "unknown exception"};
-    }
-}
-
 /**
  * Runs `body` for an export whose result is `out`: zeroes `out`, checks that the library
- * is initialized, and turns every exception into a stage. Never throws.
+ * is initialized, and turns every exception into a stage without allocating in the catch
+ * path. Never throws.
  */
 template <typename Out, typename Body>
-int32_t RunExport(Out* out, Body&& body, bool needsInit = true)
+int32_t RunExport(Out* out, Body&& body, bool needsInit = true) noexcept
 {
     if (out == nullptr) {
         return NU8DIFF_STAGE_BAD_ARGUMENT;
     }
     std::memset(out, 0, sizeof(*out));
-    Stop result{NU8DIFF_STAGE_OK, ""};
     try {
         if (needsInit && !g_initialized) {
-            throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "nu8diff_init has not been called"};
+            out->stage = NU8DIFF_STAGE_BAD_ARGUMENT;
+            CopyReason(out->reason, "nu8diff_init has not been called");
+            return out->stage;
         }
         body(*out);
+        out->stage = NU8DIFF_STAGE_OK;
+        return out->stage;
+    } catch (const Stop& stop) {
+        out->stage = stop.stage;
+        CopyReason(out->reason, stop.reason);
+    } catch (const RustPanicError& e) {
+        out->stage = NU8DIFF_STAGE_FATAL;
+        CopyReason(out->reason, e.what());
+    } catch (const rust::Error& e) {
+        out->stage = IsRustPanic(e) ? NU8DIFF_STAGE_FATAL : NU8DIFF_STAGE_BRIDGE;
+        CopyReason(out->reason, e.what());
+    } catch (const std::exception& e) {
+        // A bundle parse error reaches C++ as std::ios_base::failure, with the Rust
+        // message, a caught panic included, inside.
+        out->stage = MentionsRustPanic(e.what()) ? NU8DIFF_STAGE_FATAL : NU8DIFF_STAGE_EXCEPTION;
+        CopyReason(out->reason, e.what());
     } catch (...) {
-        result = StopForCurrentException();
+        out->stage = NU8DIFF_STAGE_EXCEPTION;
+        CopyReason(out->reason, "unknown exception");
     }
-    out->stage = result.stage;
-    CopyReason(out->reason, result.reason);
-    return result.stage;
+    return out->stage;
 }
 
 /** Throws the stage of a rejecting `state`. A caught Rust panic that a check mapped to
@@ -155,12 +174,20 @@ void RequireBytes(const uint8_t* bytes, size_t len)
     }
 }
 
+/** Validates `(bytes, len)` and normalizes empty buffers to a non-null dummy byte so
+ *  neither `std::memcpy`, `CDataStream`, nor Rust `slice::from_raw_parts` sees `nullptr`. */
+const uint8_t* NonNullBytes(const uint8_t* bytes, size_t len)
+{
+    RequireBytes(bytes, len);
+    static const uint8_t empty = 0;
+    return len == 0 ? &empty : bytes;
+}
+
 /** Deserializes `T` from exactly `len` bytes, or throws a parse stage. */
 template <typename T>
 T ParseExact(const uint8_t* bytes, size_t len)
 {
-    RequireBytes(bytes, len);
-    const char* begin = reinterpret_cast<const char*>(bytes);
+    const char* begin = reinterpret_cast<const char*>(NonNullBytes(bytes, len));
     CDataStream ss(begin, begin + len, SER_NETWORK, PROTOCOL_VERSION);
     T value;
     try {
@@ -234,7 +261,7 @@ class Reader
     size_t left;
 
 public:
-    Reader(const uint8_t* bytes, size_t len) : p(bytes), left(len) { RequireBytes(bytes, len); }
+    Reader(const uint8_t* bytes, size_t len) : p(NonNullBytes(bytes, len)), left(len) {}
 
     size_t Left() const { return left; }
 
@@ -295,6 +322,9 @@ std::vector<Coin> ParseCoins(const uint8_t* bytes, size_t len)
 /** Writes `coins` into `view`, one `CCoins` per txid. */
 void AddCoins(CCoinsViewCache& view, const std::vector<Coin>& coins)
 {
+    // Cap total allocated vout slots across all txids to bound memory against sparse indices.
+    constexpr size_t MAX_TOTAL_SLOTS = MAX_TX_SIZE_AFTER_SAPLING / 9;
+    size_t totalSlots = 0;
     struct CoinGroup {
         CCoins entry;
         uint32_t legacyEnd = 0;
@@ -311,11 +341,16 @@ void AddCoins(CCoinsViewCache& view, const std::vector<Coin>& coins)
             throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "coins of one txid differ in height or coinbase flag"};
         }
         // No transaction within the size limit has this many outputs.
-        if (c.index >= MAX_TX_SIZE_AFTER_SAPLING / 9) {
+        if (c.index >= MAX_TOTAL_SLOTS) {
             throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "coin index out of range"};
         }
         if (entry.vout.size() <= c.index) {
-            entry.vout.resize(c.index + 1);
+            size_t needed = static_cast<size_t>(c.index) + 1 - entry.vout.size();
+            if (needed > MAX_TOTAL_SLOTS - totalSlots) {
+                throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "total coin slots out of range"};
+            }
+            totalSlots += needed;
+            entry.vout.resize(static_cast<size_t>(c.index) + 1);
         }
         if (!entry.vout[c.index].IsNull()) {
             throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "duplicate coin"};
@@ -441,6 +476,20 @@ public:
     }
 };
 
+/** Removes the temporary data directory created by `StartProcess` at exit. Declared
+ *  before `g_coins` so `g_coins` is destroyed first. */
+struct TempDataDir {
+    fs::path path;
+    ~TempDataDir()
+    {
+        if (!path.empty()) {
+            boost::system::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    }
+};
+TempDataDir g_tempDataDir;
+
 /** The coins state of the coins exports. */
 struct CoinsState {
     std::unique_ptr<CoinsDB> db;
@@ -461,7 +510,7 @@ void FlushCoins(CCoinsViewCache& cache)
     }
 }
 
-/** Reads every coin back from the database and reports the undo depth. */
+/** Reads every coin back from `g_coins.db` and populates `out`. */
 void ReportCoins(nu8diff_coins_result& out)
 {
     g_coins.report = g_coins.db->Report();
@@ -493,7 +542,9 @@ void StartProcess()
         if (mkdtemp(tmpl.data()) == nullptr) {
             throw Stop{NU8DIFF_STAGE_EXCEPTION, "mkdtemp failed for " + tmpl};
         }
+        g_tempDataDir.path = tmpl;
         mapArgs["-datadir"] = tmpl;
+        ClearDatadirCache();
     }
     dataDirSet = true;
     static bool sodiumStarted = false;
@@ -513,6 +564,11 @@ void StartProcess()
         cachesStarted = true;
         InitSignatureCache(DEFAULT_MAX_SIG_CACHE_SIZE * ((size_t)1 << 20));
         bundlecache::init(DEFAULT_MAX_SIG_CACHE_SIZE * ((size_t)1 << 20));
+    }
+    static bool paramsStarted = false;
+    if (!paramsStarted) {
+        paramsStarted = true;
+        init::zksnark_params(rust::String(), false);
     }
     g_processStarted = true;
 }
@@ -551,7 +607,7 @@ rust::Slice<const uint8_t> Slice(const uint8_t* bytes, size_t len)
 RustDataStream StreamOf(Reader& r)
 {
     size_t n = r.Left();
-    const char* begin = reinterpret_cast<const char*>(r.Take(n));
+    const char* begin = reinterpret_cast<const char*>(Slice(r.Take(n), n).data());
     return RustDataStream(begin, begin + n, SER_NETWORK, PROTOCOL_VERSION);
 }
 
@@ -561,7 +617,9 @@ std::array<uint8_t, N> Padded(Reader& r)
 {
     std::array<uint8_t, N> a{};
     size_t n = std::min(N, r.Left());
-    std::memcpy(a.data(), r.Take(n), n);
+    if (n > 0) {
+        std::memcpy(a.data(), r.Take(n), n);
+    }
     return a;
 }
 
@@ -634,7 +692,7 @@ void CallBridge(uint32_t entry, Reader& r)
     }
     case NU8DIFF_BRIDGE_TRANSACTION_DIGESTS: {
         size_t n = r.Left();
-        const uint8_t* bytes = r.Take(n);
+        const uint8_t* bytes = Slice(r.Take(n), n).data();
         uint256 txid, authDigest;
         uint8_t status = zcash_transaction_digests(bytes, n, txid.begin(), authDigest.begin());
         if (status == ZCASH_TX_DIGESTS_PANICKED) {
@@ -675,9 +733,10 @@ void CallBridge(uint32_t entry, Reader& r)
         auto sighash = Padded<32>(r);
         RustDataStream ss = StreamOf(r);
         auto bundle = sapling::parse_v5_bundle(*ToRustStream(ss));
-        auto validator = sapling::init_batch_validator(true);
-        validator->check_bundle(std::move(bundle), sighash);
-        validator->validate();
+        auto validator = sapling::init_batch_validator(false);
+        if (validator->check_bundle(std::move(bundle), sighash)) {
+            validator->validate();
+        }
         return;
     }
     case NU8DIFF_BRIDGE_ORCHARD_ADD_BUNDLE: {
@@ -685,7 +744,7 @@ void CallBridge(uint32_t entry, Reader& r)
         auto sighash = Padded<32>(r);
         RustDataStream ss = StreamOf(r);
         auto bundle = orchard_bundle::parse(*ToRustStream(ss), branch, orchard::BundleFormat::V5);
-        auto validator = orchard::init_batch_validator(true, orchard::OrchardCircuitVersion::PostNu6_3);
+        auto validator = orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
         validator->add_bundle(std::move(bundle), sighash);
         validator->validate();
         return;
@@ -737,13 +796,13 @@ void CallBridge(uint32_t entry, Reader& r)
     case NU8DIFF_BRIDGE_V7_SAPLING_CHECK_BUNDLE_DIGESTS: {
         auto tx = ParseV7(r);
         auto pre = v7::precompute(*tx, Slice(nullptr, 0), Slice(nullptr, 0));
-        sapling::init_batch_validator(true)->check_bundle_digests(tx->sapling_bundle(), *pre);
+        sapling::init_batch_validator(false)->check_bundle_digests(tx->sapling_bundle(), *pre);
         return;
     }
     case NU8DIFF_BRIDGE_V7_ORCHARD_ADD_BUNDLE_DIGESTS: {
         auto tx = ParseV7(r);
         auto pre = v7::precompute(*tx, Slice(nullptr, 0), Slice(nullptr, 0));
-        orchard::init_batch_validator(true, orchard::OrchardCircuitVersion::PostNu6_3)
+        orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3)
             ->add_bundle_digests(tx->orchard_bundle(), *pre, orchard::OrchardValuePool::Orchard);
         return;
     }
@@ -801,7 +860,10 @@ int32_t nu8diff_init(uint32_t network, const int32_t* heights)
                 if (chain == CBaseChainParams::MAIN) {
                     throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "Mainnet accepts only default heights"};
                 }
-                if (heights[idx] < NU8DIFF_HEIGHT_NEVER) {
+                if (chain == CBaseChainParams::TESTNET && idx != Consensus::UPGRADE_NU8) {
+                    throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "Testnet accepts only NU8 height overrides"};
+                }
+                if (heights[idx] != NU8DIFF_HEIGHT_NEVER && heights[idx] < 1) {
                     throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, strprintf("bad height for upgrade %d", idx)};
                 }
                 wanted[idx] = heights[idx];
@@ -822,7 +884,6 @@ int32_t nu8diff_init(uint32_t network, const int32_t* heights)
                 SetHeight(chain, static_cast<Consensus::UpgradeIndex>(idx), wanted[idx]);
             }
         }
-        g_network = chain;
         g_initialized = true;
     }, false);
 }
@@ -865,6 +926,9 @@ int32_t nu8diff_check_inputs(
     nu8diff_verdict* out)
 {
     return RunExport(out, [&](nu8diff_verdict& v) {
+        if (height < 1) {
+            throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "the spend height must be at least 1"};
+        }
         if (mode != NU8DIFF_MODE_BLOCK && mode != NU8DIFF_MODE_MEMPOOL) {
             throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, strprintf("unknown mode %d", mode)};
         }
@@ -937,7 +1001,7 @@ int32_t nu8diff_sigops(
         CTransaction parsed = ParseTx(tx, tx_len, v);
         std::vector<Coin> spent = ParseCoins(coins, coins_len);
         v.legacy_sigops = GetLegacySigOpCount(parsed);
-        if (parsed.nVersion >= 7) {
+        if (parsed.fOverwintered && parsed.nVersion >= 7) {
             throw Stop{NU8DIFF_STAGE_UNAVAILABLE, "v7::pq_sigops: scripts-1 wires it to codec-1's V7Data"};
         }
         if (parsed.IsCoinBase()) {
@@ -961,14 +1025,21 @@ int32_t nu8diff_coins_reset(const uint8_t* coins, size_t coins_len, nu8diff_coin
             if (c.height < 1) {
                 throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "coin height must be at least 1 to be undone"};
             }
+            if (c.script.size() > MAX_SCRIPT_SIZE) {
+                throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "coin script exceeds MAX_SCRIPT_SIZE"};
+            }
         }
-        auto db = std::make_unique<CoinsDB>();
-        CCoinsViewCache cache(db.get());
+        auto nextDB = std::make_unique<CoinsDB>();
+        CCoinsViewCache cache(nextDB.get());
         AddCoins(cache, parsed);
         FlushCoins(cache);
+        std::vector<uint8_t> report = nextDB->Report();
+        g_coins.db = std::move(nextDB);
         g_coins.applied.clear();
-        g_coins.db = std::move(db);
-        ReportCoins(r);
+        g_coins.report = std::move(report);
+        r.coins = g_coins.report.data();
+        r.coins_len = g_coins.report.size();
+        r.undo_depth = 0;
     });
 }
 
@@ -1007,8 +1078,10 @@ int32_t nu8diff_coins_apply(
         UpdateCoins(parsed, cache, undo, height);
         CDataStream ss(SER_DISK, CLIENT_VERSION);
         ss << undo;
-        g_coins.applied.push_back({parsed, height, std::vector<unsigned char>(ss.begin(), ss.end())});
+        CoinsState::Applied entry{parsed, height, std::vector<unsigned char>(ss.begin(), ss.end())};
+        g_coins.applied.reserve(g_coins.applied.size() + 1);
         FlushCoins(cache);
+        g_coins.applied.push_back(std::move(entry));
         ReportCoins(r);
     });
 }
@@ -1123,6 +1196,9 @@ int32_t nu8diff_policy(
 {
     return RunExport(out, [&](nu8diff_verdict& v) {
         RequireHeight(height);
+        if (!MoneyRange(fee)) {
+            throw Stop{NU8DIFF_STAGE_BAD_ARGUMENT, "fee out of range"};
+        }
         CTransaction parsed = ParseTx(tx, tx_len, v);
         for (const CTxOut& txout : parsed.vout) {
             if (txout.IsDust()) {

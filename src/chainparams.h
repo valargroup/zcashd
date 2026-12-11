@@ -244,9 +244,11 @@ std::optional<std::string> ParseNetworkUpgradeParam(
 std::optional<std::string> ConfigureTestnetFromArgs();
 
 /**
- * For tests only: sets an activation height of the Testnet parameters, so that a harness
- * can replay a Testnet fork at a configured height (libzcashd_nu8diff.so). Values that
- * the Testnet constructor derives from a height are not derived again.
+ * For tests only: sets the NU8 activation height of the Testnet parameters, so that a
+ * harness can replay a Testnet fork at a configured NU8 height (libzcashd_nu8diff.so).
+ * Only `Consensus::UPGRADE_NU8` is accepted, because earlier Testnet upgrades have
+ * constructor-derived state (such as funding streams and `nFutureTimestampSoftForkHeight`)
+ * that is not recomputed.
  */
 void UpdateTestnetNetworkUpgradeParametersForTesting(Consensus::UpgradeIndex idx, int nActivationHeight);
 
