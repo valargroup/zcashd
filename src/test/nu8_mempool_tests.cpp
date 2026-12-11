@@ -8,6 +8,7 @@
 #include "chainparams.h"
 #include "coins.h"
 #include "consensus/upgrades.h"
+#include "core_io.h"
 #include "hash.h"
 #include "key.h"
 #include "main.h"
@@ -15,7 +16,9 @@
 #include "policy/policy.h"
 #include "protocol.h"
 #include "script/standard.h"
+#include "test/test_util.h"
 #include "txmempool.h"
+#include "univalue.h"
 #include "zip317.h"
 
 #include <rust/bridge.h>
@@ -389,6 +392,16 @@ struct Nu8MempoolSetup : public Nu8ChainSetup {
         LOCK(mempool.cs);
         std::list<CTransaction> removed;
         mempool.remove(tx, removed, true);
+    }
+
+    /** Runs CTxMemPool::check unconditionally against the current chain tip coins view. */
+    static void CheckMempool()
+    {
+        LOCK(cs_main);
+        const uint32_t previous = mempool.GetCheckFrequency();
+        mempool.setSanityCheck(1.0);
+        mempool.check(pcoinsTip);
+        mempool.setSanityCheck(previous ? 1.0 : 0.0);
     }
 };
 
@@ -895,6 +908,96 @@ BOOST_AUTO_TEST_CASE(reorg_keeps_packages_within_three)
     BOOST_CHECK(InPool(tx0.tx) && InPool(tx1.tx) && InPool(tx2.tx));
     BOOST_CHECK(!InPool(tx3.tx));
     BOOST_CHECK_EQUAL(mempool.size(), 3u);
+    CheckMempool();
+}
+
+// case-148 (nu8-334): a two-block reorg cannot leave a package of more than three either.
+// Block 1 mines tx0 -> tx1 and block 2 mines tx2 -> tx3 spending tx1. Invalidating block 1
+// disconnects block 2 first (leaving {tx2, tx3} in the mempool) and then block 1
+// (linking tx1 -> tx2 into a four-tx chain), so RemoveOverfullPackages drops tx2 and tx3.
+BOOST_AUTO_TEST_CASE(two_block_reorg_keeps_packages_within_three)
+{
+    Fund(2);
+    MineEmptyTo(NU8_HEIGHT);
+    auto spend = [&](const Input& from) {
+        Spend s;
+        s.legacy.push_back(from);
+        s.outputs.push_back(LegacyOutput(from.coin.nValue - FEE, P2shOpTrue()));
+        s.fee = FEE;
+        return s.Build();
+    };
+    auto coin = [](const Spend& s) {
+        return Input{COutPoint(s.tx.GetHash(), 0), CTxOut(s.tx.vout[0].nValue, P2shOpTrue()), P2shOpTrueScriptSig()};
+    };
+
+    const Spend tx0 = spend(FundInput(0));
+    const Spend tx1 = spend(coin(tx0));
+    MineRequired({tx0.tx, tx1.tx}, 2 * FEE);
+    CBlockIndex* const block1 = chainActive.Tip();
+
+    const Spend tx2 = spend(coin(tx1));
+    const Spend tx3 = spend(coin(tx2));
+    MineRequired({tx2.tx, tx3.tx}, 2 * FEE);
+    BOOST_REQUIRE_EQUAL(chainActive.Height(), NU8_HEIGHT + 2);
+
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_REQUIRE(InvalidateBlock(state, Params(), block1));
+    }
+    BOOST_CHECK_EQUAL(chainActive.Height(), NU8_HEIGHT);
+    BOOST_CHECK(InPool(tx0.tx) && InPool(tx1.tx));
+    BOOST_CHECK(!InPool(tx2.tx) && !InPool(tx3.tx));
+    BOOST_CHECK_EQUAL(mempool.size(), 2u);
+    CheckMempool();
+}
+
+// case-148 (nu8-334): RemoveOverfullPackages handles PQ spends and shared descendants
+// across a reorg without leaving dangling links or exceeding three transactions.
+BOOST_AUTO_TEST_CASE(pq_spend_reorg_keeps_packages_within_three)
+{
+    Fund(2);
+    MineEmptyTo(NU8_HEIGHT);
+    const Seed seedA = KeySeed(65), seedB = KeySeed(66), seedC = KeySeed(67);
+    const CScript bodyA = SingleKeyBody(KeyOf(seedA));
+    const CScript bodyB = SingleKeyBody(KeyOf(seedB));
+    const CScript bodyC = SingleKeyBody(KeyOf(seedC));
+    const CAmount value = 1000000;
+
+    // A block mines a 3-tx PQ chain p0 -> p1 -> p2, where p2 creates two PQ outputs.
+    const Spend p0 = PayToPqSpend(FundInput(0), {bodyA}, value);
+    const Spend p1 = SignedPqSpend(PqChild(p0, 0, value, bodyA), seedA,
+                                   {PqOutput(value - FEE, CommitmentTo(bodyB))}, FEE);
+    const CAmount splitValue = (value - 2 * FEE) / 2;
+    const Spend p2 = SignedPqSpend(PqChild(p1, 0, value - FEE, bodyB), seedB,
+                                   {PqOutput(splitValue, CommitmentTo(bodyC)),
+                                    PqOutput(splitValue, CommitmentTo(bodyC))}, FEE);
+    MineRequired({p0.tx, p1.tx, p2.tx}, 3 * FEE);
+
+    // Two PQ mempool spends of p2, where p4 also spends p3 (so removing p3 recursively
+    // removes p4 too, exercising the already-removed child skip in RemoveOverfullPackages).
+    const Spend p3 = SignedPqSpend(PqChild(p2, 0, splitValue, bodyC), seedC,
+                                   {PqOutput(splitValue - FEE, CommitmentTo(bodyC))}, FEE);
+    BOOST_REQUIRE_EQUAL(Submit(p3.tx).value_or("accepted"), "accepted");
+
+    Spend p4;
+    p4.pq = {PqChild(p2, 1, splitValue, bodyC), PqChild(p3, 0, splitValue - FEE, bodyC)};
+    p4.outputs = {LegacyOutput(2 * splitValue - 3 * FEE, P2shOpTrue())};
+    p4.fee = 2 * FEE;
+    p4.Build();
+    p4.SignSingleKey(0, seedC);
+    p4.SignSingleKey(1, seedC);
+    BOOST_REQUIRE_EQUAL(Submit(p4.tx).value_or("accepted"), "accepted");
+
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_REQUIRE(InvalidateBlock(state, Params(), chainActive.Tip()));
+    }
+    BOOST_CHECK(InPool(p0.tx) && InPool(p1.tx) && InPool(p2.tx));
+    BOOST_CHECK(!InPool(p3.tx) && !InPool(p4.tx));
+    BOOST_CHECK_EQUAL(mempool.size(), 3u);
+    CheckMempool();
 }
 
 // case-149 (nu8-153): of two spends of one PQ coin, the mempool keeps the first; the
@@ -996,6 +1099,46 @@ BOOST_AUTO_TEST_CASE(expiry_removes_without_expiring_soon)
             BOOST_CHECK(!Serves(*peer, WtxInv(txs[0])));
         }
     }
+}
+
+// sendrawtransaction enforces the same expiry boundary as P2P: it accepts transactions
+// expiring within TX_EXPIRING_SOON_THRESHOLD blocks and rejects expired transactions with
+// tx-overwinter-expired.
+BOOST_AUTO_TEST_CASE(sendrawtransaction_accepts_expiring_soon_and_rejects_expired)
+{
+    Fund(3);
+    MineEmptyTo(NU8_HEIGHT);
+    const int tip = chainActive.Height();
+    auto withExpiry = [&](uint32_t coin, uint32_t expiryHeight) {
+        Spend spend;
+        const Input from = FundInput(coin);
+        spend.legacy.push_back(from);
+        spend.outputs = {LegacyOutput(from.coin.nValue - FEE, P2shOpTrue())};
+        spend.fee = FEE;
+        spend.expiryHeight = expiryHeight;
+        return spend.Build().tx;
+    };
+
+    const CTransaction expiringNext = withExpiry(0, tip + 1);
+    const CTransaction expiringSoon = withExpiry(1, tip + TX_EXPIRING_SOON_THRESHOLD);
+    const CTransaction alreadyExpired = withExpiry(2, tip);
+
+    const UniValue resNext = CallRPC("sendrawtransaction " + EncodeHexTx(expiringNext));
+    BOOST_CHECK_EQUAL(resNext.get_str(), expiringNext.GetHash().GetHex());
+    BOOST_CHECK(InPool(expiringNext));
+
+    const UniValue resSoon = CallRPC("sendrawtransaction " + EncodeHexTx(expiringSoon));
+    BOOST_CHECK_EQUAL(resSoon.get_str(), expiringSoon.GetHash().GetHex());
+    BOOST_CHECK(InPool(expiringSoon));
+
+    CheckRPCThrows("sendrawtransaction " + EncodeHexTx(alreadyExpired), "16: tx-overwinter-expired");
+    BOOST_CHECK(!InPool(alreadyExpired));
+
+    // Once the tip reaches expiringNext's expiry height, it is evicted and rejected as expired.
+    MineRequired({});
+    BOOST_CHECK(!InPool(expiringNext));
+    BOOST_CHECK(InPool(expiringSoon));
+    CheckRPCThrows("sendrawtransaction " + EncodeHexTx(expiringNext), "16: tx-overwinter-expired");
 }
 
 // case-175 (nu8-10, nu8-128): from tip H - 6 to tip H - 1, a v5 transaction for NU7 is

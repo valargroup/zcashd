@@ -260,14 +260,22 @@ void CTxMemPool::RemoveOverfullPackages(const std::vector<uint256>& resurrected,
         if (it == mapTx.end() || CountPackage({it}, limit + 1) <= limit) {
             continue;
         }
-        std::vector<CTransaction> children;
+        std::vector<uint256> children;
         for (const txiter& child : GetMemPoolChildren(it)) {
-            if (!fromBlock.count(child->GetTx().GetHash())) {
-                children.push_back(child->GetTx());
+            const uint256& childHash = child->GetTx().GetHash();
+            if (!fromBlock.count(childHash)) {
+                children.push_back(childHash);
             }
         }
-        for (const CTransaction& child : children) {
-            remove(child, removed, true);
+        for (const uint256& childHash : children) {
+            const txiter childIt = mapTx.find(childHash);
+            if (childIt == mapTx.end()) {
+                continue;
+            }
+            const CTransaction childTx = childIt->GetTx();
+            std::list<CTransaction> childRemoved;
+            remove(childTx, childRemoved, true);
+            removed.splice(removed.end(), childRemoved);
         }
     }
 }
@@ -695,11 +703,9 @@ void CTxMemPool::remove(const CTransaction &origTx, std::list<CTransaction>& rem
         }
         for (txiter it : setAllRemoves) {
             removed.push_back(it->GetTx());
+            limitSet->remove(it->GetTx().GetHash());
         }
         RemoveStaged(setAllRemoves);
-        for (CTransaction tx : removed) {
-            limitSet->remove(tx.GetHash());
-        }
     }
 }
 

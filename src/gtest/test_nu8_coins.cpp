@@ -873,7 +873,7 @@ TEST(NU8Coins, PqHeavyMempoolCostAndDynamicUsage) {
     EXPECT_GE(usage, kLargeScriptLen);
     EXPECT_GT(usage, static_cast<size_t>(MIN_TX_COST));
 
-    const CAmount convFee = tx.GetConventionalFee();
+    const CAmount convFee = tx.GetMempoolConventionalFee();
     const auto [costFull, weightFull] = MempoolCostAndEvictionWeight(tx, convFee);
     EXPECT_EQ(costFull, static_cast<int64_t>(usage));
     EXPECT_EQ(weightFull, costFull);

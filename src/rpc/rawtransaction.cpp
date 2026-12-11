@@ -891,7 +891,9 @@ UniValue createrawtransaction(const UniValue& params, bool fHelp)
             if (nExpiryHeight < 0 || nExpiryHeight >= TX_EXPIRY_HEIGHT_THRESHOLD) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Invalid parameter, expiryheight must be nonnegative and less than %d.", TX_EXPIRY_HEIGHT_THRESHOLD));
             }
-            // DoS mitigation: reject transactions expiring soon
+            // Guardrail for newly constructed transactions: avoid creating transactions
+            // that expire too soon to mine reliably (even though sendrawtransaction and
+            // the mempool admit expiring-soon transactions, matching Zakura).
             if (nExpiryHeight != 0 && nextBlockHeight + TX_EXPIRING_SOON_THRESHOLD > nExpiryHeight) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER,
                     strprintf("Invalid parameter, expiryheight should be at least %d to avoid transaction expiring soon",
@@ -1437,19 +1439,6 @@ UniValue sendrawtransaction(const UniValue& params, bool fHelp)
     uint256 hashTx = tx.GetHash();
 
     auto chainparams = Params();
-
-    // DoS mitigation: reject transactions expiring soon
-    if (tx.nExpiryHeight > 0) {
-        int nextBlockHeight = chainActive.Height() + 1;
-        if (chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_OVERWINTER)) {
-            if (nextBlockHeight + TX_EXPIRING_SOON_THRESHOLD > tx.nExpiryHeight) {
-                throw JSONRPCError(RPC_TRANSACTION_REJECTED,
-                    strprintf("tx-expiring-soon: expiryheight is %d but should be at least %d to avoid transaction expiring soon",
-                    tx.nExpiryHeight,
-                    nextBlockHeight + TX_EXPIRING_SOON_THRESHOLD));
-            }
-        }
-    }
 
     bool fOverrideFees = false;
     if (params.size() > 1)
