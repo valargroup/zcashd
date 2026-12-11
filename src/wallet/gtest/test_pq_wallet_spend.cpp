@@ -17,6 +17,7 @@
 #include "txmempool.h"
 #include "util/test.h"
 #include "version.h"
+#include "wallet/asyncrpcoperation_shieldcoinbase.h"
 #include "wallet/db.h"
 #include "wallet/pq_wallet.h"
 #include "wallet/wallet.h"
@@ -279,11 +280,37 @@ public:
         return keyId;
     }
 
-    ZTXOSelector PqSelector(uint32_t index = 0)
+    /** Mines a v7 coinbase that pays `value` to the account's key at `index`, then matures it. */
+    CTransaction MinePqCoinbase(uint32_t index, CAmount value, int confirmations = COINBASE_MATURITY)
+    {
+        auto commitment = IssuePq(index).GetPqReceiver().value().commitment;
+        auto builder = v7_test::new_builder();
+        builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
+        builder->set_coinbase(chainActive.Height() + 1, value, {}, {}, 0, {});
+        builder->add_pq_output(value, RawBytes(commitment));
+        auto coinbase = Parse(builder->build());
+        EXPECT_TRUE(coinbase.IsCoinBase());
+        MineAndSync(coinbase, confirmations);
+        return coinbase;
+    }
+
+    COutPoint FundPqCoinbase(uint32_t index, CAmount value)
+    {
+        auto coinbase = MinePqCoinbase(index, value);
+        return COutPoint(coinbase.GetHash(), coinbase.vout.size());
+    }
+
+    SpendableInputs Spendable(const ZTXOSelector& selector, int minDepth = 1)
+    {
+        WalletTxBuilder builder(Params(), minRelayTxFee);
+        return builder.FindAllSpendableInputs(wallet, selector, minDepth);
+    }
+
+    ZTXOSelector PqSelector(uint32_t index = 0, TransparentCoinbasePolicy coinbase = TransparentCoinbasePolicy::Allow)
     {
         LOCK2(cs_main, wallet.cs_wallet);
         auto selector = wallet.ZTXOSelectorForAddress(
-            IssuePq(index), true, TransparentCoinbasePolicy::Allow,
+            IssuePq(index), true, coinbase,
             UnifiedAccountSpendingPolicy::AnyAddresses);
         EXPECT_TRUE(selector.has_value());
         return selector.value();
@@ -295,14 +322,15 @@ public:
         PrivacyPolicy policy = PrivacyPolicy::NoPrivacy,
         std::optional<CAmount> fee = std::nullopt,
         int minDepth = 1,
-        std::optional<SpendableInputs> inputs = std::nullopt)
+        std::optional<SpendableInputs> inputs = std::nullopt,
+        bool enableIronwood = false)
     {
         Sent sent;
         TransactionStrategy strategy(policy);
         WalletTxBuilder builder(Params(), minRelayTxFee);
         auto spendable = inputs.has_value() ? inputs.value() : builder.FindAllSpendableInputs(wallet, selector, minDepth);
         auto effects = builder.PrepareTransaction(
-            wallet, selector, spendable, payments, chainActive, strategy, fee, 1);
+            wallet, selector, spendable, payments, chainActive, strategy, fee, 1, enableIronwood);
         if (!effects.has_value()) {
             sent.refused.emplace(effects.error());
             return sent;
@@ -347,6 +375,14 @@ public:
         for (unsigned int j = 0; j < pqPrevouts.size(); j++) {
             auto check = CScriptCheck::Pq(tx, j, &txdata);
             EXPECT_TRUE(check()) << "PQ input " << j << ": " << ScriptErrorString(check.GetScriptError());
+        }
+        // The Ironwood proof and signatures, with the batch validator that ConnectBlock uses.
+        if (tx.GetIronwoodBundle().IsPresent()) {
+            ASSERT_TRUE(txdata.v7Precomputed.has_value());
+            auto auth = orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
+            tx.GetIronwoodBundle().QueueAuthValidationV7(
+                *auth, *txdata.v7Precomputed.value(), orchard::OrchardValuePool::Ironwood);
+            EXPECT_TRUE(auth->validate()) << "Ironwood bundle";
         }
     }
 
@@ -401,17 +437,18 @@ TEST(WalletPqSpend, Case184LegacyCoinsToPqReceiver)
     (void) keyId;
 }
 
-// case-185: Ironwood notes paying a PQ receiver need the v7 builder's Ironwood path.
+// case-185 and case-186: Ironwood and Sapling notes paying a PQ receiver need note
+// witnesses, which this synthetic chain does not keep. qa/rpc-tests/wallet_pq_spend.py
+// builds both sends on a chain that zakurad mines, and zakurad accepts and mines them
+// (iw6-4).
 TEST(WalletPqSpend, Case185IronwoodNotesToPqReceiver)
 {
-    GTEST_SKIP() << "Left undone: the v7 path spends no Ironwood notes yet (iw4-3).";
+    GTEST_SKIP() << "Covered by qa/rpc-tests/wallet_pq_spend.py with zakurad (iw6-4).";
 }
 
-// case-186: Sapling notes paying a PQ receiver need Sapling witnesses, which this
-// synthetic chain does not keep.
 TEST(WalletPqSpend, Case186SaplingNotesToPqReceiver)
 {
-    GTEST_SKIP() << "Left undone: needs a mined chain with Sapling witnesses (iw4-3).";
+    GTEST_SKIP() << "Covered by qa/rpc-tests/wallet_pq_spend.py with zakurad (iw6-4).";
 }
 
 // case-187 (nu8-180, nu8-189, nu8-350): one PQ coin pays a P2PKH address. One PQ input
@@ -462,8 +499,9 @@ TEST(WalletPqSpend, Case188PqToPq)
     EXPECT_EQ(sent.tx->vout.size(), 0);
 }
 
-// case-189 (departure iw4-3): a PQ coin pays a `tu` address with PQ and Orchard
-// receivers. Without the v7 Ironwood path the wallet pays the PQ receiver.
+// case-189 (nu8-196, nu8-198): a PQ coin pays a `tu` address with PQ and Orchard
+// receivers. The wallet prefers the Orchard receiver and pays it into Ironwood, as
+// wallet-libraries `from_payment_address` does, with PQ change (iw6-2).
 TEST(WalletPqSpend, Case189PqCoinToPqAndOrchard)
 {
     PqSpend s;
@@ -483,8 +521,95 @@ TEST(WalletPqSpend, Case189PqCoinToPqAndOrchard)
     ASSERT_TRUE(to.GetOrchardReceiver().has_value());
     auto sent = s.Send(s.PqSelector(), Pay(to, 300000));
     ASSERT_TRUE(sent.tx.has_value()) << sent.error;
-    s.Verify(sent.tx.value());
-    EXPECT_EQ(sent.tx->GetPqOutputs().size(), 2);
+    const auto& tx = sent.tx.value();
+    s.Verify(tx);
+    EXPECT_TRUE(tx.IsV7());
+    EXPECT_EQ(tx.GetPqPrevouts().size(), 1);
+    // One PQ change output to index 0, and the payment in one Ironwood output.
+    auto change = tx.GetPqOutputs();
+    ASSERT_EQ(change.size(), 1);
+    EXPECT_EQ(change[0].nValue, 1000000 - 300000 - sent.fee);
+    EXPECT_EQ(tx.vout.size(), 0);
+    EXPECT_TRUE(tx.GetIronwoodBundle().IsPresent());
+    EXPECT_FALSE(tx.GetOrchardBundle().IsPresent());
+    EXPECT_EQ(tx.GetIronwoodBundle().GetValueBalance(), -300000);
+    // ZIP 317: 53 transparent actions (the PQ input outweighs the PQ change) and two
+    // Ironwood actions.
+    EXPECT_EQ(sent.fee, (PQ_INPUT_ACTIONS + 2) * MARGINAL_FEE);
+
+    // A PQ-only lookup of the same address still pays the PQ receiver.
+    auto pqOnly = s.Send(s.PqSelector(), Pay(PqAddress(to.GetPqReceiver().value()), 100000));
+    ASSERT_TRUE(pqOnly.tx.has_value()) << pqOnly.error;
+    EXPECT_FALSE(pqOnly.tx->GetIronwoodBundle().IsPresent());
+
+    // From PQ and legacy coins, the wallet pays the PQ receiver: selection may drop every
+    // PQ coin, and only the v7 builder pays Ironwood from legacy coins to another wallet.
+    s.FundLegacy(5000000);
+    auto mixed = s.Spendable(s.PqSelector());
+    auto legacy = s.Spendable(CWallet::LegacyTransparentZTXOSelector(true, TransparentCoinbasePolicy::Disallow));
+    ASSERT_FALSE(mixed.pqCoins.empty());
+    ASSERT_FALSE(legacy.utxos.empty());
+    mixed.utxos = legacy.utxos;
+    auto fromMixed = s.Send(s.PqSelector(), Pay(to, 1000000), PrivacyPolicy::NoPrivacy, std::nullopt, 1, mixed);
+    ASSERT_TRUE(fromMixed.tx.has_value()) << fromMixed.error;
+    s.Verify(fromMixed.tx.value());
+    EXPECT_FALSE(fromMixed.tx->GetIronwoodBundle().IsPresent());
+}
+
+// A PQ coin pays the wallet's own Orchard address through the transparent sweep path
+// (`{P2PKH, PQ}` with `enableIronwood`, exercising the transparent-source PQ-change guard)
+// and through PQ-only / PQ+Orchard selectors (`enableIronwood = false`, matching z_sendmany).
+// An Ironwood-note payout (`enableIronwood = true`, non-transparent selector) clears PQ coins.
+TEST(WalletPqSpend, PqCoinToOwnOrchardKeepsPqChange)
+{
+    PqSpend s;
+    s.FundPq(0, {1000000});
+    UnifiedAddress own;
+    {
+        LOCK2(cs_main, s.wallet.cs_wallet);
+        auto result = s.wallet.GenerateUnifiedAddress(s.account, {ReceiverType::Orchard}, diversifier_index_t(5));
+        own = std::get<AddressAndIndex>(result).first;
+    }
+
+    // Transparent+PQ selector: SelectsOnlyTransparent is true, so `enableIronwood` takes the
+    // transparent sweep path and the `!HasPqInputs()` guard lets PQ change stay allowed.
+    ZTXOSelector transparentAndPq = [&] {
+        LOCK2(cs_main, s.wallet.cs_wallet);
+        return s.wallet.ZTXOSelectorForAccount(
+            s.account, true, TransparentCoinbasePolicy::Disallow,
+            {ReceiverType::P2PKH, ReceiverType::PQ}).value();
+    }();
+    ASSERT_TRUE(SelectsOnlyTransparent(transparentAndPq));
+    auto sweep = s.Send(transparentAndPq, Pay(own, 300000), PrivacyPolicy::NoPrivacy, std::nullopt, 1, std::nullopt, true);
+    ASSERT_TRUE(sweep.tx.has_value()) << sweep.error;
+    s.Verify(sweep.tx.value());
+    EXPECT_EQ(sweep.tx->GetIronwoodBundle().GetValueBalance(), -300000);
+    ASSERT_EQ(sweep.tx->GetPqOutputs().size(), 1);
+    EXPECT_EQ(sweep.tx->GetPqOutputs()[0].nValue, 1000000 - 300000 - sweep.fee);
+
+    // PQ-only and PQ+Orchard selectors: z_sendmany passes `enableIronwood = false`, and
+    // PaysIronwoodFromPq routes the payment into Ironwood with PQ change.
+    ZTXOSelector pqOnly = [&] {
+        LOCK2(cs_main, s.wallet.cs_wallet);
+        return s.wallet.ZTXOSelectorForAccount(
+            s.account, true, TransparentCoinbasePolicy::Disallow,
+            {ReceiverType::PQ}).value();
+    }();
+    ASSERT_FALSE(SelectsOnlyTransparent(pqOnly));
+    for (const auto& selector : {pqOnly, s.PqSelector()}) {
+        auto sent = s.Send(selector, Pay(own, 300000));
+        ASSERT_TRUE(sent.tx.has_value()) << sent.error;
+        s.Verify(sent.tx.value());
+        EXPECT_EQ(sent.tx->GetIronwoodBundle().GetValueBalance(), -300000);
+        ASSERT_EQ(sent.tx->GetPqOutputs().size(), 1);
+        EXPECT_EQ(sent.tx->GetPqOutputs()[0].nValue, 1000000 - 300000 - sent.fee);
+    }
+
+    // An Ironwood payout (`enableIronwood = true` with a non-transparent selector) debits
+    // only confirmed Ironwood notes and clears any PQ coins.
+    auto payout = s.Send(s.PqSelector(), Pay(own, 300000), PrivacyPolicy::NoPrivacy, std::nullopt, 1, std::nullopt, true);
+    ASSERT_TRUE(payout.refused.has_value());
+    EXPECT_NE(std::get_if<InvalidFundsError>(&payout.refused.value()), nullptr);
 }
 
 // case-190 (nu8-180): a PQ coin and a P2PKH coin pay a P2PKH address; change goes to the
@@ -547,8 +672,10 @@ TEST(WalletPqSpend, Case192MergePqCoins)
     PqSpend s;
     s.FundPq(0, {100000, 100000, 100000, 100000});
     auto to = s.IssuePq(0);
+    // z_mergetoaddress pays the destination's PQ receiver, not its Orchard receiver (iw6-2).
+    auto pqTo = PqAddress(to.GetPqReceiver().value());
     const CAmount fee = ((4 * 7903 + 149) / 150) * MARGINAL_FEE;
-    auto sent = s.Send(s.PqSelector(), Pay(to, 400000 - fee), PrivacyPolicy::NoPrivacy, fee);
+    auto sent = s.Send(s.PqSelector(), Pay(pqTo, 400000 - fee), PrivacyPolicy::NoPrivacy, fee);
     ASSERT_TRUE(sent.tx.has_value()) << sent.error;
     s.Verify(sent.tx.value());
     EXPECT_EQ(sent.tx->GetPqPrevouts().size(), 4);
@@ -567,7 +694,7 @@ TEST(WalletPqSpend, Case192MergePqCoins)
         account = s.wallet.FindAccountForSelector(selector.value());
     }
     EXPECT_EQ(account, s.account);
-    auto merged = s.Send(s.PqSelector(), NetAmountRecipient(to, std::nullopt));
+    auto merged = s.Send(s.PqSelector(), NetAmountRecipient(pqTo, std::nullopt));
     ASSERT_TRUE(merged.tx.has_value()) << merged.error;
     s.Verify(merged.tx.value());
     EXPECT_EQ(merged.tx->GetPqPrevouts().size(), 3);
@@ -620,10 +747,298 @@ TEST(WalletPqSpend, Case193Dust)
     EXPECT_TRUE(RefusedWith(refused, PqSendError::PaymentBelowDust));
 }
 
-// case-194 (wd-18): shielding PQ coinbase coins into Ironwood needs the v7 Ironwood path.
+/** Requires shielded coinbase on Regtest, as Testnet and Mainnet do, for the scope of the object. */
+class CoinbaseMustBeShielded {
+    bool previous;
+public:
+    CoinbaseMustBeShielded() : previous(Params().GetConsensus().fCoinbaseMustBeShielded)
+    {
+        const_cast<CChainParams&>(Params()).SetRegTestCoinbaseMustBeShielded(true);
+    }
+    ~CoinbaseMustBeShielded()
+    {
+        const_cast<CChainParams&>(Params()).SetRegTestCoinbaseMustBeShielded(previous);
+    }
+};
+
+/** Installs an in-memory `pcoinsTip` cache for the scope of the object. */
+class ScopedCoinsTip {
+    CCoinsViewDummy base;
+    std::unique_ptr<CCoinsViewCache> cache;
+    CCoinsViewCache* previous;
+public:
+    ScopedCoinsTip() : cache(std::make_unique<CCoinsViewCache>(&base)), previous(pcoinsTip)
+    {
+        pcoinsTip = cache.get();
+    }
+    ~ScopedCoinsTip() { pcoinsTip = previous; }
+
+    void AddTx(const CTransaction& tx, int height)
+    {
+        pcoinsTip->ModifyCoins(tx.GetHash())->FromTx(tx, height);
+    }
+};
+
+// case-194 (nu8-50, wd-18): `z_shieldcoinbase` of a mature PQ coinbase coin pays one Ironwood
+// output and no transparent or PQ output (iw6-3). Where coinbase must be shielded, the
+// wallet refuses to send the coin to a P2PKH or a PQ receiver; on Regtest both build.
 TEST(WalletPqSpend, Case194ShieldPqCoinbase)
 {
-    GTEST_SKIP() << "Left undone: the v7 path pays no Ironwood output yet (iw4-3).";
+    PqSpend s;
+    auto coin = s.FundPqCoinbase(0, 312500000);
+    UnifiedAddress own;
+    {
+        LOCK2(cs_main, s.wallet.cs_wallet);
+        auto result = s.wallet.GenerateUnifiedAddress(s.account, {ReceiverType::Orchard}, diversifier_index_t(5));
+        own = std::get<AddressAndIndex>(result).first;
+    }
+    CKeyID p2pkh = CKeyID(uint160(ParseHex("8182838485868788898a8b8c8d8e8f9091929394")));
+    PqTransparentReceiver pq(PQ_SCHEME_BONSAI, ForeignCommitment(9));
+    auto coinbaseSelector = s.PqSelector(0, TransparentCoinbasePolicy::Require);
+    {
+        CoinbaseMustBeShielded shielded;
+        // z_shieldcoinbase: the whole coin, less the fee, into Ironwood.
+        auto shield = s.Send(
+            coinbaseSelector, NetAmountRecipient(own, std::nullopt),
+            PrivacyPolicy::AllowRevealedSenders, std::nullopt, COINBASE_MATURITY, std::nullopt, true);
+        ASSERT_TRUE(shield.tx.has_value()) << shield.error;
+        const auto& tx = shield.tx.value();
+        s.Verify(tx);
+        ASSERT_EQ(tx.GetPqPrevouts().size(), 1);
+        EXPECT_EQ(tx.GetPqPrevouts()[0], coin);
+        EXPECT_EQ(tx.vout.size(), 0);
+        EXPECT_EQ(tx.GetPqOutputs().size(), 0);
+        EXPECT_EQ(tx.GetIronwoodBundle().GetValueBalance(), -(312500000 - shield.fee));
+
+        auto toP2pkh = s.Send(coinbaseSelector, Pay(p2pkh, 100000000), PrivacyPolicy::NoPrivacy, std::nullopt, COINBASE_MATURITY);
+        EXPECT_TRUE(RefusedWith(toP2pkh, PqSendError::CoinbaseToTransparent)) << toP2pkh.error;
+        auto toPq = s.Send(coinbaseSelector, Pay(PqAddress(pq), 100000000), PrivacyPolicy::NoPrivacy, std::nullopt, COINBASE_MATURITY);
+        EXPECT_TRUE(RefusedWith(toPq, PqSendError::CoinbaseToTransparent)) << toPq.error;
+
+        // A part of the coin to an Ironwood receiver: the change goes to Ironwood too.
+        auto part = s.Send(coinbaseSelector, Pay(own, 100000000), PrivacyPolicy::NoPrivacy, std::nullopt, COINBASE_MATURITY);
+        ASSERT_TRUE(part.tx.has_value()) << part.error;
+        s.Verify(part.tx.value());
+        EXPECT_EQ(part.tx->vout.size(), 0);
+        EXPECT_EQ(part.tx->GetPqOutputs().size(), 0);
+        EXPECT_EQ(part.tx->GetIronwoodBundle().GetValueBalance(), -(312500000 - part.fee));
+        // ZIP 317: 53 actions for the PQ input and two Ironwood actions.
+        EXPECT_EQ(part.fee, (PQ_INPUT_ACTIONS + 2) * MARGINAL_FEE);
+    }
+
+    // On Regtest a PQ coinbase coin may pay a P2PKH address; its change goes to Ironwood.
+    auto regtest = s.Send(coinbaseSelector, Pay(p2pkh, 100000000), PrivacyPolicy::NoPrivacy, std::nullopt, COINBASE_MATURITY);
+    ASSERT_TRUE(regtest.tx.has_value()) << regtest.error;
+    s.Verify(regtest.tx.value());
+    ASSERT_EQ(regtest.tx->vout.size(), 1);
+    EXPECT_EQ(regtest.tx->GetPqOutputs().size(), 0);
+    EXPECT_EQ(regtest.tx->GetIronwoodBundle().GetValueBalance(), -(312500000 - 100000000 - regtest.fee));
+}
+
+// IterateLimit must re-resolve change when a later fee iteration pulls in a PQ coinbase
+// coin (switching change to Ironwood and updating the fee if an Ironwood bundle is added)
+// or a lower-index PQ coin (switching PQ change to the lowest spent index).
+TEST(WalletPqSpend, IterateLimitReResolvesChangeForPqCoinbaseAndLowerIndex)
+{
+    {
+        PqSpend s;
+        // Iteration 1 uses the output-only fee (2,000 zats), so the 2.00010 ZEC non-coinbase
+        // coin alone covers 2.0 ZEC with non-dust PQ change; iteration 2 bumps the fee past
+        // 53,000 zats and pulls in the 1.0 ZEC mature PQ coinbase coin.
+        s.FundPq(0, {200010000}, COINBASE_MATURITY);
+        s.FundPqCoinbase(0, 100000000);
+        UnifiedAddress own;
+        {
+            LOCK2(cs_main, s.wallet.cs_wallet);
+            auto result = s.wallet.GenerateUnifiedAddress(s.account, {ReceiverType::Orchard}, diversifier_index_t(5));
+            own = std::get<AddressAndIndex>(result).first;
+        }
+        const CAmount expectedFee = (((2 * 7903 + 149) / 150) + 2) * MARGINAL_FEE;
+        {
+            CoinbaseMustBeShielded shielded;
+            auto sent = s.Send(s.PqSelector(), Pay(own, 200000000));
+            ASSERT_TRUE(sent.tx.has_value()) << sent.error;
+            s.Verify(sent.tx.value());
+            EXPECT_EQ(sent.tx->GetPqPrevouts().size(), 2);
+            EXPECT_EQ(sent.tx->GetPqOutputs().size(), 0);
+            EXPECT_EQ(sent.tx->vout.size(), 0);
+            EXPECT_EQ(sent.fee, expectedFee);
+            EXPECT_EQ(sent.tx->GetIronwoodBundle().GetValueBalance(), -(300010000 - sent.fee));
+        }
+
+        // On Regtest, sending to P2PKH adds an Ironwood bundle only when the coinbase coin
+        // enters on iteration 2; the final fee must include the 2 Ironwood actions.
+        CKeyID p2pkh = CKeyID(uint160(ParseHex("8182838485868788898a8b8c8d8e8f9091929394")));
+        auto regtest = s.Send(s.PqSelector(), Pay(p2pkh, 200000000));
+        ASSERT_TRUE(regtest.tx.has_value()) << regtest.error;
+        s.Verify(regtest.tx.value());
+        EXPECT_EQ(regtest.tx->GetPqPrevouts().size(), 2);
+        ASSERT_EQ(regtest.tx->vout.size(), 1);
+        EXPECT_EQ(regtest.tx->GetPqOutputs().size(), 0);
+        EXPECT_EQ(regtest.fee, expectedFee);
+        EXPECT_EQ(regtest.tx->GetIronwoodBundle().GetValueBalance(), -(300010000 - 200000000 - regtest.fee));
+    }
+
+    // Pulling in a lower-index PQ coin on iteration 2 updates PQ change to the lowest origin.
+    {
+        PqSpend s;
+        // Settle a smaller coin at index 0 so the ZIP 333 window opens index 1, then fund
+        // a larger coin at index 1 that iteration 1 selects alone (largest-first).
+        s.FundPq(0, {100000000}, PQ_ISSUE_SETTLEMENT_DEPTH);
+        s.FundPq(1, {200010000});
+        CKeyID p2pkh = CKeyID(uint160(ParseHex("8182838485868788898a8b8c8d8e8f9091929394")));
+        auto sent = s.Send(s.PqSelector(), Pay(p2pkh, 200000000));
+        ASSERT_TRUE(sent.tx.has_value()) << sent.error;
+        s.Verify(sent.tx.value());
+        EXPECT_EQ(sent.tx->GetPqPrevouts().size(), 2);
+        auto change = sent.tx->GetPqOutputs();
+        ASSERT_EQ(change.size(), 1);
+        auto index0Commitment = s.IssuePq(0).GetPqReceiver().value().commitment;
+        EXPECT_TRUE(std::equal(index0Commitment.begin(), index0Commitment.end(), change[0].scriptPubKey.begin() + 2));
+    }
+}
+
+// AsyncRPCOperation_shieldcoinbase::prepare() filters PQ coinbase coins against pcoinsTip,
+// respects nUTXOLimit_ and PQ_WALLET_MAX_TX_BYTES, and reports them in Remaining.
+TEST(WalletPqSpend, ShieldCoinbasePrepareHandlesPqCoinbase)
+{
+    {
+        PqSpend s;
+        ScopedCoinsTip coinsTip;
+        const CAmount coinVal = 312500000;
+        std::vector<COutPoint> available;
+        for (int i = 0; i < 3; i++) {
+            auto tx = s.MinePqCoinbase(0, coinVal, 1);
+            coinsTip.AddTx(tx, chainActive.Height());
+            available.emplace_back(tx.GetHash(), tx.vout.size());
+        }
+        // A fourth coinbase absent from pcoinsTip simulates an already-spent chain coin.
+        auto spentOnChain = s.MinePqCoinbase(0, coinVal, 1);
+        COutPoint spentOutpoint(spentOnChain.GetHash(), spentOnChain.vout.size());
+        s.chain.Extend(COINBASE_MATURITY - 1);
+
+        UnifiedAddress own;
+        {
+            LOCK2(cs_main, s.wallet.cs_wallet);
+            auto result = s.wallet.GenerateUnifiedAddress(s.account, {ReceiverType::Orchard}, diversifier_index_t(5));
+            own = std::get<AddressAndIndex>(result).first;
+        }
+        auto coinbaseSelector = s.PqSelector(0, TransparentCoinbasePolicy::Require);
+        TransactionStrategy strategy(PrivacyPolicy::AllowRevealedSenders);
+        CoinbaseMustBeShielded shielded;
+
+        AsyncRPCOperation_shieldcoinbase op1(
+            WalletTxBuilder(Params(), minRelayTxFee),
+            coinbaseSelector, own, std::nullopt, strategy, /*nUTXOLimit=*/1, std::nullopt);
+        auto res1 = op1.prepare(s.wallet, true);
+        EXPECT_EQ(res1.utxoCounter, 3u);
+        EXPECT_EQ(res1.numUtxos, 1u);
+        EXPECT_EQ(res1.shieldingValue, coinVal);
+        EXPECT_EQ(res1.remainingValue, 2 * coinVal);
+        {
+            LOCK(s.wallet.cs_wallet);
+            size_t locked = 0;
+            for (const auto& op : available) {
+                if (s.wallet.IsLockedCoin(op.hash, op.n)) locked++;
+            }
+            EXPECT_EQ(locked, 1u);
+            EXPECT_FALSE(s.wallet.IsLockedCoin(spentOutpoint.hash, spentOutpoint.n));
+        }
+
+        // A second prepare while the first coin is locked batches the next coin.
+        AsyncRPCOperation_shieldcoinbase op2(
+            WalletTxBuilder(Params(), minRelayTxFee),
+            coinbaseSelector, own, std::nullopt, strategy, /*nUTXOLimit=*/1, std::nullopt);
+        auto res2 = op2.prepare(s.wallet, true);
+        EXPECT_EQ(res2.utxoCounter, 2u);
+        EXPECT_EQ(res2.numUtxos, 1u);
+        EXPECT_EQ(res2.shieldingValue, coinVal);
+        EXPECT_EQ(res2.remainingValue, coinVal);
+    }
+
+    // With >39 mature PQ coinbase coins and limit=0, prepare() caps at 39 coins to stay
+    // within PQ_WALLET_MAX_TX_BYTES (320,000 bytes) with the Ironwood output.
+    {
+        PqSpend s;
+        ScopedCoinsTip coinsTip;
+        const CAmount coinVal = 100000000;
+        for (int i = 0; i < 41; i++) {
+            auto tx = s.MinePqCoinbase(0, coinVal, 1);
+            coinsTip.AddTx(tx, chainActive.Height());
+        }
+        s.chain.Extend(COINBASE_MATURITY - 1);
+
+        UnifiedAddress own;
+        {
+            LOCK2(cs_main, s.wallet.cs_wallet);
+            auto result = s.wallet.GenerateUnifiedAddress(s.account, {ReceiverType::Orchard}, diversifier_index_t(5));
+            own = std::get<AddressAndIndex>(result).first;
+        }
+        auto coinbaseSelector = s.PqSelector(0, TransparentCoinbasePolicy::Require);
+        TransactionStrategy strategy(PrivacyPolicy::AllowRevealedSenders);
+        CoinbaseMustBeShielded shielded;
+
+        AsyncRPCOperation_shieldcoinbase op(
+            WalletTxBuilder(Params(), minRelayTxFee),
+            coinbaseSelector, own, std::nullopt, strategy, /*nUTXOLimit=*/0, std::nullopt);
+        auto res = op.prepare(s.wallet, true);
+        EXPECT_EQ(res.utxoCounter, 41u);
+        EXPECT_EQ(res.numUtxos, 39u);
+        EXPECT_EQ(res.shieldingValue, 39 * coinVal);
+        EXPECT_EQ(res.remainingValue, 2 * coinVal);
+    }
+}
+
+// A PQ-only v7 send from a {PQ, Orchard} UA uses the account's transparent shielding OVK
+// even when the unfiltered spendable set also contains Orchard/Ironwood notes.
+TEST(WalletPqSpend, PqSendToIronwoodUsesTransparentShieldingOVK)
+{
+    PqSpend s;
+    s.FundPq(0, {1000000});
+
+    // Foreign {PQ, Orchard} recipient so the sender wallet cannot decrypt via IVK.
+    auto foreignSeed = MnemonicSeed::Random(0);
+    auto foreignSk = OrchardSpendingKey::ForAccount(foreignSeed, Params().BIP44CoinType(), 0);
+    auto foreignOrchard = foreignSk.ToFullViewingKey().ToIncomingViewingKey().Address(diversifier_index_t(0));
+    UnifiedAddress foreignUa(UnifiedAddressRevision::R2);
+    ASSERT_TRUE(foreignUa.AddReceiver(foreignOrchard));
+    ASSERT_TRUE(foreignUa.AddReceiver(PqTransparentReceiver(PQ_SCHEME_BONSAI, ForeignCommitment(11))));
+
+    // Add an unselected Orchard/Ironwood note to the unfiltered spendable inputs.
+    auto spendable = s.Spendable(s.PqSelector());
+    ASSERT_EQ(spendable.pqCoins.size(), 1u);
+    ASSERT_TRUE(s.IssuePq(0).GetOrchardReceiver().has_value());
+    auto ownOrchard = s.IssuePq(0).GetOrchardReceiver().value();
+    OrchardNoteMetadata note(OrchardOutPoint{}, ownOrchard, 500000, std::nullopt);
+    note.SetConfirmations(10);
+    note.SetIronwood();
+    spendable.orchardNoteMetadata.push_back(std::move(note));
+
+    auto sent = s.Send(s.PqSelector(), Pay(foreignUa, 300000), PrivacyPolicy::NoPrivacy, std::nullopt, 1, spendable);
+    ASSERT_TRUE(sent.tx.has_value()) << sent.error;
+    s.Verify(sent.tx.value());
+    EXPECT_EQ(sent.tx->GetIronwoodBundle().GetValueBalance(), -300000);
+
+    std::pair<uint256, uint256> tovks;
+    uint256 oovkExt;
+    uint256 oovkInt;
+    {
+        LOCK(s.wallet.cs_wallet);
+        auto zufvk = s.wallet.GetUnifiedFullViewingKeyByAccount(s.account).value();
+        tovks = zufvk.GetTransparentKey().value().GetOVKsForShielding();
+        oovkExt = zufvk.GetOrchardKey().value().ToExternalOutgoingViewingKey();
+        oovkInt = zufvk.GetOrchardKey().value().ToInternalOutgoingViewingKey();
+    }
+
+    CWalletTx wtx(&s.wallet, sent.tx.value());
+    auto byTransparent = wtx.RecoverOrchardActions({tovks.second}, true);
+    ASSERT_EQ(byTransparent.GetOutputs().size(), 1u);
+    const auto& recovered = byTransparent.GetOutputs().begin()->second;
+    EXPECT_TRUE(recovered.IsOutgoing());
+    EXPECT_EQ(recovered.GetNoteValue(), 300000);
+
+    auto byOrchard = wtx.RecoverOrchardActions({oovkExt, oovkInt}, true);
+    EXPECT_TRUE(byOrchard.GetOutputs().empty());
 }
 
 // case-195 (nu8-186, nu8-334): the fourth chained unconfirmed PQ send is refused.
