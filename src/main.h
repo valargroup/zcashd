@@ -676,7 +676,9 @@ V7CoinbaseIssuance GetV7CoinbaseIssuance(
  *
  * `blockSubsidy` includes the ZIP 237 reissuance bonus, `fees` (0 to MAX_MONEY) is the
  * total fee of the block's other transactions, and `lockboxValue` is the block's net
- * change to the lockbox: the funding stream deposits less any ZIP 271 disbursement.
+ * change to both lockboxes: the funding stream deposits into the deferred lockbox
+ * (`totalDeferredOutput`) and the FDLDF lockbox (`totalFDLDFOutput`, ZIP 1018), less any
+ * ZIP 271 disbursement.
  */
 bool CheckCoinbaseClaim(
     const CTransaction& coinbase,

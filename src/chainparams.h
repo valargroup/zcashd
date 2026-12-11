@@ -204,6 +204,15 @@ void SelectParams(const std::string& chain);
 std::unique_ptr<CChainParams> CreateChainParamsWithNU7ForTesting(const std::string& chain, int nu7ActivationHeight);
 
 /**
+ * Builds a separate copy of the Testnet parameters with NU8 at nu8ActivationHeight (and NU7
+ * at nu7ActivationHeight if given), deriving the ZIP 1018 funding streams as the real
+ * parameters do. There is no Mainnet counterpart: Mainnet has no NU8 height. For tests
+ * only; the global params are not affected.
+ */
+std::unique_ptr<CChainParams> CreateTestnetParamsWithNU8ForTesting(
+    int nu8ActivationHeight, std::optional<int> nu7ActivationHeight = std::nullopt);
+
+/**
  * Allows modifying the network upgrade regtest parameters.
  */
 void UpdateNetworkUpgradeParameters(Consensus::UpgradeIndex idx, int nActivationHeight);

@@ -468,13 +468,17 @@ BOOST_AUTO_TEST_CASE(zip235_share_leaves_the_fee_delta_gross)
                 s.feeDelta = f - 1;
             });
             BOOST_CHECK_EQUAL(CTransaction(shifted).GetValueOut(), validSpec.blockSubsidy + f - contribution);
-            CHECK_REJECT(Reject(shifted, {feeTx}), "bad-cb-v7-fees-mismatch");
+            // With rules-1 present, Common's local CoinbaseDeltaMismatch rejects first whenever
+            // floor(6 * (f - 1) / 10) == floor(6 * f / 10); otherwise CheckCoinbaseClaim rejects.
+            CHECK_REJECT(Reject(shifted, {feeTx}),
+                         ((f - 1) * 6 / 10) == contribution ? "bad-cb-v7-delta-mismatch" : "bad-cb-v7-fees-mismatch");
             const auto revShifted = V7CoinbaseWith(f, [&](auto& s) {
                 s.coinbaseDelta = validCoinbaseDelta - 1;
                 s.feeDelta = f + 1;
             });
             BOOST_CHECK_EQUAL(CTransaction(revShifted).GetValueOut(), validSpec.blockSubsidy + f - contribution);
-            CHECK_REJECT(Reject(revShifted, {feeTx}), "bad-cb-v7-fees-mismatch");
+            CHECK_REJECT(Reject(revShifted, {feeTx}),
+                         ((f + 1) * 6 / 10) == contribution ? "bad-cb-v7-delta-mismatch" : "bad-cb-v7-fees-mismatch");
         }
         CHECK_REJECT(Reject(V7CoinbaseWith(f + 1, [](auto&) {}), {feeTx}), "bad-cb-v7-fees-mismatch");
         // rules-1 rejects a negative fee delta first with Common's CoinbaseFeeNegative.
@@ -634,8 +638,7 @@ BOOST_AUTO_TEST_CASE(coinbase_pq_outputs_count_in_the_total_output)
     BOOST_CHECK_EQUAL(TipSupplyDelta(), all.blockSubsidy);
 
     // ZIP 233 §7.1.2 (nu8-318): the coinbase's ZIP 233 amount also counts in its total
-    // output. A block cannot hold it until lane pools-1 counts NSM removals, so this
-    // calls the block's coinbase check directly.
+    // output. This calls the block's coinbase check directly; nu8_pools_tests mines it.
     const auto& consensus = Params().GetConsensus();
     const int height = chainActive.Height() + 1;
     auto burning = NextV7CoinbaseSpec(0);

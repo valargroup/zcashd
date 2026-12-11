@@ -119,7 +119,9 @@ public:
 
     CAmount SetFoundersRewardAndGetMinerValue(sapling::Builder& saplingBuilder) const {
         const auto& consensus = chainparams.GetConsensus();
-        const auto block_subsidy = consensus.GetBlockSubsidy(nHeight);
+        // The funding streams take their shares of the block subsidy with the ZIP 237
+        // reissuance bonus, as in Zakura.
+        const auto block_subsidy = consensus.GetBlockSubsidy(nHeight) + additionalSubsidy;
 
         if (nHeight > 0) {
             if (chainparams.GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_CANOPY)) {
@@ -170,12 +172,11 @@ public:
                 }
             }
         }
-        const CAmount miner_reward = MinerSubsidy(chainparams, nHeight);
+        const CAmount miner_reward = MinerSubsidy(chainparams, nHeight, additionalSubsidy);
         LogPrint("pow", "%s: Miner reward at height %d is %d", __func__, nHeight, miner_reward);
 
-        // ZIP 237 reissuance goes to the miner: funding streams never overlap it (see
-        // init.cpp). ZIP 235 leaves the miner only its share of the fees.
-        return miner_reward + additionalSubsidy + consensus.MinerFeeShare(nHeight, nFees);
+        // ZIP 235 leaves the miner only its share of the fees.
+        return miner_reward + consensus.MinerFeeShare(nHeight, nFees);
     }
 
     void ComputeBindingSig(rust::Box<sapling::Builder> saplingBuilder, std::optional<orchard::UnauthorizedBundle> orchardBundle) const {
@@ -302,10 +303,10 @@ public:
     }
 };
 
-CAmount MinerSubsidy(const CChainParams& chainparams, int nHeight)
+CAmount MinerSubsidy(const CChainParams& chainparams, int nHeight, CAmount additionalSubsidy)
 {
     const auto& consensus = chainparams.GetConsensus();
-    const CAmount blockSubsidy = consensus.GetBlockSubsidy(nHeight);
+    const CAmount blockSubsidy = consensus.GetBlockSubsidy(nHeight) + additionalSubsidy;
     if (nHeight == 0) {
         return blockSubsidy;
     }

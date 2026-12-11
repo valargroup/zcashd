@@ -758,6 +758,7 @@ bool CBlockTreeDB::LoadBlockIndexGuts(
                 pindexNew->nChainSupplyDelta = diskindex.nChainSupplyDelta;
                 pindexNew->nTransparentValue = diskindex.nTransparentValue;
                 pindexNew->nLockboxValue = diskindex.nLockboxValue;
+                pindexNew->nFdldfValue = diskindex.nFdldfValue;
                 pindexNew->nSproutValue   = diskindex.nSproutValue;
                 pindexNew->nSaplingValue  = diskindex.nSaplingValue;
                 pindexNew->nOrchardValue  = diskindex.nOrchardValue;

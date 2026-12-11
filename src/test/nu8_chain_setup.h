@@ -227,7 +227,7 @@ struct Nu8ChainSetup : public TestingSetup {
         spec.blockSubsidy = subsidy;
         spec.deposits = GetV7CoinbaseIssuance(consensus, height, subsidy, fees).lockboxDeposits;
         spec.fees = fees;
-        for (const auto& [recipient, value] : consensus.GetActiveFundingStreamElements(height)) {
+        for (const auto& [recipient, value] : consensus.GetActiveFundingStreamElements(height, subsidy)) {
             if (const CScript* script = std::get_if<CScript>(&recipient)) {
                 spec.outputs.emplace_back(value, *script);
             }

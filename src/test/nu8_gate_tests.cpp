@@ -259,30 +259,6 @@ BOOST_AUTO_TEST_CASE(v7_rejects_at_h_minus_1)
     BOOST_CHECK(!HaveCoin(COutPoint(funding->GetHash(), 0)));
 }
 
-// Until pools-1 lands, a v7 transaction with an NSM removal is invalid, so zcashd never
-// counts an NSM removal as fee. coins-1 lifted the guard for PQ inputs and outputs.
-BOOST_AUTO_TEST_CASE(v7_nsm_removals_wait_for_pools_1)
-{
-    Fund();
-    MineTo(nu8Height);
-    const COutPoint prevout(funding->GetHash(), 0);
-
-    auto nsm = V7Builder(prevout, fundValue, fundValue - 1000);
-    nsm->set_zip233_amount(1000);
-
-    {
-        LOCK(cs_main);
-        CValidationState state;
-        BOOST_CHECK(!AcceptToMemoryPool(Params(), mempool, state, CTransaction(Build(nsm)), false, nullptr));
-        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-tx-v7-unsupported");
-    }
-
-    CValidationState state;
-    BOOST_CHECK(!MineWith({Build(nsm)}, state).second);
-    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-tx-v7-unsupported");
-    BOOST_CHECK(HaveCoin(prevout));
-}
-
 // coinbase-1 lifted the temporary bad-cb-v7-unsupported guard, so a valid v7 coinbase
 // passes CheckTransaction and ContextualCheckBlock at NU8, while a wrong blockHeight is
 // rejected with bad-cb-v7-height-mismatch (DoS 100).
@@ -335,7 +311,6 @@ BOOST_AUTO_TEST_CASE(v7_coinbase_accepted_from_h)
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-cb-v7-height-mismatch");
     }
 }
-
 // signrawtransaction cannot write signatures into a v7 transaction, so it refuses one
 // instead of returning it unchanged.
 BOOST_AUTO_TEST_CASE(signrawtransaction_refuses_v7)
