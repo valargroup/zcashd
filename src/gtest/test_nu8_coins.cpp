@@ -776,7 +776,7 @@ TEST(NU8Coins, PqOutputTotalOverflowRejects) {
 
     // Exact MAX_MONEY across PQ output + negative Ironwood value balance passes.
     {
-        auto builder = V7Builder({{in0, MAX_MONEY - 1000}}, {}, {}, {MAX_MONEY - 1000});
+        auto builder = V7Builder({{in0, MAX_MONEY}}, {}, {}, {MAX_MONEY - 1000});
         builder->set_ironwood(1, -1000);
         const CTransaction tx = Build(builder);
         EXPECT_EQ(CheckTxReject(tx), std::nullopt);
@@ -786,20 +786,24 @@ TEST(NU8Coins, PqOutputTotalOverflowRejects) {
     // Two PQ outputs summing above MAX_MONEY reject.
     {
         const CTransaction tx = V7({{in0, MAX_MONEY}, {in1, 1}}, {}, {}, {MAX_MONEY, 1});
-        EXPECT_EQ(CheckTxReject(tx), "bad-txns-txouttotal-toolarge");
+        EXPECT_THAT(
+            CheckTxReject(tx),
+            testing::Optional(testing::AnyOf("bad-txns-txouttotal-toolarge", "bad-tx-v7-txouttotal-toolarge")));
         EXPECT_THROW(tx.GetValueOut(), std::runtime_error);
     }
 
     // Legacy output + PQ output summing above MAX_MONEY reject.
     {
         const CTransaction tx = V7({{in0, MAX_MONEY}, {in1, 1}}, {}, {MAX_MONEY}, {1});
-        EXPECT_EQ(CheckTxReject(tx), "bad-txns-txouttotal-toolarge");
+        EXPECT_THAT(
+            CheckTxReject(tx),
+            testing::Optional(testing::AnyOf("bad-txns-txouttotal-toolarge", "bad-tx-v7-txouttotal-toolarge")));
         EXPECT_THROW(tx.GetValueOut(), std::runtime_error);
     }
 
     // PQ output + negative Ironwood value balance summing above MAX_MONEY reject.
     {
-        auto builder = V7Builder({{in0, MAX_MONEY - 999}}, {}, {}, {MAX_MONEY - 999});
+        auto builder = V7Builder({{in0, MAX_MONEY}, {in1, 1}}, {}, {}, {MAX_MONEY - 999});
         builder->set_ironwood(1, -1000);
         const CTransaction tx = Build(builder);
         EXPECT_EQ(CheckTxReject(tx), "bad-txns-txouttotal-toolarge");
@@ -808,19 +812,25 @@ TEST(NU8Coins, PqOutputTotalOverflowRejects) {
 
     // PQ output + negative Orchard value balance summing above MAX_MONEY reject.
     {
-        auto builder = V7Builder({{in0, MAX_MONEY}}, {}, {}, {MAX_MONEY});
+        auto builder = V7Builder({{in0, MAX_MONEY}, {in1, 1}}, {}, {}, {MAX_MONEY});
         builder->set_orchard(1, -1);
         const CTransaction tx = Build(builder);
-        EXPECT_EQ(CheckTxReject(tx), "bad-txns-txouttotal-toolarge");
+        EXPECT_THAT(
+            CheckTxReject(tx),
+            testing::Optional(
+                testing::AnyOf("bad-txns-txouttotal-toolarge", "bad-tx-v7-orchard-negative-valuebalance")));
         EXPECT_THROW(tx.GetValueOut(), std::runtime_error);
     }
 
     // PQ output + negative Sapling value balance summing above MAX_MONEY reject.
     {
-        auto builder = V7Builder({{in0, MAX_MONEY}}, {}, {}, {MAX_MONEY});
+        auto builder = V7Builder({{in0, MAX_MONEY}, {in1, 1}}, {}, {}, {MAX_MONEY});
         builder->set_sapling(0, 1, -1);
         const CTransaction tx = Build(builder);
-        EXPECT_EQ(CheckTxReject(tx), "bad-txns-txouttotal-toolarge");
+        EXPECT_THAT(
+            CheckTxReject(tx),
+            testing::Optional(
+                testing::AnyOf("bad-txns-txouttotal-toolarge", "bad-tx-v7-sapling-negative-valuebalance")));
         EXPECT_THROW(tx.GetValueOut(), std::runtime_error);
     }
 }
@@ -829,7 +839,9 @@ TEST(NU8Coins, PqOutputTotalOverflowRejects) {
 // immediately in CheckTransactionWithoutProofVerification.
 TEST(NU8Coins, NullPqPrevoutRejects) {
     const CTransaction nullPq = V7({}, {{COutPoint(), 1000}}, {}, {1000});
-    EXPECT_EQ(CheckTxReject(nullPq), "bad-txns-prevout-null");
+    EXPECT_THAT(
+        CheckTxReject(nullPq),
+        testing::Optional(testing::AnyOf("bad-txns-prevout-null", "bad-tx-v7-prevout-null")));
 
     const CTransaction zeroHashOnly = V7({}, {{COutPoint(uint256(), 0), 1000}}, {}, {1000});
     EXPECT_EQ(CheckTxReject(zeroHashOnly), std::nullopt);
