@@ -1,4 +1,4 @@
-use std::convert::TryFrom;
+use std::convert::{TryFrom, TryInto};
 
 use group::{ff::Field, Group, GroupEncoding};
 use rand_10::{rng as thread_rng, RngExt};
@@ -256,19 +256,163 @@ pub(crate) fn test_only_v7_builder() -> Box<V7TestBuilder> {
 /// Returns the commitment of the single-key PQ script of the Bonsai test key `index`.
 pub(crate) fn test_only_v7_pq_commitment(index: u32) -> [u8; 32] {
     use transparent::pq::{single_key, ParameterSet};
-    let key = test_pq_signing_key(index);
+    let key = test_pq_signing_key(&test_only_v7_pq_seed(index), false)
+        .expect("a test seed has the seed length");
     single_key::commitment(ParameterSet::Bonsai, &key.public_key())
         .expect("a Bonsai public key has the Bonsai length")
 }
 
-/// The Bonsai test key `index`, in regular mode, from a seed in code.
-fn test_pq_signing_key(index: u32) -> transparent::pq::bonsai::SigningKey {
-    use transparent::pq::bonsai::{KeyMode, SigningKey, SEED_BYTES};
+/// The seed of the Bonsai test key `index`: a 40-byte secret, then a 20-byte public seed.
+pub(crate) fn test_only_v7_pq_seed(index: u32) -> [u8; 60] {
+    use transparent::pq::bonsai::SEED_BYTES;
     let mut seed = [0x5a; SEED_BYTES];
     seed[..4].copy_from_slice(&index.to_le_bytes());
     // The public seed, the last 20 bytes, differs for each key.
     seed[SEED_BYTES - 4..].copy_from_slice(&index.to_le_bytes());
-    SigningKey::from_seed(KeyMode::Regular, &seed)
+    seed
+}
+
+/// The Bonsai key of `seed`, in custody mode if `custody` is set and in regular mode
+/// otherwise. Deriving a key builds part of its top tree, so each key is derived once.
+fn test_pq_signing_key(
+    seed: &[u8],
+    custody: bool,
+) -> Result<std::sync::Arc<transparent::pq::bonsai::SigningKey>, String> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use transparent::pq::bonsai::{KeyMode, SigningKey, SEED_BYTES};
+
+    type Keys = HashMap<(Vec<u8>, bool), Arc<SigningKey>>;
+    static KEYS: OnceLock<Mutex<Keys>> = OnceLock::new();
+
+    let seed: &[u8; SEED_BYTES] = seed
+        .try_into()
+        .map_err(|_| format!("a Bonsai seed has {} bytes", SEED_BYTES))?;
+    let mut keys = KEYS
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| "the test key cache is poisoned".to_string())?;
+    Ok(keys
+        .entry((seed.to_vec(), custody))
+        .or_insert_with(|| {
+            let mode = if custody {
+                KeyMode::Custody
+            } else {
+                KeyMode::Regular
+            };
+            Arc::new(SigningKey::from_seed(mode, seed))
+        })
+        .clone())
+}
+
+/// The public key of the Bonsai key of `seed` (see [`test_pq_signing_key`]).
+pub(crate) fn test_only_v7_pq_public_key(seed: &[u8], custody: bool) -> Result<[u8; 40], String> {
+    crate::ffi_guard::guard_result("v7_test::pq_public_key", || {
+        test_pq_signing_key(seed, custody).map(|key| key.public_key())
+    })
+}
+
+/// Signs `message` under `context` with the Bonsai key of `seed`. A PQ spend signs its
+/// input's digest under `test_only_v7_pq_signing_context`.
+pub(crate) fn test_only_v7_pq_sign(
+    seed: &[u8],
+    custody: bool,
+    message: &[u8],
+    context: &[u8],
+) -> Result<Vec<u8>, String> {
+    crate::ffi_guard::guard_result("v7_test::pq_sign", || {
+        test_pq_signing_key(seed, custody)?
+            .sign(message, context)
+            .map_err(|_| "Bonsai refused to sign".to_string())
+    })
+}
+
+/// Whether `signature` is a Bonsai signature of `message` under `context` by
+/// `public_key`.
+pub(crate) fn test_only_v7_pq_verify(
+    public_key: &[u8],
+    message: &[u8],
+    context: &[u8],
+    signature: &[u8],
+) -> bool {
+    transparent::pq::bonsai::verify(public_key, message, context, signature).is_ok()
+}
+
+/// The context under which every PQ spend signs (Common #871).
+pub(crate) fn test_only_v7_pq_signing_context() -> Vec<u8> {
+    transparent::pq::output::SIGNING_CONTEXT.to_vec()
+}
+
+/// The format 0 commitment to the PQ script `body` ([ZIP 273] "PQ outputs").
+///
+/// [ZIP 273]: https://zips.z.cash/zip-0273
+pub(crate) fn test_only_v7_pq_commitment_to(body: &[u8]) -> [u8; 32] {
+    transparent::pq::output::commitment_to(body)
+}
+
+/// Returns the encoded v7 transaction `tx` with the `scriptSig` of its legacy input
+/// `index`, or of its PQ input `index` if `pq` is set, replaced by `script_sig`. No
+/// signature digest commits to a `scriptSig`, so a test signs a transaction and then
+/// writes its signatures into it.
+pub(crate) fn test_only_v7_set_script_sig(
+    tx: &[u8],
+    pq: bool,
+    index: u32,
+    script_sig: &[u8],
+) -> Result<Vec<u8>, String> {
+    crate::ffi_guard::guard_result("v7_test::set_script_sig", || {
+        use transparent::{address::Script, bundle::TxIn};
+        use zcash_primitives::transaction::Transaction;
+
+        let tx = Transaction::read(tx, zcash_protocol::consensus::BranchId::Nu8)
+            .map_err(|e| e.to_string())?;
+        let index = usize::try_from(index).map_err(|e| e.to_string())?;
+        let count = if pq {
+            tx.pq_parts().map_or(0, |parts| parts.inputs().len())
+        } else {
+            tx.transparent_bundle().map_or(0, |bundle| bundle.vin.len())
+        };
+        if index >= count {
+            return Err(format!("the transaction has {} such inputs", count));
+        }
+        let script = Script(zcash_script::script::Code(script_sig.to_vec()));
+        let data = tx.into_data().map_bundles(
+            |bundle| {
+                bundle.map(|mut bundle| {
+                    if !pq {
+                        let input = &bundle.vin[index];
+                        bundle.vin[index] = TxIn::from_parts(
+                            input.prevout().clone(),
+                            script.clone(),
+                            input.sequence(),
+                        );
+                    }
+                    bundle
+                })
+            },
+            |sapling| sapling,
+            |orchard| orchard,
+            |parts| {
+                parts.map(|parts| {
+                    let mut position = 0;
+                    parts.map_script_sigs(|old| {
+                        let new = if pq && position == index {
+                            script.clone()
+                        } else {
+                            old
+                        };
+                        position += 1;
+                        new
+                    })
+                })
+            },
+        );
+        let mut bytes = vec![];
+        data.freeze()
+            .and_then(|tx| tx.write(&mut bytes))
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(bytes)
+    })
 }
 
 impl V7TestBuilder {

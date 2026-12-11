@@ -36,7 +36,9 @@ use crate::{
     test_harness_ffi::{
         test_only_invalid_sapling_bundle, test_only_replace_sapling_nullifier,
         test_only_replace_sapling_output_parts, test_only_v7_builder, test_only_v7_mutate,
-        test_only_v7_pq_commitment, V7TestBuilder,
+        test_only_v7_pq_commitment, test_only_v7_pq_commitment_to, test_only_v7_pq_public_key,
+        test_only_v7_pq_seed, test_only_v7_pq_sign, test_only_v7_pq_signing_context,
+        test_only_v7_pq_verify, test_only_v7_set_script_sig, V7TestBuilder,
     },
     v7_ffi::{
         test_only_v7_signature_digests, v7_parse, v7_pq_sigops, v7_precompute, Precomputed, Tx,
@@ -572,6 +574,37 @@ pub(crate) mod ffi {
         fn test_only_v7_pq_commitment(index: u32) -> [u8; 32];
         #[cxx_name = "mutate"]
         fn test_only_v7_mutate(tx: &[u8], from: &[u8], to: &[u8]) -> Result<Vec<u8>>;
+        #[cxx_name = "set_script_sig"]
+        fn test_only_v7_set_script_sig(
+            tx: &[u8],
+            pq: bool,
+            index: u32,
+            script_sig: &[u8],
+        ) -> Result<Vec<u8>>;
+
+        // Bonsai test keys and PQ scripts.
+        #[cxx_name = "pq_seed"]
+        fn test_only_v7_pq_seed(index: u32) -> [u8; 60];
+        #[cxx_name = "pq_public_key"]
+        fn test_only_v7_pq_public_key(seed: &[u8], custody: bool) -> Result<[u8; 40]>;
+        #[cxx_name = "pq_sign"]
+        fn test_only_v7_pq_sign(
+            seed: &[u8],
+            custody: bool,
+            message: &[u8],
+            context: &[u8],
+        ) -> Result<Vec<u8>>;
+        #[cxx_name = "pq_verify"]
+        fn test_only_v7_pq_verify(
+            public_key: &[u8],
+            message: &[u8],
+            context: &[u8],
+            signature: &[u8],
+        ) -> bool;
+        #[cxx_name = "pq_signing_context"]
+        fn test_only_v7_pq_signing_context() -> Vec<u8>;
+        #[cxx_name = "pq_commitment_to"]
+        fn test_only_v7_pq_commitment_to(body: &[u8]) -> [u8; 32];
 
         fn set_header(self: &mut V7TestBuilder, consensus_branch_id: u32, expiry_height: u32);
         fn set_lock_time(self: &mut V7TestBuilder, lock_time: u32);

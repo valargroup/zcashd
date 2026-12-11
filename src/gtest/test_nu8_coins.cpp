@@ -30,8 +30,8 @@
 // kinds"). A v7 transaction with n legacy outputs stores PQ output j at index n + j, and
 // CCoins::nLegacyOutputs records n (decision D-10, representation A). The transactions
 // come from Common's from-parts constructor (v7_test::new_builder). The tests spend
-// P2SH(OP_TRUE) legacy coins and give PQ inputs an OP_TRUE scriptSig, which nothing
-// verifies before lane scripts-1.
+// P2SH(OP_TRUE) legacy coins and give PQ inputs an OP_TRUE scriptSig. CheckTxInputs reads
+// no input script; ContextualCheckInputs verifies them (lane scripts-1).
 
 namespace {
 
