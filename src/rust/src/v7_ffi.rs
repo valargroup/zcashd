@@ -104,7 +104,9 @@ const _: fn() = || {
     assert_send_sync::<Precomputed>();
 };
 
-/// Returns the error of an entry point that no lane has filled in yet.
+/// Returns the error of an entry point that no lane has filled in yet. Every entry point is
+/// filled in once the NU8 lanes merge, so only the panic-guard test still uses it.
+#[cfg(test)]
 fn stub<T>(entry: &'static str) -> Result<T, String> {
     guard_result(entry, || {
         Err(format!(
@@ -1214,8 +1216,10 @@ mod tests {
         assert_eq!(fields.miner_signals[1].level_of_support, 9);
     }
 
+    /// An input that the transaction does not have cannot be verified: the caller gets an
+    /// error, not a script error code.
     #[test]
-    fn stubs_return_errors() {
+    fn verification_needs_an_input_at_the_index() {
         let (tx, _) = legacy_v7();
         let precomputed = v7_precompute(&tx, &encode(&[coin(5000)]), &encode(&[])).unwrap();
         assert!(precomputed.verify_pq_input(0).is_err());

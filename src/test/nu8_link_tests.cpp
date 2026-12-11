@@ -1015,7 +1015,7 @@ BOOST_FIXTURE_TEST_CASE(v7_rejections_never_punish_the_sidecar, Nu8LinkSetup)
         SendTxBytes(*peer, V7Bytes(COutPoint(GetRandHash(), 0), value, 2));
         const auto rejects = Rejects(*peer);
         BOOST_REQUIRE_EQUAL(rejects.size(), 1u);
-        BOOST_CHECK_EQUAL(rejects[0].reason, "bad-txns-inputs-duplicate");
+        BOOST_CHECK_EQUAL(rejects[0].reason, "bad-tx-v7-inputs-duplicate");
         BOOST_CHECK_EQUAL(Misbehavior(*peer), 100);
     }
     BOOST_CHECK(!sidecar->fDisconnect);

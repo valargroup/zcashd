@@ -1727,18 +1727,6 @@ static bool ContextualCheckTransactionWithSubsidy(
     return true;
 }
 
-bool ContextualCheckTransaction(
-        const CTransaction& tx,
-        CValidationState &state,
-        const CChainParams& chainparams,
-        const int nHeight,
-        const bool isMined,
-        bool (*isInitBlockDownload)(const Consensus::Params&))
-{
-    return ContextualCheckTransactionWithSubsidy(
-        tx, state, chainparams, nHeight, isMined, isInitBlockDownload, std::nullopt);
-}
-
 /**
  * Queues the shielded bundles of the v7 transaction `tx` for batch validation. Each
  * signature is checked against its own ZIP 248 digest, which `txdata` holds.
@@ -1786,6 +1774,18 @@ static bool QueueV7ShieldedAuthValidation(
         return state.Error(strprintf("ContextualCheckShieldedInputs(): %s", e.what()));
     }
     return true;
+}
+
+bool ContextualCheckTransaction(
+        const CTransaction& tx,
+        CValidationState &state,
+        const CChainParams& chainparams,
+        const int nHeight,
+        const bool isMined,
+        bool (*isInitBlockDownload)(const Consensus::Params&))
+{
+    return ContextualCheckTransactionWithSubsidy(
+        tx, state, chainparams, nHeight, isMined, isInitBlockDownload, std::nullopt);
 }
 
 bool ContextualCheckShieldedInputs(

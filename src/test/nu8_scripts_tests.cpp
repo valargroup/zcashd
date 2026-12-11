@@ -11,6 +11,7 @@
 
 #include <rust/bridge.h>
 #include <rust/init.h>
+#include <rust/types.h>
 
 // Lane scripts-1: blocks at the NU8 height H and above whose v7 transactions spend PQ coins
 // with real Bonsai signatures. ConnectBlock queues one check job per legacy and PQ input on
@@ -464,28 +465,42 @@ BOOST_AUTO_TEST_CASE(legacy_and_pq_inputs_in_one_transaction)
 // case-84 (nu8-31, nu8-65, nu8-270), reduced to the pools the test builder can sign: a
 // legacy input and output, a PQ input and output, two Sapling outputs with proofs and a
 // binding signature, and a fee. Sapling spends and Orchard and Ironwood actions need a
-// signing builder that zcashd-compat lacks (decision sc-6).
+// signing builder that zcashd-compat lacks (decision sc-6). From NU8 the Sapling pool takes
+// no deposits (ZIP 219), so the Sapling outputs carry no value; outputs of 1,000 each are
+// rejected.
 BOOST_AUTO_TEST_CASE(every_pool_in_one_transaction)
 {
     // TestingSetup loads only the verifying keys; the Sapling outputs need a proving key.
     const auto sproutPath = (ZC_GetParamsDir() / "sprout-groth16.params").native();
-    init::zksnark_params(rust::String(sproutPath.data(), sproutPath.size()), true);
+    static_assert(sizeof(fs::path::value_type) == sizeof(codeunit), "librustzcash not configured correctly");
+    init::zksnark_params(
+        rust::String(reinterpret_cast<const codeunit*>(sproutPath.data()), sproutPath.size()),
+        true);
 
     Fund();
     const Seed seed = KeySeed(5);
     const CScript body = SingleKeyBody(KeyOf(seed));
     const auto pq = PayToPq(FundInput(0), {body}, 10000);
 
-    Spend spend;
-    spend.legacy = {FundInput(1)};
-    spend.pq = pq;
     const CAmount in = fundValues[1] + 10000;
-    spend.saplingOutputs = 2;
-    spend.saplingValue = 1000;
-    spend.fee = 10000;
-    spend.outputs = {LegacyOutput(in - 22000, P2shOpTrue()), PqOutput(10000, CommitmentTo(body))};
-    spend.Build();
-    spend.SignSingleKey(0, seed);
+    auto build = [&](CAmount saplingValue) {
+        Spend spend;
+        spend.legacy = {FundInput(1)};
+        spend.pq = pq;
+        spend.saplingOutputs = 2;
+        spend.saplingValue = saplingValue;
+        spend.fee = 10000;
+        spend.outputs = {
+            LegacyOutput(in - 20000 - 2 * saplingValue, P2shOpTrue()), PqOutput(10000, CommitmentTo(body))};
+        spend.Build();
+        spend.SignSingleKey(0, seed);
+        return spend;
+    };
+
+    const Spend deposit = build(1000);
+    BOOST_CHECK_EQUAL(MineWith({deposit.tx}, deposit.fee).value_or(""), "bad-tx-v7-sapling-negative-valuebalance");
+
+    const Spend spend = build(0);
 
     CAmount saplingBefore;
     {
@@ -497,7 +512,7 @@ BOOST_AUTO_TEST_CASE(every_pool_in_one_transaction)
     BOOST_CHECK(TipCoin(COutPoint(spend.tx.GetHash(), 0)) == std::make_pair(true, false));
     BOOST_CHECK(TipCoin(COutPoint(spend.tx.GetHash(), 1)) == std::make_pair(true, true));
     LOCK(cs_main);
-    BOOST_CHECK_EQUAL(chainActive.Tip()->nChainSaplingValue.value_or(0), saplingBefore + 2000);
+    BOOST_CHECK_EQUAL(chainActive.Tip()->nChainSaplingValue.value_or(0), saplingBefore);
 }
 
 // case-123 (nu8-178, nu8-325): the block total of legacy, P2SH and PQ signature

@@ -195,9 +195,9 @@ pub(crate) struct V7TestBuilder {
     coinbase: Option<V7TestCoinbase>,
     miner_poll: Option<([u8; 16], Vec<u8>, Vec<u8>)>,
     delta_overrides: Vec<(u32, i64)>,
-    flag_overrides: Vec<(u32, u8)>,
     sapling_copy: Option<sapling::Bundle<sapling::bundle::Authorized, ZatBalance>>,
     ironwood_copy: Option<orchard::Bundle<orchard::bundle::Authorized, ZatBalance>>,
+    flag_overrides: Vec<(u32, u8)>,
 }
 
 /// A Sapling bundle whose proofs and signatures verify under ZIP 248.
@@ -249,9 +249,9 @@ pub(crate) fn test_only_v7_builder() -> Box<V7TestBuilder> {
         coinbase: None,
         miner_poll: None,
         delta_overrides: vec![],
-        flag_overrides: vec![],
         sapling_copy: None,
         ironwood_copy: None,
+        flag_overrides: vec![],
     })
 }
 
@@ -604,6 +604,24 @@ impl V7TestBuilder {
         });
     }
 
+    /// Uses the Sapling and Ironwood bundles of the encoded v5 or v6 transaction `tx`, so
+    /// that a wallet can decrypt the outputs of the v7 transaction. Their value balances
+    /// become the bundles' deltas. Their signatures do not verify in the v7 transaction.
+    pub(crate) fn copy_shielded_bundles(&mut self, tx: &[u8]) -> Result<(), String> {
+        crate::ffi_guard::guard_result("v7_test::copy_shielded_bundles", || {
+            let tx = zcash_primitives::transaction::Transaction::read(
+                tx,
+                zcash_protocol::consensus::BranchId::Nu8,
+            )
+            .map_err(|e| e.to_string())?;
+            self.sapling_copy = tx.sapling_bundle().cloned();
+            self.ironwood_copy = tx.ironwood_bundle().cloned();
+            self.sapling = None;
+            self.ironwood = None;
+            Ok::<(), String>(())
+        })
+    }
+
     /// Attaches a miner poll response to the coinbase bundle.
     pub(crate) fn set_miner_poll(
         &mut self,
@@ -622,24 +640,6 @@ impl V7TestBuilder {
     /// overriding the default `0b011` (spends and outputs enabled).
     pub(crate) fn set_bundle_flags(&mut self, bundle_type: u32, flags: u8) {
         self.flag_overrides.push((bundle_type, flags));
-    }
-
-    /// Uses the Sapling and Ironwood bundles of the encoded v5 or v6 transaction `tx`, so
-    /// that a wallet can decrypt the outputs of the v7 transaction. Their value balances
-    /// become the bundles' deltas. Their signatures do not verify in the v7 transaction.
-    pub(crate) fn copy_shielded_bundles(&mut self, tx: &[u8]) -> Result<(), String> {
-        crate::ffi_guard::guard_result("v7_test::copy_shielded_bundles", || {
-            let tx = zcash_primitives::transaction::Transaction::read(
-                tx,
-                zcash_protocol::consensus::BranchId::Nu8,
-            )
-            .map_err(|e| e.to_string())?;
-            self.sapling_copy = tx.sapling_bundle().cloned();
-            self.ironwood_copy = tx.ironwood_bundle().cloned();
-            self.sapling = None;
-            self.ironwood = None;
-            Ok::<(), String>(())
-        })
     }
 
     /// Sets `mValuePoolDeltas[bundle_type]` to `value`, which 0 removes.

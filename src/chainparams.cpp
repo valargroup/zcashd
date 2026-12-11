@@ -541,13 +541,13 @@ class CTestNetParams : public CChainParams {
 public:
     /**
      * nu7ActivationHeight and nu8ActivationHeight override the NU7 and NU8 activation
-     * heights (for tests).
+     * heights (for tests). An NU8 override of NO_ACTIVATION_HEIGHT leaves NU8 unscheduled.
      * upgradeOverrides sets the activation heights of a configured Testnet
      * (-testnetmagic with -nuparams). The values below that derive from activation
-     * heights, such as the NU7 funding stream ends, use the overridden heights, as in
-     * Zakura's configured Testnet. Fixed values stay fixed: the funding stream heights
-     * and address counts before NU7, the NSM initial balance and the chain supply
-     * checkpoint.
+     * heights, such as the NU7 funding stream ends and the ZIP 1018 FDLDF split, use the
+     * overridden heights, as in Zakura's configured Testnet. Fixed values stay fixed: the
+     * funding stream heights and address counts before NU7, the NSM initial balance and
+     * the chain supply checkpoint.
      */
     explicit CTestNetParams(
         std::optional<int> nu7ActivationHeight = std::nullopt,
@@ -620,10 +620,11 @@ public:
         // ZIP 204 assigns NU7 protocol version 170180 on Testnet.
         consensus.vUpgrades[Consensus::UPGRADE_NU7].nProtocolVersion = 170180;
         consensus.vUpgrades[Consensus::UPGRADE_NU7].nActivationHeight = nu7ActivationHeight.value_or(4465026);
-        // ZIP 280 assigns NU8 protocol version 170200 on Testnet.
+        // ZIP 280 assigns NU8 protocol version 170200 on Testnet. NU8 activates at
+        // 4,726,000, as in Zakura (zakura-chain parameters/constants.rs, zakura #2956) and
+        // Common's Testnet table (zcash_protocol consensus.rs, common #853).
         consensus.vUpgrades[Consensus::UPGRADE_NU8].nProtocolVersion = 170200;
-        consensus.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight =
-            nu8ActivationHeight.value_or(Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT);
+        consensus.vUpgrades[Consensus::UPGRADE_NU8].nActivationHeight = nu8ActivationHeight.value_or(4726000);
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nProtocolVersion = 0x7FFFFFFF;
         consensus.vUpgrades[Consensus::UPGRADE_ZFUTURE].nActivationHeight =
             Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT;
@@ -640,7 +641,8 @@ public:
         }
         // A test height need not be a multiple of 3, as on Zakura's configured testnets.
         ValidateUpgradeTable(
-            consensus, !nu7ActivationHeight.has_value() && !nu8ActivationHeight.has_value() && upgradeOverrides.empty());
+            consensus,
+            !nu7ActivationHeight.has_value() && !nu8ActivationHeight.has_value() && upgradeOverrides.empty());
 
         // ZIP 237 INITIAL_NSM_VALUE_BALANCE, measured at 2,975,999 (as in Zakura).
         consensus.nInitialNSMValueBalance = 55768414957;
@@ -1098,9 +1100,7 @@ public:
         consensus.vUpgrades[idx].nActivationHeight = nActivationHeight;
     }
 
-    void UpdateFundingStreamParameters(
-        Consensus::FundingStreamIndex idx,
-        std::optional<Consensus::FundingStream> fs)
+    void UpdateFundingStreamParameters(Consensus::FundingStreamIndex idx, std::optional<Consensus::FundingStream> fs)
     {
         assert(idx >= Consensus::FIRST_FUNDING_STREAM && idx < Consensus::MAX_FUNDING_STREAMS);
         consensus.vFundingStreams[idx] = fs;
@@ -1415,9 +1415,7 @@ std::optional<std::string> ConfigureTestnetFromArgs()
     return std::nullopt;
 }
 
-void UpdateFundingStreamParameters(
-    Consensus::FundingStreamIndex idx,
-    std::optional<Consensus::FundingStream> fs)
+void UpdateFundingStreamParameters(Consensus::FundingStreamIndex idx, std::optional<Consensus::FundingStream> fs)
 {
     regTestParams.UpdateFundingStreamParameters(idx, fs);
 }

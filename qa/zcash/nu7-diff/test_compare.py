@@ -35,6 +35,14 @@ class CompareTest(unittest.TestCase):
         diffs, _ = compare(dump(("s", "branch_id", "", 5, "0xa")), dump(("s", "branch_id", "", 0, "0xa")))
         self.assertEqual(len(diffs), 1)
 
+    def test_adjacent_funding_stream_ranges_are_one_range(self):
+        a = dump(("s", "funding_stream_ranges", "Deferred", None, "2976000..3396000,3536500..4497948"))
+        b = dump(("s", "funding_stream_ranges", "Deferred", None, "2976000..3396000,3536500..4465026,4465026..4497948"))
+        self.assertEqual(compare(a, b), ([], []))
+        c = dump(("s", "funding_stream_ranges", "Deferred", None, "2976000..3396000,3536500..4465026,4465027..4497948"))
+        diffs, _ = compare(a, c)
+        self.assertEqual(len(diffs), 1)
+
     def test_duplicate_records_are_refused(self):
         record = '{"scenario": "s", "quantity": "expected_bits", "key": "", "height": 1, "value": "0x1"}\n'
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:

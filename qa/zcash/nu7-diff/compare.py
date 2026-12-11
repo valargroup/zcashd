@@ -50,6 +50,25 @@ def load(path):
 MISSING_ALLOWED = {"tx_version_allowed"}
 
 
+def merge_ranges(value):
+    """A funding_stream_ranges value with adjacent ranges joined: "a..b,b..c" becomes "a..c".
+
+    A range list names a set of heights. Zakura splits each funding stream group at the NU8
+    height when ZIP 1018 moves the grants share to FDLDF, so a lockbox stream in that group
+    shows two adjacent ranges where zcashd-compat has one; both name the same heights.
+    """
+    if value is None or value == "none" or is_err(value) or value.startswith("MISSING"):
+        return value
+    merged = []
+    for part in value.split(","):
+        start, end = part.split("..")
+        if merged and merged[-1][1] == start:
+            merged[-1][1] = end
+        else:
+            merged.append([start, end])
+    return ",".join(f"{start}..{end}" for start, end in merged)
+
+
 def is_err(value):
     """Whether a record's value reports a failure (see SPEC.md); None means no record."""
     return value is not None and value.startswith("ERR:")
@@ -97,6 +116,8 @@ def compare(a, b):
             heights = sorted(set(va) | set(vb), key=lambda h: (h is None, h))
             # None, which no record's (string) value can be, marks a height a side has no record for.
             pairs = [(h, va.get(h), vb.get(h)) for h in heights]
+        if quantity == "funding_stream_ranges":
+            pairs = [(h, merge_ranges(x), merge_ranges(y)) for h, x, y in pairs]
         bad = [(h, x, y) for h, x, y in pairs if x != y or is_err(x) or is_err(y)]
         missing = [p for p in bad if quantity in MISSING_ALLOWED and None not in p[1:]
                    and not (is_err(p[1]) or is_err(p[2]))

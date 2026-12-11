@@ -10,11 +10,15 @@
 #include "miner.h"
 #include "pow.h"
 #include "primitives/transaction.h"
+#include "rust/bridge.h"
 #include "script/standard.h"
+#include "streams.h"
 #include "tinyformat.h"
 #include "util/match.h"
+#include "version.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
@@ -39,40 +43,35 @@
 
 namespace {
 
-// ---- Interfaces that later NU8 lanes provide. Each returns "unsupported" until then, and
-// the dump reports what it cannot compute, so the comparison counts it as a difference.
+// ---- NU8 lane interfaces wired into the dump.
 
-/**
- * NU8's upgrade index (lane declare-1). Without it the Regtest scenarios run with no NU8
- * height, and the configured Testnet scenarios are SCENARIO errors.
- */
+/** NU8's upgrade index. */
 std::optional<Consensus::UpgradeIndex> Nu8Upgrade()
 {
-    return std::nullopt;
+    return Consensus::UPGRADE_NU8;
 }
 
-/** Testnet with NU8 at `nu8` (lane declare-1), or nullptr. */
+/** Testnet with NU7 at 4,465,026 and NU8 at `nu8`. */
 std::unique_ptr<CChainParams> TestnetWithNU8(int nu8)
 {
-    (void)nu8;
-    return nullptr;
+    return CreateTestnetParamsWithNU8ForTesting(nu8);
 }
 
-/** The ZIP 248 `lockboxId` of a lockbox recipient. zcashd-compat has one lockbox, the deferred pool (lane pools-1 adds FDLDF). */
-uint32_t LockboxIdOf(const Consensus::Lockbox&)
+/** The ZIP 248 `lockboxId` of a lockbox recipient: 0 for the deferred pool, 1 for FDLDF. */
+uint32_t LockboxIdOf(const Consensus::Lockbox& lockbox)
 {
-    return 0;
+    return lockbox.Id();
 }
 
 /**
  * The value pool delta that a v7 coinbase at `height` must state with aggregate fees
- * `fees` and a zero parent NSM balance (lane coinbase-1), or nullopt.
+ * `fees` and a zero parent NSM balance.
  */
-std::optional<CAmount> V7CoinbaseDelta(const Consensus::Params&, int height, CAmount fees)
+std::optional<CAmount> V7CoinbaseDelta(const Consensus::Params& p, int height, CAmount fees)
 {
-    (void)height;
-    (void)fees;
-    return std::nullopt;
+    // A zero parent NSM balance gives no ZIP 237 reissuance bonus.
+    const CAmount bonus = p.AdditionalBlockSubsidy(height, 0);
+    return GetV7CoinbaseIssuance(p, height, p.GetBlockSubsidy(height) + bonus, fees).CoinbaseDelta();
 }
 
 // ---- The dump.
@@ -155,8 +154,8 @@ public:
 
     /**
      * The funding stream values at `height` by receiver, as the coinbase checks derive them:
-     * each stream's share of GetBlockSubsidy. zcashd-compat ignores the parent NSM balance
-     * here (cases.md G1; lanes coinbase-1 and pools-1).
+     * each stream's share of GetBlockSubsidy plus the ZIP 237 reissuance bonus for a parent
+     * NSM balance of `nsmBalance` (cases.md G1; pools-1).
      */
     std::map<std::string, CAmount> StreamValues(CAmount subsidy, const ActiveFundingStreams& active) const
     {
@@ -336,9 +335,11 @@ public:
             for (const auto& r : RECEIVERS) {
                 Emit("funding_stream_address", r, h, StreamAddress(h, r));
             }
-            const auto values = StreamValues(p.GetBlockSubsidy(h), p.GetActiveFundingStreams(h));
+            const auto active = p.GetActiveFundingStreams(h);
             for (CAmount balance : NSM_BALANCES) {
-                Emit("nsm_reissuance", std::to_string(balance), h, std::to_string(p.AdditionalBlockSubsidy(h, balance)));
+                const CAmount bonus = p.AdditionalBlockSubsidy(h, balance);
+                Emit("nsm_reissuance", std::to_string(balance), h, std::to_string(bonus));
+                const auto values = StreamValues(p.GetBlockSubsidy(h) + bonus, active);
                 for (const auto& r : RECEIVERS) {
                     auto it = values.find(r);
                     Emit("funding_stream_value_nsm", r + ":" + std::to_string(balance), h,
@@ -375,13 +376,10 @@ public:
 
         auto start = p.NSMReissuanceHeight();
         Emit("nsm_reissuance_start_height", "", std::nullopt, start.has_value() ? std::to_string(start.value()) : "none");
-        Emit("nsm_reissuance_numerator", "", std::nullopt, std::to_string(Consensus::NSM_BLOCK_SUBSIDY_FRACTION_NUMERATOR));
+        Emit("nsm_reissuance_numerator", "", std::nullopt, std::to_string(p.NSMBlockSubsidyFractionNumerator()));
         for (CAmount balance : BONUS_BALANCES) {
-            // zcashd-compat's only bonus function is gated on the reissuance height, so evaluate
-            // it there; a network without one has no ungated function (lane pools-1).
             Emit("nsm_reissuance_bonus", std::to_string(balance), std::nullopt,
-                 start.has_value() ? std::to_string(p.AdditionalBlockSubsidy(start.value(), balance))
-                                   : "MISSING:AdditionalBlockSubsidy is gated on a reissuance height this network lacks");
+                 std::to_string(p.NSMReissuanceBonus(balance)));
         }
 
         const auto boundaries = PeriodBoundaries(s.a, std::numeric_limits<int>::max());
@@ -477,7 +475,7 @@ public:
             for (const auto& [key, group, version] : std::vector<std::tuple<std::string, uint32_t, int32_t>>{
                      {"v4", SAPLING_VERSION_GROUP_ID, SAPLING_TX_VERSION},
                      {"v5", ZIP225_VERSION_GROUP_ID, ZIP225_TX_VERSION},
-                     {"v6", ZIP248_VERSION_GROUP_ID, ZIP248_TX_VERSION}}) {
+                     {"v6", V6_VERSION_GROUP_ID, V6_TX_VERSION}}) {
                 CMutableTransaction mtx;
                 mtx.fOverwintered = true;
                 mtx.nVersionGroupId = group;
@@ -491,8 +489,26 @@ public:
                 Emit("tx_version_allowed", key + "-coinbase", h,
                      "MISSING:zcashd checks coinbase versions in ContextualCheckTransaction together with funding stream outputs");
             }
-            for (const char* key : {"v7", "v7-coinbase"}) {
-                Emit("tx_version_allowed", key, h, "MISSING:zcashd-compat has no v7 transaction (lane codec-1)");
+            {
+                auto builder = v7_test::new_builder();
+                builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
+                std::array<uint8_t, 32> prevHash{};
+                prevHash[0] = 1;
+                const std::array<uint8_t, 1> opTrue{0x51};
+                builder->add_legacy_input(prevHash, 0, {opTrue.data(), opTrue.size()}, 0xffffffffU, 1000);
+                builder->add_legacy_output(1000, {opTrue.data(), opTrue.size()});
+                const auto bytes = builder->build();
+                CDataStream ss(
+                    reinterpret_cast<const char*>(bytes.data()),
+                    reinterpret_cast<const char*>(bytes.data() + bytes.size()),
+                    SER_NETWORK, PROTOCOL_VERSION);
+                CMutableTransaction v7mtx;
+                ss >> v7mtx;
+                CValidationState state;
+                const bool ok = ContextualCheckTransaction(CTransaction(v7mtx), state, chainparams, h, true);
+                Emit("tx_version_allowed", "v7", h, ok ? "true" : "false");
+                Emit("tx_version_allowed", "v7-coinbase", h,
+                     "MISSING:zcashd checks coinbase versions in ContextualCheckTransaction together with funding stream outputs");
             }
         }
     }

@@ -3,6 +3,7 @@
 // file COPYING or https://www.opensource.org/licenses/mit-license.php .
 
 #include "test/nu8_chain_setup.h"
+#include "test/nu8_pq_spend.h"
 
 #include "addressindex.h"
 #include "chain.h"
@@ -60,15 +61,23 @@ std::array<uint8_t, 32> HashBytes(const uint256& hash)
     return out;
 }
 
-/** A coin that a test transaction spends, with its value. */
+/** A coin that a test transaction spends, with its value. A PQ coin commits to PqBody(body). */
 struct Spent {
     COutPoint prevout;
     CAmount value;
+    uint32_t body = 0;
 };
+
+/** The PQ body `j OP_DROP OP_1`, which an input spends by revealing it, distinct for each j. */
+CScript PqBody(uint32_t j)
+{
+    return CScript() << int64_t(j) << OP_DROP << OP_1;
+}
 
 /**
  * A v7 transaction with the NU8 branch ID that pays `fee`. Legacy outputs pay
- * P2SH(OP_TRUE); PQ output j commits to v7_test::pq_commitment(j).
+ * P2SH(OP_TRUE); PQ output j commits to PqBody(j), and each PQ input reveals the body of
+ * its coin.
  */
 CMutableTransaction V7(
     const std::vector<Spent>& legacyInputs,
@@ -78,7 +87,6 @@ CMutableTransaction V7(
     CAmount fee)
 {
     const auto legacySig = ToBytes(CScript() << ToByteVector(OpTrue()));
-    const auto pqSig = ToBytes(OpTrue());
     const auto p2sh = ToBytes(P2shOpTrue());
 
     auto builder = v7_test::new_builder();
@@ -88,6 +96,7 @@ CMutableTransaction V7(
             HashBytes(in.prevout.hash), in.prevout.n, {legacySig.data(), legacySig.size()}, SEQUENCE_FINAL, in.value);
     }
     for (const auto& in : pqInputs) {
+        const auto pqSig = ToBytes(nu8_pq::InputScript({}, PqBody(in.body)));
         builder->add_pq_input(
             HashBytes(in.prevout.hash), in.prevout.n, {pqSig.data(), pqSig.size()}, SEQUENCE_FINAL, in.value);
     }
@@ -95,7 +104,7 @@ CMutableTransaction V7(
         builder->add_legacy_output(value, {p2sh.data(), p2sh.size()});
     }
     for (size_t j = 0; j < pqOutputs.size(); j++) {
-        builder->add_pq_output(pqOutputs[j], v7_test::pq_commitment(j));
+        builder->add_pq_output(pqOutputs[j], nu8_pq::CommitmentTo(PqBody(j)));
     }
     builder->set_fee(fee);
 
@@ -115,18 +124,18 @@ uint256 Txid(const CMutableTransaction& mtx)
     return CTransaction(mtx).GetHash();
 }
 
-/** The 34-byte script of a PQ coin whose output commits to v7_test::pq_commitment(j). */
+/** The 34-byte script of a PQ coin whose output commits to PqBody(j). */
 std::array<uint8_t, 34> PqKey(uint32_t j)
 {
     std::array<uint8_t, 34> key;
     key[0] = 0; // format 0
     key[1] = 1; // Bonsai
-    const auto commitment = v7_test::pq_commitment(j);
+    const auto commitment = nu8_pq::CommitmentTo(PqBody(j));
     std::copy(commitment.begin(), commitment.end(), key.begin() + 2);
     return key;
 }
 
-/** The canonical Regtest PQ address of the PQ coins that commit to v7_test::pq_commitment(j). */
+/** The canonical Regtest PQ address of the PQ coins that commit to PqBody(j). */
 std::string PqAddress(uint32_t j)
 {
     return std::string(insight::encode_pq_lookup("regtest", PqKey(j)));
@@ -366,7 +375,7 @@ BOOST_AUTO_TEST_CASE(verbose_v7_transaction_and_block)
     // B3: b spends a's second PQ coin into a PQ output, in a block whose v7 coinbase
     // carries a minerPoll response.
     const COutPoint aPq1(Txid(a), 2);
-    const auto b = V7({}, {{aPq1, 10000}}, {}, {10000 - fee}, fee);
+    const auto b = V7({}, {{aPq1, 10000, 1}}, {}, {10000 - fee}, fee);
     const std::array<uint8_t, 16> pollDigest = {
         0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
         0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
@@ -393,7 +402,7 @@ BOOST_AUTO_TEST_CASE(verbose_v7_transaction_and_block)
         BOOST_CHECK_EQUAL(find_value(out, "parameterSet").get_str(), "bonsai");
         BOOST_CHECK_EQUAL(find_value(out, "format").get_int(), 0);
         BOOST_CHECK_EQUAL(find_value(out, "scheme").get_int(), 1);
-        const auto commitment = v7_test::pq_commitment(j);
+        const auto commitment = nu8_pq::CommitmentTo(PqBody(j));
         BOOST_CHECK_EQUAL(find_value(out, "commitment").get_str(), HexStr(commitment.begin(), commitment.end()));
         BOOST_CHECK(!HasKey(out, "scriptPubKey"));
     }
@@ -407,7 +416,9 @@ BOOST_AUTO_TEST_CASE(verbose_v7_transaction_and_block)
     BOOST_REQUIRE_EQUAL(pqvin.size(), 1u);
     BOOST_CHECK_EQUAL(find_value(pqvin[0], "txid").get_str(), Txid(a).GetHex());
     BOOST_CHECK_EQUAL(find_value(pqvin[0], "vout").get_int(), 2);
-    BOOST_CHECK_EQUAL(find_value(find_value(pqvin[0], "scriptSig"), "hex").get_str(), "51");
+    const CScript bScriptSig = nu8_pq::InputScript({}, PqBody(1));
+    BOOST_CHECK_EQUAL(
+        find_value(find_value(pqvin[0], "scriptSig"), "hex").get_str(), HexStr(bScriptSig.begin(), bScriptSig.end()));
     BOOST_CHECK(!HasKey(find_value(pqvin[0], "scriptSig"), "asm"));
     BOOST_CHECK_EQUAL(find_value(pqvin[0], "sequence").get_int64(), (int64_t)SEQUENCE_FINAL);
     BOOST_CHECK_EQUAL(find_value(bJson, "pqvout").size(), 1u);
@@ -782,7 +793,7 @@ BOOST_AUTO_TEST_CASE(address_rpcs_read_pq_lookup_strings)
     }
 
     // B: b spends both PQ coins, the zero-value one included.
-    const auto b = V7({}, {{COutPoint(Txid(a), 1), 5000}, {COutPoint(Txid(a), 2), 0}}, {5000 - fee}, {}, fee);
+    const auto b = V7({}, {{COutPoint(Txid(a), 1), 5000, 0}, {COutPoint(Txid(a), 2), 0, 1}}, {5000 - fee}, {}, fee);
     CreateAndProcessBlock({b}, NextV7Coinbase(fee));
     CBlockIndex* blockB = chainActive.Tip();
     const int heightB = blockB->nHeight;
