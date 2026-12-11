@@ -2052,13 +2052,16 @@ UniValue gettransaction(const UniValue& params, bool fHelp)
     auto pqOutputs = wtx.GetPqOutputs();
     if (!pqOutputs.empty() || !wtx.GetPqPrevouts().empty()) {
         KeyIO keyIO(Params());
-        bool fromMe = pwalletMain->IsFromMe(wtx);
+        bool fromMe = wtx.IsFromMe(filter);
         int depth = wtx.GetDepthInMainChain(asOfHeight);
         UniValue pqDetails(UniValue::VARR);
         for (size_t j = 0; j < pqOutputs.size(); ++j) {
             auto parsed = ParsePqOutputScript(pqOutputs[j].scriptPubKey);
             bool isMine = pwalletMain->GetPqOutputOrigin(pqOutputs[j]).has_value();
             if (!parsed.has_value() || (!isMine && !fromMe)) {
+                continue;
+            }
+            if (isMine && !wtx.IsCoinBase() && depth < 0) {
                 continue;
             }
             auto addr = pwalletMain->GetPaymentAddressForRecipient(
@@ -2942,7 +2945,10 @@ UniValue z_listunspent(const UniValue& params, bool fHelp)
 
         // If we don't include watchonly addresses, we must reject any address
         // for which we do not have the spending key.
-        if (!fIncludeWatchonly && !pwalletMain->HasSpendingKeys(noteFilter.value())) {
+        bool hasPqKeys = std::all_of(pqFilter->begin(), pqFilter->end(), [&](const auto& r) {
+            return r.scheme == PQ_SCHEME_BONSAI && pwalletMain->mapPqCommitments.count(r.commitment) > 0;
+        });
+        if (!fIncludeWatchonly && (!pwalletMain->HasSpendingKeys(noteFilter.value()) || !hasPqKeys)) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, string("Invalid parameter, spending key for an address does not belong to the wallet."));
         }
     } else {
@@ -4450,12 +4456,12 @@ UniValue z_getbalanceforaccount(const UniValue& params, bool fHelp)
         (t.IsIronwood() ? ironwoodBalance : orchardBalance) += t.GetNoteValue();
     }
 
-    // FindSpendableInputs selects PQ coins (ZIP 273) only for a selector that names them,
-    // and they stay out of "transparent" (wd-8).
-    auto pqSelector = pwalletMain->ZTXOSelectorForAccount(
-        account, false, TransparentCoinbasePolicy::Allow, {libzcash::ReceiverType::PQ});
-    CAmount pqBalance = pwalletMain->FindSpendableInputs(
-        pqSelector.value(), minconf, asOfHeight).GetPqTotal();
+    // PQ coins (ZIP 273) stay out of "transparent" (wd-8).
+    CAmount pqBalance = 0;
+    for (const auto& coin : pwalletMain->GetUnspentPqCoins(
+            asOfHeight, minconf, INT_MAX, account, /*includeLocked=*/false)) {
+        pqBalance += coin.value;
+    }
 
     UniValue pools(UniValue::VOBJ);
     auto renderBalance = [&](std::string poolName, CAmount balance) {
@@ -4537,9 +4543,9 @@ UniValue z_gettotalbalance(const UniValue& params, bool fHelp)
     // A wallet that never derived a PQ key keeps today's output (D-7).
     if (!pwalletMain->mapPqKeys.empty()) {
         CAmount nPqBalance = 0;
-        for (const auto& coin : pwalletMain->GetUnspentPqCoins(std::nullopt, nMinDepth, INT_MAX)) {
-            // Locked coins stay out, as in "transparent" and z_getbalanceforaccount.
-            if (pwalletMain->IsLockedCoin(coin.outpoint.hash, coin.outpoint.n)) continue;
+        // Locked coins stay out, as in "transparent" and z_getbalanceforaccount.
+        for (const auto& coin : pwalletMain->GetUnspentPqCoins(
+                std::nullopt, nMinDepth, INT_MAX, std::nullopt, /*includeLocked=*/false)) {
             nPqBalance += coin.value;
         }
         result.pushKV("pq", FormatMoney(nPqBalance));
@@ -4899,9 +4905,12 @@ UniValue z_viewtransaction(const UniValue& params, bool fHelp)
         if (!coin.has_value()) {
             continue;
         }
-        auto parsed = ParsePqOutputScript(coin.value().first.scriptPubKey).value();
+        auto parsed = ParsePqOutputScript(coin.value().first.scriptPubKey);
+        if (!parsed.has_value()) {
+            continue;
+        }
         auto addr = pwalletMain->GetPaymentAddressForRecipient(
-            pqPrevouts[j].hash, libzcash::PqTransparentReceiver(parsed.scheme, parsed.commitment));
+            pqPrevouts[j].hash, libzcash::PqTransparentReceiver(parsed.value().scheme, parsed.value().commitment));
         CAmount value = coin.value().first.nValue;
 
         UniValue entry(UniValue::VOBJ);
@@ -4920,7 +4929,7 @@ UniValue z_viewtransaction(const UniValue& params, bool fHelp)
 
     // The wallet shows a PQ output that pays another wallet only if it funded the
     // transaction, as it recovers only its own shielded outputs.
-    bool fromMe = pwalletMain->IsFromMe(wtx);
+    bool fromMe = wtx.IsFromMe(ISMINE_ALL);
     auto pqOutputs = wtx.GetPqOutputs();
     for (size_t j = 0; j < pqOutputs.size(); ++j) {
         auto parsed = ParsePqOutputScript(pqOutputs[j].scriptPubKey);
