@@ -9,6 +9,7 @@
 #include "script/standard.h"
 #include "streams.h"
 #include "txmempool.h"
+#include "validationinterface.h"
 #include "wallet/db.h"
 #include "wallet/pq_wallet.h"
 #include "wallet/wallet.h"
@@ -251,6 +252,29 @@ struct WalletPqChainSetup : public Nu8ChainSetup {
         }
         BOOST_REQUIRE(wallet.ScanForWalletTransactions(start, true, false).has_value());
     }
+
+    /** Reads the pre-block frontiers for `pindex` and notifies registered wallets via ChainTip. */
+    static void NotifyChainTip(const CBlockIndex* pindex, const CBlock& block)
+    {
+        MerkleFrontiers frontiers;
+        {
+            LOCK(cs_main);
+            const auto& consensus = Params().GetConsensus();
+            BOOST_REQUIRE(pcoinsTip->GetSproutAnchorAt(pindex->hashSproutAnchor, frontiers.sprout));
+            if (pindex->pprev) {
+                if (consensus.NetworkUpgradeActive(pindex->pprev->nHeight, Consensus::UPGRADE_SAPLING)) {
+                    BOOST_REQUIRE(pcoinsTip->GetSaplingAnchorAt(pindex->pprev->hashFinalSaplingRoot, frontiers.sapling));
+                }
+                if (consensus.NetworkUpgradeActive(pindex->pprev->nHeight, Consensus::UPGRADE_NU5)) {
+                    BOOST_REQUIRE(pcoinsTip->GetOrchardAnchorAt(pindex->pprev->hashFinalOrchardRoot, frontiers.orchard));
+                }
+                if (consensus.NetworkUpgradeActive(pindex->pprev->nHeight, Consensus::UPGRADE_NU6_3)) {
+                    BOOST_REQUIRE(pcoinsTip->GetIronwoodAnchorAt(pindex->pprev->hashFinalIronwoodRoot, frontiers.ironwood));
+                }
+            }
+        }
+        GetMainSignals().ChainTip(pindex, &block, frontiers);
+    }
 };
 
 } // namespace
@@ -409,6 +433,260 @@ BOOST_AUTO_TEST_CASE(unlock_rescans_for_new_keys)
     BOOST_CHECK(!wallet.nPqRescanHeight.has_value());
     BOOST_CHECK(wallet.mapPqCoins.count(coin1) == 1);
     BOOST_CHECK_EQUAL(PqCoins(wallet).size(), 2);
+}
+
+// Clean restart while an encrypted wallet is locked loses in-memory mapPqPendingWatch and
+// nPqRescanHeight. Upon reload from disk, LoadCaches re-indexes PQ coins, and Unlock() +
+// RescanForPqWatchKeys() recomputes the watch window, derives index 1, and rescans to
+// recover a missed payment to index 1. Also verifies pruned-block handling in RescanForPqWatchKeys.
+BOOST_AUTO_TEST_CASE(locked_restart_recovers_missed_pq_payment)
+{
+    Fund();
+    const std::string walletFile = "wallet_pq_locked_restart.dat";
+    struct RemoveFile {
+        std::string name;
+        ~RemoveFile() { fs::remove(name); fs::remove(name + ".rewrite"); }
+    } removeFile{walletFile};
+
+    uint256 c0, c1;
+    SeedFingerprint seedFp;
+    SecureString passphrase;
+    passphrase.reserve(100);
+    passphrase = "pq-restart";
+
+    int paidHeight = 0;
+    COutPoint coin0;
+    COutPoint coin1;
+
+    {
+        auto wallet = std::make_unique<CWallet>(Params(), walletFile);
+        bool firstRun;
+        BOOST_REQUIRE_EQUAL(wallet->LoadWallet(firstRun), DB_LOAD_OK);
+        {
+            LOCK(wallet->cs_wallet);
+            wallet->GenerateNewSeed();
+            BOOST_REQUIRE_EQUAL(wallet->GenerateNewUnifiedSpendingKey().second, 0);
+            wallet->nTimeFirstKey = 1;
+            seedFp = wallet->GetMnemonicHDChain().value().GetSeedFingerprint();
+        }
+        c0 = IssuePq(*wallet, 0);
+        c1 = DeriveCommitment(*wallet, 1);
+
+        BOOST_REQUIRE(wallet->EncryptWallet(passphrase));
+        BOOST_REQUIRE(wallet->IsLocked());
+
+        const auto pay0 = V7(FundCoin(0), {}, {{70000, c0}});
+        Mine({pay0});
+        paidHeight = chainActive.Height();
+        coin0 = COutPoint(CTransaction(pay0).GetHash(), 1);
+        Scan(*wallet, paidHeight);
+
+        // Settle pay0 while locked, then mine a payment to index 1 that the locked wallet drops.
+        MineTo(paidHeight + 99);
+        {
+            LOCK2(cs_main, wallet->cs_wallet);
+            wallet->UpdatePqWatchWindow();
+            BOOST_CHECK(!wallet->mapPqPendingWatch.empty());
+        }
+        const auto pay1 = V7(FundCoin(1), {}, {{30000, c1}});
+        Mine({pay1});
+        coin1 = COutPoint(CTransaction(pay1).GetHash(), 1);
+    }
+
+    // Flush and close the BDB handle before simulating a clean restart from disk.
+    bitdb.CloseDb(walletFile);
+    bitdb.CheckpointLSN(walletFile);
+    bitdb.mapFileUseCount.erase(walletFile);
+
+    // Reload: in-memory mapPqPendingWatch and nPqRescanHeight are empty, while LoadCaches
+    // has restored coin0 from the persisted v7 wallet transaction.
+    auto reloaded = std::make_unique<CWallet>(Params(), walletFile);
+    bool firstRun;
+    BOOST_REQUIRE_EQUAL(reloaded->LoadWallet(firstRun), DB_LOAD_OK);
+    reloaded->nTimeFirstKey = 1;
+
+    const PqKeyOrigin origin1(seedFp, 0, 1);
+    {
+        LOCK2(cs_main, reloaded->cs_wallet);
+        BOOST_CHECK(reloaded->IsLocked());
+        BOOST_CHECK(reloaded->mapPqPendingWatch.empty());
+        BOOST_CHECK(!reloaded->nPqRescanHeight.has_value());
+        BOOST_CHECK_EQUAL(reloaded->mapPqKeys.count(origin1), 0);
+        BOOST_CHECK_EQUAL(reloaded->mapPqCoins.count(coin0), 1);
+        BOOST_CHECK_EQUAL(reloaded->mapPqCoins.count(coin1), 0);
+
+        // Unlock without prior mapPqPendingWatch: RescanForPqWatchKeys must recompute the
+        // watch window, derive index 1, and rescan from paidHeight.
+        BOOST_REQUIRE(reloaded->Unlock(passphrase));
+        BOOST_CHECK_EQUAL(reloaded->mapPqKeys.count(origin1), 0);
+        BOOST_CHECK(!reloaded->nPqRescanHeight.has_value());
+
+        // Simulate a pruned block at paidHeight: RescanForPqWatchKeys derives index 1 and
+        // records nPqRescanHeight, then logs a warning and returns without throwing or
+        // clearing nPqRescanHeight.
+        CBlockIndex* pPaid = chainActive[paidHeight];
+        BOOST_REQUIRE(pPaid != nullptr);
+        pPaid->nStatus &= ~BLOCK_HAVE_DATA;
+        BOOST_CHECK_NO_THROW(reloaded->RescanForPqWatchKeys());
+        pPaid->nStatus |= BLOCK_HAVE_DATA;
+        BOOST_CHECK_EQUAL(reloaded->mapPqKeys.count(origin1), 1);
+        BOOST_CHECK(reloaded->nPqRescanHeight == paidHeight);
+        BOOST_CHECK_EQUAL(reloaded->mapPqCoins.count(coin1), 0);
+
+        // Once block data is available, RescanForPqWatchKeys completes and recovers coin1.
+        reloaded->RescanForPqWatchKeys();
+        BOOST_CHECK(!reloaded->nPqRescanHeight.has_value());
+        BOOST_CHECK_EQUAL(reloaded->mapPqCoins.count(coin1), 1);
+    }
+    BOOST_CHECK_EQUAL(PqCoins(*reloaded).size(), 2);
+}
+
+// Reloading a wallet from disk containing persisted v7 PQ receives and a PQ-only spend
+// exercises LoadWalletTx PQ spend indexing and LoadCaches PQ coin re-indexing.
+BOOST_AUTO_TEST_CASE(reload_persists_pq_coins_and_spends)
+{
+    Fund();
+    const std::string walletFile = "wallet_pq_reload_spends.dat";
+    struct RemoveFile {
+        std::string name;
+        ~RemoveFile() { fs::remove(name); fs::remove(name + ".rewrite"); }
+    } removeFile{walletFile};
+
+    COutPoint coin0, coin1;
+    uint256 spendHash;
+    {
+        auto wallet = std::make_unique<CWallet>(Params(), walletFile);
+        bool firstRun;
+        BOOST_REQUIRE_EQUAL(wallet->LoadWallet(firstRun), DB_LOAD_OK);
+        {
+            LOCK(wallet->cs_wallet);
+            wallet->GenerateNewSeed();
+            BOOST_REQUIRE_EQUAL(wallet->GenerateNewUnifiedSpendingKey().second, 0);
+            wallet->nTimeFirstKey = 1;
+        }
+        const uint256 c0 = IssuePq(*wallet, 0);
+        const auto pay0 = V7(FundCoin(0), {}, {{70000, c0}});
+        const auto pay1 = V7(FundCoin(1), {}, {{30000, c0}});
+        Mine({pay0, pay1});
+        coin0 = COutPoint(CTransaction(pay0).GetHash(), 1);
+        coin1 = COutPoint(CTransaction(pay1).GetHash(), 1);
+        Scan(*wallet, chainActive.Height());
+
+        const auto spend0 = V7(std::nullopt, {{coin0, 70000}}, {{70000, ForeignCommitment(9)}});
+        spendHash = CTransaction(spend0).GetHash();
+        Mine({spend0});
+        Scan(*wallet, chainActive.Height());
+    }
+
+    bitdb.CloseDb(walletFile);
+    bitdb.CheckpointLSN(walletFile);
+    bitdb.mapFileUseCount.erase(walletFile);
+
+    auto reloaded = std::make_unique<CWallet>(Params(), walletFile);
+    bool firstRun;
+    BOOST_REQUIRE_EQUAL(reloaded->LoadWallet(firstRun), DB_LOAD_OK);
+    {
+        LOCK2(cs_main, reloaded->cs_wallet);
+        BOOST_CHECK_EQUAL(reloaded->mapPqCoins.size(), 2);
+        BOOST_CHECK_EQUAL(reloaded->mapPqCoins.count(coin0), 1);
+        BOOST_CHECK_EQUAL(reloaded->mapPqCoins.count(coin1), 1);
+        BOOST_CHECK(reloaded->IsSpent(coin0.hash, coin0.n, std::nullopt));
+        BOOST_CHECK(!reloaded->IsSpent(coin1.hash, coin1.n, std::nullopt));
+        BOOST_CHECK_EQUAL(reloaded->mapWallet.at(spendHash).GetDebit(ISMINE_SPENDABLE), 70000);
+    }
+    const auto coins = PqCoins(*reloaded);
+    BOOST_REQUIRE_EQUAL(coins.size(), 1);
+    BOOST_CHECK(coins[0].outpoint == coin1);
+    BOOST_CHECK_EQUAL(coins[0].value, 30000);
+}
+
+// CWallet::ChainTip notification path: caches nPqNextWatchHeight to skip cs_main until an
+// unsettled PQ payment reaches PQ_WATCH_SETTLEMENT_DEPTH, derives index 1 automatically at
+// depth 100, and resets nPqNextWatchHeight on block disconnect.
+BOOST_AUTO_TEST_CASE(chain_tip_advances_watch_window)
+{
+    Fund();
+    CWallet& wallet = NewWallet();
+    struct ScopedValidationInterface {
+        CWallet* w;
+        explicit ScopedValidationInterface(CWallet* wIn) : w(wIn) { RegisterValidationInterface(w); }
+        ~ScopedValidationInterface() { UnregisterValidationInterface(w); }
+    } reg(&wallet);
+
+    const uint256 c0 = IssuePq(wallet, 0);
+    const uint256 c1 = DeriveCommitment(wallet, 1);
+    SeedFingerprint seedFp;
+    {
+        LOCK(wallet.cs_wallet);
+        seedFp = wallet.GetMnemonicHDChain().value().GetSeedFingerprint();
+    }
+    const PqKeyOrigin origin1(seedFp, 0, 1);
+
+    // With no unsettled PQ coins, one ChainTip updates nPqNextWatchHeight to std::nullopt.
+    CBlock emptyBlock = MineBlock();
+    NotifyChainTip(chainActive.Tip(), emptyBlock);
+    {
+        LOCK(wallet.cs_wallet);
+        BOOST_CHECK(!wallet.nPqNextWatchHeight.has_value());
+    }
+
+    // Pay index 0: syncing the block resets nPqNextWatchHeight, and ChainTip computes the
+    // exact settlement height paidHeight + 99.
+    const auto pay0 = V7(FundCoin(0), {}, {{70000, c0}});
+    Mine({pay0});
+    const int paidHeight = chainActive.Height();
+    CBlock paidBlock;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(ReadBlockFromDisk(paidBlock, chainActive.Tip(), Params().GetConsensus()));
+    }
+    auto* batchScanner = wallet.GetBatchScanner();
+    BOOST_REQUIRE(batchScanner != nullptr);
+    for (const auto& tx : paidBlock.vtx) {
+        CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);
+        ssTx << tx;
+        std::vector<unsigned char> txBytes(ssTx.begin(), ssTx.end());
+        batchScanner->AddTransaction(tx, txBytes, paidBlock.GetHash(), paidHeight);
+    }
+    batchScanner->Flush();
+    for (const auto& tx : paidBlock.vtx) {
+        batchScanner->SyncTransaction(tx, &paidBlock, paidHeight);
+    }
+    NotifyChainTip(chainActive.Tip(), paidBlock);
+    {
+        LOCK(wallet.cs_wallet);
+        BOOST_CHECK_EQUAL(wallet.mapPqKeys.count(origin1), 0);
+        BOOST_CHECK(wallet.nPqNextWatchHeight == paidHeight + PQ_WATCH_SETTLEMENT_DEPTH - 1);
+    }
+
+    // Blocks paidHeight + 1 .. paidHeight + 98 stay below nPqNextWatchHeight.
+    for (int i = 0; i < PQ_WATCH_SETTLEMENT_DEPTH - 2; i++) {
+        CBlock b = MineBlock();
+        NotifyChainTip(chainActive.Tip(), b);
+    }
+    {
+        LOCK(wallet.cs_wallet);
+        BOOST_CHECK_EQUAL(wallet.mapPqKeys.count(origin1), 0);
+        BOOST_CHECK(wallet.nPqNextWatchHeight == paidHeight + PQ_WATCH_SETTLEMENT_DEPTH - 1);
+    }
+
+    // Block paidHeight + 99 reaches depth 100: ChainTip runs UpdatePqWatchWindow() and
+    // derives index 1 automatically, then clears nPqNextWatchHeight.
+    CBlock settleBlock = MineBlock();
+    NotifyChainTip(chainActive.Tip(), settleBlock);
+    {
+        LOCK(wallet.cs_wallet);
+        BOOST_REQUIRE_EQUAL(wallet.mapPqKeys.count(origin1), 1);
+        BOOST_CHECK(wallet.mapPqKeys.at(origin1).commitment == c1);
+        BOOST_CHECK(!wallet.nPqNextWatchHeight.has_value());
+    }
+
+    // Disconnect invalidates nPqNextWatchHeight back to 0 so the next connect recomputes.
+    GetMainSignals().ChainTip(chainActive.Tip(), &settleBlock, std::nullopt);
+    {
+        LOCK(wallet.cs_wallet);
+        BOOST_CHECK(wallet.nPqNextWatchHeight == 0);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

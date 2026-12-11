@@ -7,12 +7,17 @@
 #include "chainparams.h"
 #include "fs.h"
 #include "key_io.h"
+#include "main.h"
+#include "miner.h"
 #include "util/strencodings.h"
 #include "util/system.h"
 #include "util/test.h"
 #include "wallet/pq_wallet.h"
 #include "wallet/wallet.h"
+#include "wallet/wallet_tx_builder.h"
 #include "wallet/walletdb.h"
+
+#include <limits>
 
 using namespace libzcash;
 
@@ -39,7 +44,10 @@ std::string FreshWalletFile(const std::string& name)
 AddressAndIndex ExpectAddress(const WalletUAGenerationResult& result)
 {
     auto ua = std::get_if<AddressAndIndex>(&result);
-    EXPECT_NE(ua, nullptr);
+    if (ua == nullptr) {
+        ADD_FAILURE() << "Expected AddressAndIndex result";
+        return {UnifiedAddress(), diversifier_index_t(0)};
+    }
     return *ua;
 }
 
@@ -271,6 +279,25 @@ TEST(WalletPqAddress, OrchardOnlyIfUnshown)
     ASSERT_TRUE(byOrchardD.has_value());
     EXPECT_EQ(byOrchardD.value(), pqD.first);
 
+    // Account E: requesting only ReceiverType::PQ on a fresh account still pairs with
+    // Orchard at index 0 (per ZIP 333), whereas requesting ReceiverType::PQ when index 0
+    // has already shown Orchard leaves Orchard out.
+    auto [ufvkE, accountE] = wallet.GenerateNewUnifiedSpendingKey();
+    auto pqRequestOnly = ExpectAddress(wallet.GenerateUnifiedAddress(accountE, {ReceiverType::PQ}));
+    EXPECT_EQ(pqRequestOnly.second, diversifier_index_t(0));
+    EXPECT_EQ(pqRequestOnly.first.GetRevision(), UnifiedAddressRevision::R2);
+    ASSERT_TRUE(pqRequestOnly.first.GetOrchardReceiver().has_value());
+    EXPECT_EQ(pqRequestOnly.first.GetOrchardReceiver().value(),
+              ufvkE.GetOrchardKey().value().ToIncomingViewingKey().Address(diversifier_index_t(0)));
+    EXPECT_TRUE(pqRequestOnly.first.GetPqReceiver().has_value());
+
+    auto accountF = wallet.GenerateNewUnifiedSpendingKey().second;
+    ExpectAddress(wallet.GenerateUnifiedAddress(accountF, {ReceiverType::Orchard}));
+    auto pqRequestAfterOrchard = ExpectAddress(wallet.GenerateUnifiedAddress(accountF, {ReceiverType::PQ}));
+    EXPECT_EQ(pqRequestAfterOrchard.second, diversifier_index_t(0));
+    EXPECT_FALSE(pqRequestAfterOrchard.first.GetOrchardReceiver().has_value());
+    EXPECT_TRUE(pqRequestAfterOrchard.first.GetPqReceiver().has_value());
+
     // A PQ address never holds Sapling or a legacy transparent receiver.
     auto accountC = wallet.GenerateNewUnifiedSpendingKey().second;
     EXPECT_EQ(ErrorOf(wallet.GenerateUnifiedAddress(accountC, {ReceiverType::PQ, ReceiverType::Sapling})),
@@ -308,6 +335,11 @@ TEST(WalletPqAddress, NoNewReceiverBeforeSettlement)
     EXPECT_EQ(PqWindowEnd({{0, 1000}, {2, 1000}}, PQ_ISSUE_SETTLEMENT_DEPTH), 2);
     EXPECT_EQ(PqWindowEnd({{0, 100}}, PQ_WATCH_SETTLEMENT_DEPTH), 2);
     EXPECT_EQ(PqWindowEnd({{0, 100}, {3, 100}}, PQ_WATCH_SETTLEMENT_DEPTH, 4), 8);
+    // Boundary indices at 2^31 - 1 and UINT32_MAX must terminate and clamp to 2^31.
+    constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+    EXPECT_EQ(PqWindowEnd({{(1u << 31) - 1, PQ_ISSUE_SETTLEMENT_DEPTH}}, PQ_ISSUE_SETTLEMENT_DEPTH, 1u << 31), 1u << 31);
+    EXPECT_EQ(PqWindowEnd({{kMaxU32 - 1, PQ_ISSUE_SETTLEMENT_DEPTH}, {kMaxU32, PQ_ISSUE_SETTLEMENT_DEPTH}},
+                          PQ_ISSUE_SETTLEMENT_DEPTH, kMaxU32), 1u << 31);
 }
 
 TEST(WalletPqAddress, PersistsBeforeShow)
@@ -444,6 +476,15 @@ TEST(WalletPqAddress, RevisionTwoRoundTrips)
     EXPECT_FALSE(expiringUa.GetExpiryTime().has_value());
     // A lookup string ignores Address Expiry items.
     EXPECT_EQ(keyIO.DecodePqLookup(expiringEncoded), pq);
+
+    // A zero-length SHOULD-understand metadata item round-trips without UB.
+    UnifiedAddress zeroMeta(UnifiedAddressRevision::R2);
+    zeroMeta.AddReceiver(pq);
+    ASSERT_TRUE(zeroMeta.AddMetadataItem(UnifiedMetadataItem(0xC0, {})));
+    auto zeroMetaEncoded = keyIO.EncodePaymentAddress(zeroMeta);
+    auto zeroMetaDecoded = keyIO.DecodePaymentAddress(zeroMetaEncoded);
+    ASSERT_TRUE(zeroMetaDecoded.has_value());
+    EXPECT_EQ(std::get<UnifiedAddress>(zeroMetaDecoded.value()), zeroMeta);
 }
 
 TEST(WalletPqKeys, LoadToleratesPartialRecords)
@@ -477,4 +518,244 @@ TEST(WalletPqKeys, LoadToleratesPartialRecords)
     EXPECT_EQ(wallet.GetPqAccount(account).value().mode, PqKeyMode::HighVolume);
     auto shown = ExpectAddress(wallet.GenerateUnifiedAddress(account, {ReceiverType::PQ}, diversifier_index_t(0)));
     EXPECT_EQ(shown.first.GetPqReceiver(), record.Receiver());
+
+    // `LoadPqKey` and `PqKeyRecord::Unserialize` refuse null commitments.
+    PqKeyRecord nullRecord = record;
+    nullRecord.origin = PqKeyOrigin(seedFp, account, 2);
+    nullRecord.commitment.SetNull();
+    EXPECT_FALSE(wallet.LoadPqKey(nullRecord));
+    EXPECT_EQ(wallet.mapPqCommitments.count(uint256()), 0);
+    CDataStream ss(SER_DISK, CLIENT_VERSION);
+    ss << nullRecord;
+    PqKeyRecord deserialized;
+    EXPECT_THROW(ss >> deserialized, std::ios_base::failure);
+
+    // `AddPqKey` preserves an orphaned `pqissued` entry's issuance flags.
+    auto orphanOrigin = PqKeyOrigin(seedFp, account, 1);
+    ASSERT_TRUE(wallet.mapPqKeys.at(orphanOrigin).issued);
+    ASSERT_TRUE(wallet.mapPqKeys.at(orphanOrigin).commitment.IsNull());
+    auto derivedOrphan = PqDeriveKey(
+        Params().NetworkIDString(), wallet.GetMnemonicSeed().value(),
+        orphanOrigin, PqKeyMode::HighVolume);
+    ASSERT_TRUE(std::holds_alternative<PqDerivedKey>(derivedOrphan));
+    auto addedOrphan = wallet.AddPqKey(std::get<PqDerivedKey>(derivedOrphan));
+    ASSERT_TRUE(std::holds_alternative<PqKeyRecord>(addedOrphan));
+    EXPECT_TRUE(std::get<PqKeyRecord>(addedOrphan).issued);
+    EXPECT_FALSE(std::get<PqKeyRecord>(addedOrphan).issuedWithOrchard);
+    EXPECT_TRUE(wallet.mapPqKeys.at(orphanOrigin).issued);
+}
+
+TEST(WalletPqAddress, SelectorRespectsSpendingPolicyForRevisionTwo)
+{
+    RegtestNU5 regtest;
+    CWallet wallet(Params());
+    LOCK(wallet.cs_wallet);
+    wallet.GenerateNewSeed();
+
+    // Account A: index 0 has a regular P2PKH+Orchard address, and a PQ-only address.
+    auto accountA = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto regular = ExpectAddress(wallet.GenerateUnifiedAddress(
+        accountA, {ReceiverType::P2PKH, ReceiverType::Orchard}));
+    ASSERT_TRUE(regular.first.GetP2PKHReceiver().has_value());
+
+    UnifiedAddress p2pkhOnly(UnifiedAddressRevision::R2);
+    ASSERT_TRUE(p2pkhOnly.AddReceiver(regular.first.GetP2PKHReceiver().value()));
+
+    auto pqOnly = ExpectAddress(wallet.GenerateUnifiedAddress(accountA, {ReceiverType::PQ}));
+    ASSERT_FALSE(pqOnly.first.GetOrchardReceiver().has_value());
+    ASSERT_TRUE(pqOnly.first.GetPqReceiver().has_value());
+
+    // Account B: fresh account whose PQ address pairs with Orchard.
+    auto accountB = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto pqWithOrchard = ExpectAddress(wallet.GenerateUnifiedAddress(accountB, {ReceiverType::PQ}));
+    ASSERT_TRUE(pqWithOrchard.first.GetOrchardReceiver().has_value());
+    ASSERT_TRUE(pqWithOrchard.first.GetPqReceiver().has_value());
+
+    // Revision 2 P2PKH-only UA:
+    // - ShieldedOnly must return std::nullopt (never a wildcard all-pools selector).
+    auto p2pkhShielded = wallet.ZTXOSelectorForAddress(
+        p2pkhOnly, true, TransparentCoinbasePolicy::Disallow,
+        UnifiedAccountSpendingPolicy::ShieldedOnly);
+    EXPECT_FALSE(p2pkhShielded.has_value());
+
+    // - ShieldedWithSingleTransparentAddress selects only that single transparent UA.
+    auto p2pkhSingle = wallet.ZTXOSelectorForAddress(
+        p2pkhOnly, true, TransparentCoinbasePolicy::Disallow,
+        UnifiedAccountSpendingPolicy::ShieldedWithSingleTransparentAddress);
+    ASSERT_TRUE(p2pkhSingle.has_value());
+    EXPECT_TRUE(std::holds_alternative<UnifiedAddress>(p2pkhSingle->GetPattern()));
+    EXPECT_TRUE(p2pkhSingle->SelectsTransparent());
+    EXPECT_FALSE(p2pkhSingle->SelectsSprout());
+    EXPECT_FALSE(p2pkhSingle->SelectsSapling());
+    EXPECT_FALSE(p2pkhSingle->SelectsOrchard());
+
+    // - AnyAddresses selects only the account's P2PKH pool.
+    auto p2pkhAny = wallet.ZTXOSelectorForAddress(
+        p2pkhOnly, true, TransparentCoinbasePolicy::Disallow,
+        UnifiedAccountSpendingPolicy::AnyAddresses);
+    ASSERT_TRUE(p2pkhAny.has_value());
+    ASSERT_TRUE(std::holds_alternative<AccountZTXOPattern>(p2pkhAny->GetPattern()));
+    EXPECT_EQ(std::get<AccountZTXOPattern>(p2pkhAny->GetPattern()).GetReceiverTypes(),
+              std::set<ReceiverType>({ReceiverType::P2PKH}));
+    EXPECT_TRUE(p2pkhAny->SelectsTransparent());
+    EXPECT_FALSE(p2pkhAny->SelectsSprout());
+    EXPECT_FALSE(p2pkhAny->SelectsSapling());
+    EXPECT_FALSE(p2pkhAny->SelectsOrchard());
+
+    // Revision 2 PQ-only UA:
+    // - ShieldedOnly must return std::nullopt.
+    auto pqOnlyShielded = wallet.ZTXOSelectorForAddress(
+        pqOnly.first, true, TransparentCoinbasePolicy::Disallow,
+        UnifiedAccountSpendingPolicy::ShieldedOnly);
+    EXPECT_FALSE(pqOnlyShielded.has_value());
+
+    // - ShieldedWithSingleTransparentAddress keeps the UA directly (matching only this UA's
+    //   PQ receiver without linking other PQ addresses of the account) and never selects
+    //   legacy transparent or shielded pools.
+    auto pqOnlySingle = wallet.ZTXOSelectorForAddress(
+        pqOnly.first, true, TransparentCoinbasePolicy::Disallow,
+        UnifiedAccountSpendingPolicy::ShieldedWithSingleTransparentAddress);
+    ASSERT_TRUE(pqOnlySingle.has_value());
+    ASSERT_TRUE(std::holds_alternative<UnifiedAddress>(pqOnlySingle->GetPattern()));
+    EXPECT_EQ(std::get<UnifiedAddress>(pqOnlySingle->GetPattern()), pqOnly.first);
+    EXPECT_TRUE(pqOnlySingle->SelectsPq());
+    EXPECT_FALSE(pqOnlySingle->SelectsTransparent());
+    EXPECT_FALSE(pqOnlySingle->SelectsSprout());
+    EXPECT_FALSE(pqOnlySingle->SelectsSapling());
+    EXPECT_FALSE(pqOnlySingle->SelectsOrchard());
+
+    // - AnyAddresses selects the account's PQ pool only.
+    auto pqOnlyAny = wallet.ZTXOSelectorForAddress(
+        pqOnly.first, true, TransparentCoinbasePolicy::Disallow,
+        UnifiedAccountSpendingPolicy::AnyAddresses);
+    ASSERT_TRUE(pqOnlyAny.has_value());
+    ASSERT_TRUE(std::holds_alternative<AccountZTXOPattern>(pqOnlyAny->GetPattern()));
+    EXPECT_EQ(std::get<AccountZTXOPattern>(pqOnlyAny->GetPattern()).GetReceiverTypes(),
+              std::set<ReceiverType>({ReceiverType::PQ}));
+    EXPECT_TRUE(pqOnlyAny->SelectsPq());
+    EXPECT_FALSE(pqOnlyAny->SelectsTransparent());
+    EXPECT_FALSE(pqOnlyAny->SelectsSprout());
+    EXPECT_FALSE(pqOnlyAny->SelectsSapling());
+    EXPECT_FALSE(pqOnlyAny->SelectsOrchard());
+
+    // Revision 2 PQ+Orchard UA under ShieldedOnly selects Orchard only.
+    auto pqOrchardShielded = wallet.ZTXOSelectorForAddress(
+        pqWithOrchard.first, true, TransparentCoinbasePolicy::Disallow,
+        UnifiedAccountSpendingPolicy::ShieldedOnly);
+    ASSERT_TRUE(pqOrchardShielded.has_value());
+    ASSERT_TRUE(std::holds_alternative<AccountZTXOPattern>(pqOrchardShielded->GetPattern()));
+    EXPECT_EQ(std::get<AccountZTXOPattern>(pqOrchardShielded->GetPattern()).GetReceiverTypes(),
+              std::set<ReceiverType>({ReceiverType::Orchard}));
+    EXPECT_FALSE(pqOrchardShielded->SelectsPq());
+    EXPECT_FALSE(pqOrchardShielded->SelectsTransparent());
+    EXPECT_FALSE(pqOrchardShielded->SelectsSprout());
+    EXPECT_FALSE(pqOrchardShielded->SelectsSapling());
+    EXPECT_TRUE(pqOrchardShielded->SelectsOrchard());
+}
+
+TEST(WalletDb, MinVersionSurvivesSalvageAndReload)
+{
+    RegtestNU5 regtest;
+    std::string walletFile = FreshWalletFile("wallet_pq_salvage.dat");
+    libzcash::AccountId account;
+    {
+        bool firstRun;
+        CWallet wallet(Params(), walletFile);
+        LOCK(wallet.cs_wallet);
+        ASSERT_EQ(DB_LOAD_OK, wallet.LoadWallet(firstRun));
+        wallet.SetMinVersion(FEATURE_LATEST);
+        wallet.GenerateNewSeed();
+        account = wallet.GenerateNewUnifiedSpendingKey().second;
+        ExpectAddress(wallet.GenerateUnifiedAddress(account, {ReceiverType::PQ}));
+        EXPECT_EQ(wallet.GetVersion(), FEATURE_PQ);
+    }
+    EXPECT_EQ(ReadMinVersion(walletFile), FEATURE_PQ);
+
+    // Flush and close the DB handle before invoking `-salvagewallet` (`Recover(..., true)`).
+    bitdb.CloseDb(walletFile);
+    bitdb.CheckpointLSN(walletFile);
+    bitdb.mapFileUseCount.erase(walletFile);
+    ASSERT_TRUE(CWalletDB::Recover(bitdb, walletFile, true));
+
+    // `minversion` must be preserved directly by `Recover`.
+    EXPECT_EQ(ReadMinVersion(walletFile), FEATURE_PQ);
+    {
+        bool firstRun;
+        CWallet salvaged(Params(), walletFile);
+        LOCK(salvaged.cs_wallet);
+        ASSERT_EQ(DB_LOAD_OK, salvaged.LoadWallet(firstRun));
+        EXPECT_EQ(salvaged.GetVersion(), FEATURE_PQ);
+        EXPECT_TRUE(salvaged.GetPqAccount(account).has_value());
+        EXPECT_EQ(salvaged.mapPqKeys.size(), 1);
+    }
+
+    // Defense-in-depth: even if `minversion` was somehow downgraded below FEATURE_PQ on a
+    // wallet containing PQ records, reloading restores it in memory and on disk.
+    ASSERT_TRUE(CWalletDB(walletFile).WriteMinVersion(FEATURE_LATEST));
+    EXPECT_EQ(ReadMinVersion(walletFile), FEATURE_LATEST);
+    {
+        bool firstRun;
+        CWallet restored(Params(), walletFile);
+        LOCK(restored.cs_wallet);
+        ASSERT_EQ(DB_LOAD_OK, restored.LoadWallet(firstRun));
+        EXPECT_EQ(restored.GetVersion(), FEATURE_PQ);
+    }
+    EXPECT_EQ(ReadMinVersion(walletFile), FEATURE_PQ);
+}
+
+TEST(WalletPqAddress, RefusesExpiringRevisionTwoAddresses)
+{
+    RegtestNU5 regtest;
+    CWallet wallet(Params());
+    LOCK2(cs_main, wallet.cs_wallet);
+    wallet.GenerateNewSeed();
+    auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto regular = ExpectAddress(wallet.GenerateUnifiedAddress(
+        account, {ReceiverType::P2PKH, ReceiverType::Sapling}));
+
+    // Build a Revision 2 UA with a payable receiver plus a PQ receiver.
+    PqTransparentReceiver pq(PQ_SCHEME_BONSAI, uint256S("33"));
+    UnifiedAddress baseUa(UnifiedAddressRevision::R2);
+    ASSERT_TRUE(baseUa.AddReceiver(regular.first.GetP2PKHReceiver().value()));
+    ASSERT_TRUE(baseUa.AddReceiver(pq));
+
+    UnifiedAddress expiringHeight = baseUa;
+    ASSERT_TRUE(expiringHeight.AddMetadataItem(
+        UnifiedMetadataItem(ZCASH_UA_TYPECODE_EXPIRY_HEIGHT, {0x40, 0x42, 0x0f, 0x00})));
+
+    UnifiedAddress expiringTime = baseUa;
+    ASSERT_TRUE(expiringTime.AddMetadataItem(
+        UnifiedMetadataItem(ZCASH_UA_TYPECODE_EXPIRY_TIME, {0x00, 0x94, 0x35, 0x77, 0x00, 0x00, 0x00, 0x00})));
+
+    // Preferred recipient and miner address extraction accept the non-expiring UA and
+    // refuse both expiring variants.
+    const auto& consensus = Params().GetConsensus();
+    EXPECT_TRUE(baseUa.GetPreferredRecipientAddress(consensus, 1).has_value());
+    EXPECT_TRUE(ExtractMinerAddress(consensus, 1)(baseUa).has_value());
+    for (const auto& expiring : {expiringHeight, expiringTime}) {
+        EXPECT_FALSE(expiring.GetPreferredRecipientAddress(consensus, 1).has_value());
+        EXPECT_FALSE(ExtractMinerAddress(consensus, 1)(expiring).has_value());
+    }
+
+    // `ResolvePayment` (via `WalletTxBuilder::PrepareTransaction`) refuses expiring
+    // Revision 2 UAs with `AddressResolutionError::ExpiringAddressNotSupported`.
+    auto selector = wallet.ZTXOSelectorForAccount(
+        account, true, TransparentCoinbasePolicy::Disallow).value();
+    WalletTxBuilder builder(Params(), minRelayTxFee);
+    for (const auto& expiring : {expiringHeight, expiringTime}) {
+        std::vector<Payment> payments{Payment(expiring, COIN, std::nullopt)};
+        auto res = builder.PrepareTransaction(
+            wallet,
+            selector,
+            SpendableInputs(),
+            payments,
+            chainActive,
+            TransactionStrategy(PrivacyPolicy::AllowRevealedRecipients),
+            std::nullopt,
+            1);
+        ASSERT_FALSE(res.has_value());
+        auto* err = std::get_if<AddressResolutionError>(&res.error());
+        ASSERT_NE(err, nullptr);
+        EXPECT_EQ(*err, AddressResolutionError::ExpiringAddressNotSupported);
+    }
 }

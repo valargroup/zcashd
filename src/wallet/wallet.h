@@ -107,8 +107,9 @@ enum WalletFeature
     // that first writes `pqaccount`, `pqkey` and `pqissued` records, so an older binary
     // refuses the wallet (DB_TOO_NEW) instead of hiding its PQ funds. `-upgradewallet`
     // never sets it; only a PQ derivation does.
-    FEATURE_PQ = CLIENT_VERSION
+    FEATURE_PQ = 6200250
 };
+static_assert(FEATURE_PQ <= CLIENT_VERSION, "FEATURE_PQ must not exceed CLIENT_VERSION");
 
 
 /** A key pool entry */
@@ -1032,7 +1033,7 @@ public:
     std::vector<SproutNoteEntry> sproutNoteEntries;
     std::vector<SaplingNoteEntry> saplingNoteEntries;
     std::vector<OrchardNoteMetadata> orchardNoteMetadata;
-    //! Filled only for a selector that names `ReceiverType::PQ` (see `ZTXOSelector::SelectsPq`).
+    //! Filled only when `ZTXOSelector::SelectsPq()` is true.
     std::vector<PqCoin> pqCoins;
 
     /**
@@ -1540,6 +1541,10 @@ public:
     //! Set when an unlock derived queued keys: the height from which `RescanForPqWatchKeys`
     //! scans for the payments that the locked wallet could not see.
     std::optional<int> nPqRescanHeight;
+    //! Earliest chain height at which `ChainTip` may need to run `UpdatePqWatchWindow`,
+    //! or `std::nullopt` when no tracked PQ coin can advance any account's watch window.
+    //! Reset to `0` whenever PQ accounts, keys, coins, or the chain tip change via disconnect.
+    std::optional<int> nPqNextWatchHeight;
 
     typedef std::map<unsigned int, CMasterKey> MasterKeyMap;
     MasterKeyMap mapMasterKeys;
@@ -1581,6 +1586,8 @@ public:
         nTimeFirstKey = 0;
         fBroadcastTransactions = false;
         nWitnessCacheSize = 0;
+        nPqRescanHeight = std::nullopt;
+        nPqNextWatchHeight = 0;
         networkIdString = params.NetworkIDString();
         validationInterfaceBatchScanner = new WalletBatchScanner(this);
     }
@@ -1961,8 +1968,9 @@ public:
     //!
     //! If the receiver types include `ReceiverType::PQ`, this issues a ZIP 333 PQ
     //! address instead: a Revision 2 address that holds the PQ receiver of key j, where j
-    //! is the diversifier index, and the Orchard receiver at j only if no address has
-    //! shown it. `pqMode` sets the account's key mode at its first PQ derivation.
+    //! is the diversifier index, and always pairs with the account's Orchard receiver at j
+    //! unless another address at j has already shown Orchard. `pqMode` sets the account's
+    //! key mode at its first PQ derivation.
     WalletUAGenerationResult GenerateUnifiedAddress(
         const libzcash::AccountId& accountId,
         const std::set<libzcash::ReceiverType>& receivers,
@@ -2016,8 +2024,10 @@ public:
     //! ZIP 333 "Window" (nu8-229, wd-5): derives and watches every external key below the
     //! watch window end of each PQ account, at settlement depth
     //! `PQ_WATCH_SETTLEMENT_DEPTH`. A locked wallet queues the derivation for its next
-    //! unlock. `ChainTip` and `ScanForWalletTransactions` call this.
-    void UpdatePqWatchWindow();
+    //! unlock. When `recordRescanHeight` is true, records the earliest payment height in
+    //! `nPqRescanHeight` for each account where a key is derived. `ChainTip`,
+    //! `ScanForWalletTransactions`, `InitLoadWallet`, and `RescanForPqWatchKeys` call this.
+    void UpdatePqWatchWindow(bool recordRescanHeight = false);
 
     //! Rescans from `nPqRescanHeight` after an unlock derived queued PQ keys, so that the
     //! wallet finds the payments to them that arrived while it was locked. Callers hold

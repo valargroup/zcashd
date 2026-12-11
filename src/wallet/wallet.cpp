@@ -924,12 +924,16 @@ bool CWallet::LoadPqAccount(
     const PqAccount& pqAccount)
 {
     AssertLockHeld(cs_wallet);
+    nPqNextWatchHeight = 0;
     return mapPqAccounts.insert({std::make_pair(seedFp, account), pqAccount}).second;
 }
 
 bool CWallet::LoadPqKey(const PqKeyRecord& record)
 {
     AssertLockHeld(cs_wallet);
+    if (record.commitment.IsNull()) {
+        return false;
+    }
     // `pqissued` records sort before `pqkey` records, so the issuance may be here first.
     auto& entry = mapPqKeys[record.origin];
     if (!entry.commitment.IsNull()) {
@@ -964,21 +968,42 @@ std::variant<PqKeyRecord, PqKeyError> CWallet::AddPqKey(const PqDerivedKey& key)
     auto record = std::get<PqKeyRecord>(committed);
 
     auto existing = mapPqKeys.find(record.origin);
-    if (existing != mapPqKeys.end() && !existing->second.commitment.IsNull()) {
-        if (existing->second.commitment != record.commitment) {
-            return PqKeyError("the wallet already holds a different key at this origin");
+    if (existing != mapPqKeys.end()) {
+        if (!existing->second.commitment.IsNull()) {
+            if (existing->second.commitment != record.commitment) {
+                return PqKeyError("the wallet already holds a different key at this origin");
+            }
+            return existing->second;
         }
-        return existing->second;
+        // Preserve orphaned `pqissued` flags if a salvaged wallet loaded issuance without its key.
+        record.issued = existing->second.issued;
+        record.issuedWithOrchard = existing->second.issuedWithOrchard;
     }
 
-    // Raise `minversion` before the first PQ record, so that an older binary never opens
+    // Raise `minversion` and write `pqkey` atomically, so that an older binary never opens
     // a wallet whose PQ funds it cannot see (wd-4).
-    SetMinVersion(FEATURE_PQ);
-    if (fFileBacked && !CWalletDB(strWalletFile).WritePqKey(record)) {
-        throw std::runtime_error("CWallet::AddPqKey(): writing the pqkey record failed");
+    if (fFileBacked) {
+        int nOldVersion = nWalletVersion;
+        int nOldMaxVersion = nWalletMaxVersion;
+        CWalletDB walletdb(strWalletFile);
+        if (!walletdb.TxnBegin()) {
+            throw std::runtime_error("CWallet::AddPqKey(): starting wallet transaction failed");
+        }
+        if (!SetMinVersion(FEATURE_PQ, &walletdb) ||
+            !walletdb.WritePqKey(record) ||
+            !walletdb.TxnCommit()) {
+            walletdb.TxnAbort();
+            nWalletVersion = nOldVersion;
+            nWalletMaxVersion = nOldMaxVersion;
+            throw std::runtime_error("CWallet::AddPqKey(): writing the pqkey record failed");
+        }
+    } else {
+        SetMinVersion(FEATURE_PQ);
     }
+
     mapPqKeys[record.origin] = record;
     mapPqCommitments.insert({record.commitment, record.origin});
+    nPqNextWatchHeight = 0;
     // A transaction that the wallet already holds may pay the new key.
     ReindexPqCoins();
     return record;
@@ -1065,7 +1090,10 @@ CAmount CWallet::GetPqDebit(const CTransaction& tx) const
     for (const COutPoint& prevout : tx.GetPqPrevouts()) {
         auto coin = GetPqCoin(prevout);
         if (coin.has_value()) {
-            debit += coin.value().first.nValue;
+            CAmount nValue = coin.value().first.nValue;
+            if (!MoneyRange(nValue))
+                throw std::runtime_error("CWallet::GetPqDebit(): value out of range");
+            debit += nValue;
             if (!MoneyRange(debit))
                 throw std::runtime_error("CWallet::GetPqDebit(): value out of range");
         }
@@ -1122,12 +1150,19 @@ std::vector<COutPoint> CWallet::IndexPqCoins(const CWalletTx& wtx)
         return added;
     }
     setPqTxs.insert(wtx.GetHash());
+    bool hasMine = false;
     for (size_t j = 0; j < pqOutputs.size(); j++) {
         auto origin = GetPqOutputOrigin(pqOutputs[j]);
         COutPoint outpoint(wtx.GetHash(), wtx.vout.size() + j);
-        if (origin.has_value() && mapPqCoins.insert({outpoint, origin.value()}).second) {
-            added.push_back(outpoint);
+        if (origin.has_value()) {
+            hasMine = true;
+            if (mapPqCoins.insert({outpoint, origin.value()}).second) {
+                added.push_back(outpoint);
+            }
         }
+    }
+    if (hasMine) {
+        nPqNextWatchHeight = 0;
     }
     return added;
 }
@@ -1153,35 +1188,61 @@ void CWallet::ReindexPqCoins()
     }
 }
 
-void CWallet::UpdatePqWatchWindow()
+void CWallet::UpdatePqWatchWindow(bool recordRescanHeight)
 {
     AssertLockHeld(cs_main);
     AssertLockHeld(cs_wallet);
     if (!mnemonicHDChain.has_value()) {
         return;
     }
+    if (!chainActive.Tip()) {
+        nPqNextWatchHeight = 0;
+        return;
+    }
+    const int tipHeight = chainActive.Height();
+    std::optional<int> nextWatchHeight;
     auto seedFp = mnemonicHDChain.value().GetSeedFingerprint();
     for (const auto& [key, pqAccount] : mapPqAccounts) {
         if (key.first != seedFp) continue;
-        auto depths = GetPqPaymentDepths(key.second);
-        uint32_t windowEnd = PqWindowEnd(depths, PQ_WATCH_SETTLEMENT_DEPTH);
-        // The payment that moved the window over the first missing key is at one of the W
-        // indices below it. Payments to the missing keys follow the deepest of those.
-        uint32_t firstMissing = 0;
-        while (firstMissing < windowEnd) {
-            auto record = mapPqKeys.find(PqKeyOrigin(seedFp, key.second, firstMissing));
-            if (record == mapPqKeys.end() || record->second.commitment.IsNull()) break;
-            firstMissing++;
+        std::map<uint32_t, int> depths;
+        while (true) {
+            depths = GetPqPaymentDepths(key.second);
+            uint32_t windowEnd = PqWindowEnd(depths, PQ_WATCH_SETTLEMENT_DEPTH);
+            // The payment that moved the window over the first missing key is at one of the W
+            // indices below it. Payments to the missing keys follow the deepest of those.
+            uint32_t firstMissing = 0;
+            while (firstMissing < windowEnd) {
+                auto record = mapPqKeys.find(PqKeyOrigin(seedFp, key.second, firstMissing));
+                if (record == mapPqKeys.end() || record->second.commitment.IsNull()) break;
+                firstMissing++;
+            }
+            if (firstMissing == windowEnd) break;
+            int maxDepth = 0;
+            for (auto it = depths.lower_bound(firstMissing > PQ_EXTERNAL_WINDOW ? firstMissing - PQ_EXTERNAL_WINDOW : 0);
+                 it != depths.end() && it->first < windowEnd;
+                 ++it) {
+                maxDepth = std::max(maxDepth, it->second);
+            }
+            int rescanHeight = maxDepth > 0 ? std::max(0, tipHeight - maxDepth + 1) : 0;
+            if (!DerivePqWatchKeys(seedFp, key.second, windowEnd, rescanHeight)) {
+                break;
+            }
+            if (recordRescanHeight) {
+                nPqRescanHeight = std::min(nPqRescanHeight.value_or(rescanHeight), rescanHeight);
+            }
         }
-        if (firstMissing == windowEnd) continue;
-        int maxDepth = 0;
-        for (auto it = depths.lower_bound(firstMissing > PQ_EXTERNAL_WINDOW ? firstMissing - PQ_EXTERNAL_WINDOW : 0);
-             it != depths.end() && it->first < windowEnd;
-             ++it) {
-            maxDepth = std::max(maxDepth, it->second);
+        for (const auto& [index, depth] : depths) {
+            if (depth < PQ_WATCH_SETTLEMENT_DEPTH) {
+                int settleHeight = depth > 0
+                    ? tipHeight + (PQ_WATCH_SETTLEMENT_DEPTH - depth)
+                    : tipHeight + PQ_WATCH_SETTLEMENT_DEPTH;
+                nextWatchHeight = nextWatchHeight.has_value()
+                    ? std::min(nextWatchHeight.value(), settleHeight)
+                    : settleHeight;
+            }
         }
-        DerivePqWatchKeys(seedFp, key.second, windowEnd, chainActive.Height() - maxDepth + 1);
     }
+    nPqNextWatchHeight = nextWatchHeight;
 }
 
 bool CWallet::DerivePqWatchKeys(
@@ -1212,45 +1273,65 @@ bool CWallet::DerivePqWatchKeys(
     if (!seed.has_value()) {
         auto [pending, inserted] = mapPqPendingWatch.insert(
             {std::make_pair(seedFp, account), std::make_pair(windowEnd, rescanHeight)});
+        pending->second.second = std::min(pending->second.second, rescanHeight);
         if (inserted || windowEnd > pending->second.first) {
             pending->second.first = std::max(pending->second.first, windowEnd);
-            pending->second.second = std::min(pending->second.second, rescanHeight);
             LogPrintf("%s: the wallet is locked; PQ keys of account %d below index %d wait for the next unlock.\n",
                 __func__, account, windowEnd);
         }
         return false;
     }
 
+    bool derivedAny = false;
     for (uint32_t index : missing) {
         PqKeyOrigin origin(seedFp, account, index);
         auto derived = PqDeriveKey(Params().NetworkIDString(), seed.value(), origin, pqAccount->second.mode);
         if (std::holds_alternative<PqKeyError>(derived)) {
             LogPrintf("%s: %s\n", __func__, std::get<PqKeyError>(derived).message);
-            return true;
+            return derivedAny;
         }
         // AddPqKey also finds the wallet transactions that pay the new key.
         auto added = AddPqKey(std::get<PqDerivedKey>(derived));
         if (std::holds_alternative<PqKeyError>(added)) {
             LogPrintf("%s: %s\n", __func__, std::get<PqKeyError>(added).message);
-            return true;
+            return derivedAny;
         }
+        derivedAny = true;
         LogPrintf("%s: watching PQ key %d of account %d\n", __func__, index, account);
     }
     mapPqPendingWatch.erase(std::make_pair(seedFp, account));
-    return true;
+    return derivedAny;
 }
 
 void CWallet::RescanForPqWatchKeys()
 {
     AssertLockHeld(cs_main);
     AssertLockHeld(cs_wallet);
+    if (!chainActive.Tip()) {
+        return;
+    }
+    // Recompute the watch window in case the node restarted while locked and cleared the
+    // in-memory pending watch queue before unlock.
+    UpdatePqWatchWindow(/*recordRescanHeight=*/true);
     if (!nPqRescanHeight.has_value()) {
         return;
     }
     int height = std::max(0, std::min(nPqRescanHeight.value(), chainActive.Height()));
-    nPqRescanHeight = std::nullopt;
+    CBlockIndex* pindex = chainActive[height];
+    if (!pindex) {
+        return;
+    }
+    for (CBlockIndex* walk = pindex; walk != nullptr; walk = chainActive.Next(walk)) {
+        if (!(walk->nStatus & BLOCK_HAVE_DATA)) {
+            LogPrintf("%s: Warning: block %d (%s) is pruned; cannot rescan for payments to PQ watch keys.\n",
+                __func__, walk->nHeight, walk->GetBlockHash().GetHex());
+            return;
+        }
+    }
     LogPrintf("%s: rescanning from height %d for payments to PQ keys derived at unlock\n", __func__, height);
-    ScanForWalletTransactions(chainActive[height], true, false);
+    if (ScanForWalletTransactions(pindex, true, false).has_value()) {
+        nPqRescanHeight = std::nullopt;
+    }
 }
 
 std::optional<UnifiedAddress> CWallet::GetIssuedPqAddress(const PqKeyOrigin& origin) const
@@ -1353,19 +1434,21 @@ WalletUAGenerationResult CWallet::GeneratePqAddress(
         index = next.value();
     }
 
-    if (IsCrypted() || !GetMnemonicSeed().has_value()) {
+    auto seed = GetMnemonicSeed();
+    if (IsCrypted() || !seed.has_value()) {
         return WalletUAGenerationError::WalletEncrypted;
     }
 
     PqKeyOrigin origin(seedFp, accountId, index);
-    auto derived = PqDeriveKey(Params().NetworkIDString(), GetMnemonicSeed().value(), origin, mode);
+    auto derived = PqDeriveKey(Params().NetworkIDString(), seed.value(), origin, mode);
     if (std::holds_alternative<PqKeyError>(derived)) {
         LogPrintf("CWallet::GeneratePqAddress(): %s\n", std::get<PqKeyError>(derived).message);
         return WalletUAGenerationError::PqDerivationFailed;
     }
 
-    // Orchard receiver j joins only if no address has shown it (ZIP 333 "Unified
-    // Addresses"; wd-7).
+    // Per ZIP 333 "Unified Addresses" (wd-7), a PQ address always pairs with the
+    // account's Orchard receiver at index j unless another address at index j has
+    // already shown Orchard, regardless of whether Orchard was listed in receiverTypes.
     bool withOrchard = true;
     auto metadata = mapUfvkAddressMetadata.find(ufvkid);
     if (metadata != mapUfvkAddressMetadata.end()) {
@@ -1375,36 +1458,68 @@ WalletUAGenerationResult CWallet::GeneratePqAddress(
         }
     }
 
-    // Record the account's mode, the key and the issuance, in that order, before the
-    // address is shown. The mode goes first, so that a crash cannot leave a key whose
-    // mode a later call would contradict. `minversion` rises before any PQ record.
-    if (std::holds_alternative<PqKeyError>(PqCommitKey(std::get<PqDerivedKey>(derived)))) {
+    // Commit to the single-key body and build the address before writing to the wallet DB,
+    // so any failure leaves both disk and memory unchanged.
+    auto committed = PqCommitKey(std::get<PqDerivedKey>(derived));
+    if (std::holds_alternative<PqKeyError>(committed)) {
+        LogPrintf("CWallet::GeneratePqAddress(): %s\n", std::get<PqKeyError>(committed).message);
         return WalletUAGenerationError::PqDerivationFailed;
     }
-    if (!pqAccount.has_value()) {
-        SetMinVersion(FEATURE_PQ);
-        if (fFileBacked && !CWalletDB(strWalletFile).WritePqAccount(seedFp, accountId, PqAccount(mode))) {
-            throw std::runtime_error("CWallet::GeneratePqAddress(): writing the pqaccount record failed");
+    auto record = std::get<PqKeyRecord>(committed);
+
+    bool needWriteKey = true;
+    auto existing = mapPqKeys.find(origin);
+    if (existing != mapPqKeys.end() && !existing->second.commitment.IsNull()) {
+        if (existing->second.commitment != record.commitment) {
+            LogPrintf("CWallet::GeneratePqAddress(): the wallet already holds a different key at this origin\n");
+            return WalletUAGenerationError::PqDerivationFailed;
         }
-        mapPqAccounts[std::make_pair(seedFp, accountId)] = PqAccount(mode);
+        record = existing->second;
+        needWriteKey = false;
     }
-    auto added = AddPqKey(std::get<PqDerivedKey>(derived));
-    if (std::holds_alternative<PqKeyError>(added)) {
-        LogPrintf("CWallet::GeneratePqAddress(): %s\n", std::get<PqKeyError>(added).message);
-        return WalletUAGenerationError::PqDerivationFailed;
-    }
-    auto record = std::get<PqKeyRecord>(added);
 
     auto ua = BuildPqAddress(ufvk.value(), record, withOrchard);
     if (!ua.has_value()) {
         return UnifiedAddressGenerationError::NoAddressForDiversifier;
     }
 
-    if (fFileBacked && !CWalletDB(strWalletFile).WritePqIssued(origin, PqIssuance(withOrchard))) {
-        throw std::runtime_error("CWallet::GeneratePqAddress(): writing the pqissued record failed");
+    // Persist `minversion`, the account's mode, the key and the issuance in one DB
+    // transaction before the address is shown (wd-4).
+    if (fFileBacked) {
+        int nOldVersion = nWalletVersion;
+        int nOldMaxVersion = nWalletMaxVersion;
+        CWalletDB walletdb(strWalletFile);
+        if (!walletdb.TxnBegin()) {
+            throw std::runtime_error("CWallet::GeneratePqAddress(): starting wallet transaction failed");
+        }
+        bool ok = SetMinVersion(FEATURE_PQ, &walletdb);
+        if (ok && !pqAccount.has_value()) {
+            ok = walletdb.WritePqAccount(seedFp, accountId, PqAccount(mode));
+        }
+        if (ok && needWriteKey) {
+            ok = walletdb.WritePqKey(record);
+        }
+        if (ok) {
+            ok = walletdb.WritePqIssued(origin, PqIssuance(withOrchard));
+        }
+        if (!ok || !walletdb.TxnCommit()) {
+            walletdb.TxnAbort();
+            nWalletVersion = nOldVersion;
+            nWalletMaxVersion = nOldMaxVersion;
+            throw std::runtime_error("CWallet::GeneratePqAddress(): writing PQ wallet records failed");
+        }
+    } else {
+        SetMinVersion(FEATURE_PQ);
     }
-    mapPqKeys[origin].issued = true;
-    mapPqKeys[origin].issuedWithOrchard = withOrchard;
+
+    if (!pqAccount.has_value()) {
+        mapPqAccounts[std::make_pair(seedFp, accountId)] = PqAccount(mode);
+    }
+    record.issued = true;
+    record.issuedWithOrchard = withOrchard;
+    mapPqKeys[origin] = record;
+    mapPqCommitments.insert({record.commitment, origin});
+    nPqNextWatchHeight = 0;
 
     assert(CCryptoKeyStore::AddTransparentReceiverForUnifiedAddress(ufvkid, diversifier_index_t(index), ua.value()));
     if (withOrchard) {
@@ -1626,7 +1741,7 @@ bool CWallet::LoadCaches()
         auto ufvkId = account->second;
         auto ufvk = GetUnifiedFullViewingKey(ufvkId);
 
-        if (!seed.has_value()) {
+        if (!seed.has_value() && !(IsCrypted() && HaveMnemonicSeed())) {
             LogPrintf("%s: Error: Mnemonic seed was not loaded despite an account existing in the wallet.\n",
                 __func__);
             return false;
@@ -1641,25 +1756,41 @@ bool CWallet::LoadCaches()
                         __func__);
                     return false;
                 }
-                auto usk = ZcashdUnifiedSpendingKey::ForAccount(seed.value(), BIP44CoinType(), accountId.value());
-                if (!usk.has_value()) {
-                    LogPrintf("%s: Error: Unable to generate a unified spending key for an account.\n",
-                        __func__);
-                    return false;
-                }
-
-                // add Orchard spending key to the orchard wallet
-                {
-                    auto orchardSk = usk.value().GetOrchardKey();
-                    orchardWallet.AddSpendingKey(orchardSk);
-                    ironwoodWallet.AddSpendingKey(orchardSk);
-
-                    // Associate the Orchard default change address with its IVK
-                    auto orchardInternalIvk = orchardSk.ToFullViewingKey().ToInternalIncomingViewingKey();
-                    if (!AddOrchardRawAddress(orchardInternalIvk, orchardInternalIvk.Address(0))) {
-                        LogPrintf("%s: Error: Unable to generate a default internal address.\n",
+                if (seed.has_value()) {
+                    auto usk = ZcashdUnifiedSpendingKey::ForAccount(seed.value(), BIP44CoinType(), accountId.value());
+                    if (!usk.has_value()) {
+                        LogPrintf("%s: Error: Unable to generate a unified spending key for an account.\n",
                             __func__);
                         return false;
+                    }
+
+                    // add Orchard spending key to the orchard wallet
+                    {
+                        auto orchardSk = usk.value().GetOrchardKey();
+                        orchardWallet.AddSpendingKey(orchardSk);
+                        ironwoodWallet.AddSpendingKey(orchardSk);
+
+                        // Associate the Orchard default change address with its IVK
+                        auto orchardInternalIvk = orchardSk.ToFullViewingKey().ToInternalIncomingViewingKey();
+                        if (!AddOrchardRawAddress(orchardInternalIvk, orchardInternalIvk.Address(0))) {
+                            LogPrintf("%s: Error: Unable to generate a default internal address.\n",
+                                __func__);
+                            return false;
+                        }
+                    }
+                } else {
+                    // The wallet is encrypted and locked; restore Orchard viewing keys
+                    // from the UFVK so the wallet can load while locked.
+                    auto orchardFvk = ufvk.value().GetOrchardKey();
+                    if (orchardFvk.has_value()) {
+                        orchardWallet.AddFullViewingKey(orchardFvk.value());
+                        ironwoodWallet.AddFullViewingKey(orchardFvk.value());
+                        auto orchardInternalIvk = orchardFvk.value().ToInternalIncomingViewingKey();
+                        if (!AddOrchardRawAddress(orchardInternalIvk, orchardInternalIvk.Address(0))) {
+                            LogPrintf("%s: Error: Unable to generate a default internal address.\n",
+                                __func__);
+                            return false;
+                        }
                     }
                 }
 
@@ -1756,6 +1887,18 @@ bool CWallet::LoadCaches()
             if (!orchardFvk.has_value() ||
                 !AddOrchardRawAddress(orchardFvk.value().ToIncomingViewingKey(), orchardReceiver.value())) {
                 LogPrintf("%s: Error: Unable to add Orchard address -> IVK mapping.\n", __func__);
+                return false;
+            }
+        }
+    }
+
+    // Restore `minversion` if PQ records survived without it (for example after salvage),
+    // so older pre-PQ binaries never open a wallet containing PQ keys.
+    if (!mapPqAccounts.empty() || !mapPqKeys.empty()) {
+        nPqNextWatchHeight = 0;
+        if (fFileBacked && nWalletVersion < FEATURE_PQ) {
+            if (!SetMinVersion(FEATURE_PQ)) {
+                LogPrintf("%s: Error: Unable to restore wallet minversion to FEATURE_PQ.\n", __func__);
                 return false;
             }
         }
@@ -1983,6 +2126,9 @@ bool CWallet::Unlock(const SecureString& strWalletPassphrase)
                         nPqRescanHeight = std::min(nPqRescanHeight.value_or(pending.second), pending.second);
                     }
                 }
+                if (!mapPqAccounts.empty()) {
+                    nPqNextWatchHeight = 0;
+                }
                 return true;
             }
         }
@@ -2114,19 +2260,26 @@ void CWallet::ChainTip(const CBlockIndex *pindex,
         }
 
         // A PQ payment may have reached the watch settlement depth (ZIP 333 "Window").
-        // Only a wallet with PQ keys takes cs_main for it.
-        bool hasPqAccounts;
+        // Only take cs_main when a PQ account has a watch-window update due at or before
+        // this block height.
+        bool checkPqWatchWindow = false;
         {
             LOCK(cs_wallet);
-            hasPqAccounts = !mapPqAccounts.empty();
+            checkPqWatchWindow = !mapPqAccounts.empty() &&
+                nPqNextWatchHeight.has_value() &&
+                pindex->nHeight >= nPqNextWatchHeight.value();
         }
-        if (hasPqAccounts) {
+        if (checkPqWatchWindow) {
             LOCK2(cs_main, cs_wallet);
             UpdatePqWatchWindow();
         }
     } else {
         DecrementNoteWitnesses(consensus, pindex);
         UpdateSaplingNullifierNoteMapForBlock(pblock);
+        LOCK(cs_wallet);
+        if (!mapPqAccounts.empty()) {
+            nPqNextWatchHeight = 0;
+        }
     }
 
     auto hash = tfm::format("%s", pindex->GetBlockHash().ToString());
@@ -2327,6 +2480,8 @@ bool CWallet::SetMinVersion(enum WalletFeature nVersion, CWalletDB* pwalletdbIn,
     if (fExplicit && nVersion > nWalletMaxVersion)
             nVersion = FEATURE_LATEST;
 
+    int nOldVersion = nWalletVersion;
+    int nOldMaxVersion = nWalletMaxVersion;
     nWalletVersion = nVersion;
 
     if (nVersion > nWalletMaxVersion)
@@ -2335,10 +2490,16 @@ bool CWallet::SetMinVersion(enum WalletFeature nVersion, CWalletDB* pwalletdbIn,
     if (fFileBacked)
     {
         CWalletDB* pwalletdb = pwalletdbIn ? pwalletdbIn : new CWalletDB(strWalletFile);
+        bool fWritten = true;
         if (nWalletVersion > 40000)
-            pwalletdb->WriteMinVersion(nWalletVersion);
+            fWritten = pwalletdb->WriteMinVersion(nWalletVersion);
         if (!pwalletdbIn)
             delete pwalletdb;
+        if (!fWritten) {
+            nWalletVersion = nOldVersion;
+            nWalletMaxVersion = nOldMaxVersion;
+            return false;
+        }
     }
 
     return true;
@@ -2615,14 +2776,15 @@ std::optional<ZTXOSelector> CWallet::ZTXOSelectorForAddress(
                         auto receiverTypes = ua.GetKnownReceiverTypes();
                         switch (spendingPolicy.value()) {
                             case UnifiedAccountSpendingPolicy::ShieldedWithSingleTransparentAddress:
-                                // NB: If we only allow sending from a single transparent receiver,
-                                //     we check if the UA even has transparent receivers. If so, we
-                                //     use the UA directly, but if not, we can use the account
-                                //     without selecting any transparent receivers, and without
-                                //     worrying that the UA had a transparent receiver that we
-                                //     should have used.
+                                // NB: If we only allow sending from a single transparent receiver
+                                //     (legacy or PQ), we check if the UA even has transparent
+                                //     receivers. If so, we use the UA directly, but if not, we can
+                                //     use the account without selecting any transparent receivers,
+                                //     and without worrying that the UA had a transparent receiver
+                                //     that we should have used.
                                 if (receiverTypes.find(ReceiverType::P2SH) != receiverTypes.end() ||
-                                    receiverTypes.find(ReceiverType::P2PKH) != receiverTypes.end())
+                                    receiverTypes.find(ReceiverType::P2PKH) != receiverTypes.end() ||
+                                    receiverTypes.find(ReceiverType::PQ) != receiverTypes.end())
                                 {
                                     pattern = ua;
                                 } else {
@@ -2632,9 +2794,12 @@ std::optional<ZTXOSelector> CWallet::ZTXOSelectorForAddress(
                             case UnifiedAccountSpendingPolicy::ShieldedOnly:
                                 receiverTypes.erase(ReceiverType::P2SH);
                                 receiverTypes.erase(ReceiverType::P2PKH);
+                                receiverTypes.erase(ReceiverType::PQ);
                                 [[fallthrough]];
                             case UnifiedAccountSpendingPolicy::AnyAddresses:
-                                pattern = AccountZTXOPattern(accountId.value(), receiverTypes);
+                                if (!receiverTypes.empty()) {
+                                    pattern = AccountZTXOPattern(accountId.value(), receiverTypes);
+                                }
                                 break;
                         }
                     } else {
@@ -2996,10 +3161,22 @@ SpendableInputs CWallet::FindSpendableInputs(
     bool selectOrchard{selector.SelectsOrchard()};
     bool selectPq{selector.SelectsPq() && mnemonicHDChain.has_value()};
     std::optional<std::pair<libzcash::SeedFingerprint, libzcash::AccountId>> pqAccount;
+    std::optional<libzcash::PqTransparentReceiver> pqReceiver;
     if (selectPq) {
-        pqAccount = std::make_pair(
-            mnemonicHDChain.value().GetSeedFingerprint(),
-            std::get<AccountZTXOPattern>(selector.GetPattern()).GetAccountId());
+        examine(selector.GetPattern(), match {
+            [&](const AccountZTXOPattern& acct) {
+                pqAccount = std::make_pair(
+                    mnemonicHDChain.value().GetSeedFingerprint(),
+                    acct.GetAccountId());
+            },
+            [&](const libzcash::UnifiedAddress& ua) {
+                pqReceiver = ua.GetPqReceiver();
+                assert(pqReceiver.has_value());
+            },
+            [](const auto&) {
+                assert(false);
+            }
+        });
     }
 
     SpendableInputs unspent;
@@ -3058,13 +3235,27 @@ SpendableInputs CWallet::FindSpendableInputs(
         }
 
         if (selectPq) {
-            // PQ coins of the account (ZIP 273), at outpoints (txid, n + j).
+            // PQ coins matching the selector (ZIP 273), at outpoints (txid, n + j).
             auto pqOutputs = wtx.GetPqOutputs();
             for (size_t j = 0; j < pqOutputs.size(); j++) {
                 auto origin = GetPqOutputOrigin(pqOutputs[j]);
-                if (!origin.has_value() ||
-                    std::make_pair(origin.value().seedFp, origin.value().account) != pqAccount.value()) {
+                if (!origin.has_value()) {
                     continue;
+                }
+                auto parsed = ParsePqOutputScript(pqOutputs[j].scriptPubKey);
+                if (!parsed.has_value()) {
+                    continue;
+                }
+                if (pqAccount.has_value()) {
+                    if (std::make_pair(origin.value().seedFp, origin.value().account) != pqAccount.value()) {
+                        continue;
+                    }
+                } else {
+                    assert(pqReceiver.has_value());
+                    if (parsed.value().scheme != pqReceiver.value().scheme ||
+                        parsed.value().commitment != pqReceiver.value().commitment) {
+                        continue;
+                    }
                 }
                 COutPoint outpoint(wtxid, wtx.vout.size() + j);
                 if (IsSpent(outpoint.hash, outpoint.n, asOfHeight)) continue;
@@ -3079,9 +3270,8 @@ SpendableInputs CWallet::FindSpendableInputs(
                 } else if (selector.transparentCoinbasePolicy == TransparentCoinbasePolicy::Require) {
                     continue;
                 }
-                auto parsed = ParsePqOutputScript(pqOutputs[j].scriptPubKey).value();
                 unspent.pqCoins.push_back(PqCoin {
-                    &wtx, outpoint, pqOutputs[j].nValue, parsed.scheme, parsed.commitment,
+                    &wtx, outpoint, pqOutputs[j].nValue, parsed.value().scheme, parsed.value().commitment,
                     origin.value(), nDepth, isCoinbase });
             }
         }
@@ -7738,6 +7928,16 @@ bool CWallet::InitLoadWallet(const CChainParams& params, bool clearWitnessCaches
         }
     }
 
+    // Repopulate the PQ watch window even when the wallet is already at the chain tip:
+    // a locked wallet queues pending derivations for unlock, and an unencrypted wallet
+    // derives any missing watch keys and records the height to rescan below.
+    {
+        LOCK2(cs_main, walletInstance->cs_wallet);
+        if (chainActive.Tip() != nullptr && !walletInstance->mapPqAccounts.empty()) {
+            walletInstance->UpdatePqWatchWindow(/*recordRescanHeight=*/true);
+        }
+    }
+
     if (chainActive.Tip() && chainActive.Tip() != pindexRescan)
     {
         // We can't rescan beyond non-pruned blocks, stop and throw an error.
@@ -7771,6 +7971,13 @@ bool CWallet::InitLoadWallet(const CChainParams& params, bool clearWitnessCaches
         if (!walletInstance->ScanForWalletTransactions(pindexRescan, true, true).has_value()) {
             return UIError(_("CWallet::InitLoadWallet: rescan interrupted due to shutdown request."));
         }
+        {
+            LOCK(walletInstance->cs_wallet);
+            if (walletInstance->nPqRescanHeight.has_value() &&
+                pindexRescan->nHeight <= walletInstance->nPqRescanHeight.value()) {
+                walletInstance->nPqRescanHeight = std::nullopt;
+            }
+        }
 
         LogPrintf(" rescan      %15dms\n", GetTimeMillis() - nStart);
         walletInstance->SetBestChain(chainActive.GetLocator());
@@ -7797,6 +8004,16 @@ bool CWallet::InitLoadWallet(const CChainParams& params, bool clearWitnessCaches
                     copyTo->nOrderPos = copyFrom->nOrderPos;
                     walletdb.WriteTx(*copyTo);
                 }
+            }
+        }
+    }
+    {
+        LOCK2(cs_main, walletInstance->cs_wallet);
+        if (chainActive.Tip() != nullptr && walletInstance->nPqRescanHeight.has_value()) {
+            uiInterface.InitMessage(_("Rescanning..."));
+            walletInstance->RescanForPqWatchKeys();
+            if (ShutdownRequested()) {
+                return UIError(_("CWallet::InitLoadWallet: rescan interrupted due to shutdown request."));
             }
         }
     }
@@ -8894,6 +9111,7 @@ bool ZTXOSelector::SelectsSapling() const {
 }
 bool ZTXOSelector::SelectsPq() const {
     return examine(this->pattern, match {
+        [](const libzcash::UnifiedAddress& ua) { return ua.GetPqReceiver().has_value(); },
         [](const AccountZTXOPattern& acct) { return acct.IncludesPq(); },
         [](const auto& addr) { return false; }
     });
