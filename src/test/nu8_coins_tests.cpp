@@ -1,15 +1,21 @@
 #include "test/nu8_chain_setup.h"
 
 #include "coins.h"
+#include "fs.h"
 #include "primitives/block.h"
 #include "script/standard.h"
 #include "streams.h"
 #include "txdb.h"
 #include "txmempool.h"
+#include "util/system.h"
 
 #include <rust/bridge.h>
+#include <rust/ffi_guard.h>
+#include <rust/init.h>
 
+#include <array>
 #include <limits>
+#include <vector>
 
 // Lane coins-1: PQ coins on a regtest chain mined across the NU8 height H. Blocks spend
 // PQ coins in chains, twice, and across reorgs, and DisconnectBlock restores each coin with
@@ -572,6 +578,183 @@ BOOST_AUTO_TEST_CASE(pq_mempool_chain_conflicts_and_fees)
             tip->nChainIronwoodValue.value() +
             tip->nChainLockboxValue.value();
         BOOST_CHECK_EQUAL(tip->nChainTotalSupply.value(), poolSum);
+    }
+}
+
+// End-to-end v7 shielded digests in AcceptToMemoryPool and ConnectBlock: a SignedSapling
+// v7 transaction spending a PQ coin is accepted on its real PQ coin, rejected on a
+// tampered binding signature or misdescribed PQ coin, and maps a `v7::precompute` panic
+// to a local `state.Error` with 0 DoS in both mempool and block validation.
+BOOST_AUTO_TEST_CASE(v7_signed_sapling_pq_mempool_and_block)
+{
+    // TestingSetup initializes verifying keys only; load Sapling proving keys once here.
+    {
+        const fs::path sprout_groth16 = ZC_GetParamsDir() / "sprout-groth16.params";
+        const auto sprout_groth16_str = sprout_groth16.native();
+        init::zksnark_params(
+            rust::String(
+                reinterpret_cast<const codeunit*>(sprout_groth16_str.data()),
+                sprout_groth16_str.size()),
+            true);
+    }
+
+    auto encodeOutputs = [](const std::vector<CTxOut>& outputs) {
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << outputs;
+        return std::vector<uint8_t>(ss.begin(), ss.end());
+    };
+
+    struct ArmedPanicGuard {
+        explicit ArmedPanicGuard(const char* entry) { ffi_guard::test_only_arm_panic(entry); }
+        ~ArmedPanicGuard() { ffi_guard::test_only_disarm_panic(); }
+    };
+
+    auto submit = [](const CMutableTransaction& mtx, CValidationState& state) {
+        LOCK(cs_main);
+        return AcceptToMemoryPool(Params(), mempool, state, CTransaction(mtx), false, nullptr);
+    };
+
+    Fund();
+    const CAmount pqValue = 50000;
+    const CAmount fee = 20000;
+    const CAmount saplingOutputValue = 15000;
+    const auto fundPq = V7({FundCoin(0)}, {}, {fundValue - pqValue}, {pqValue});
+    MineRequired({fundPq});
+    const COutPoint pqOut(Txid(fundPq), 1);
+    BOOST_REQUIRE_EQUAL(TipCoin(pqOut), Kind::Pq);
+
+    CTxOut realPqCoin;
+    {
+        LOCK(cs_main);
+        CCoins coins;
+        BOOST_REQUIRE(pcoinsTip->GetCoins(pqOut.hash, coins));
+        BOOST_REQUIRE(coins.IsAvailable(pqOut.n));
+        realPqCoin = coins.vout[pqOut.n];
+    }
+    BOOST_REQUIRE_EQUAL(realPqCoin.nValue, pqValue);
+
+    auto buildSignedSapling = [&](const CTxOut& signedPqCoin) {
+        const auto pqSig = ToBytes(OpTrue());
+        const auto legacyBytes = encodeOutputs({});
+        const auto pqBytes = encodeOutputs({signedPqCoin});
+        auto builder = v7_test::new_builder();
+        builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
+        builder->add_pq_input(
+            HashBytes(pqOut.hash), pqOut.n, {pqSig.data(), pqSig.size()}, SEQUENCE_FINAL, pqValue);
+        builder->set_fee(fee);
+        builder->set_signed_sapling_outputs(
+            2, saplingOutputValue, {legacyBytes.data(), legacyBytes.size()}, {pqBytes.data(), pqBytes.size()});
+        const auto bytes = builder->build();
+        CDataStream ss(
+            reinterpret_cast<const char*>(bytes.data()),
+            reinterpret_cast<const char*>(bytes.data() + bytes.size()),
+            SER_NETWORK, PROTOCOL_VERSION);
+        CMutableTransaction mtx;
+        ss >> mtx;
+        BOOST_REQUIRE(mtx.v7Data.has_value());
+        return mtx;
+    };
+
+    const CMutableTransaction validTx = buildSignedSapling(realPqCoin);
+    const CMutableTransaction wrongCoinTx = buildSignedSapling(CTxOut(pqValue + 1, realPqCoin.scriptPubKey));
+
+    // Mutate only the binding signature of validTx, preserving proofs and structure.
+    CMutableTransaction tamperedSigTx;
+    {
+        const CTransaction validImmutable(validTx);
+        const auto sig = validImmutable.GetSaplingBundle().GetDetails().binding_sig();
+        std::vector<uint8_t> origSig(sig.begin(), sig.end());
+        std::vector<uint8_t> badSig = origSig;
+        badSig[0] ^= 0x01;
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << validImmutable;
+        const std::vector<uint8_t> raw(ss.begin(), ss.end());
+        const auto mutated = v7_test::mutate(
+            {raw.data(), raw.size()}, {origSig.data(), origSig.size()}, {badSig.data(), badSig.size()});
+        CDataStream out(
+            reinterpret_cast<const char*>(mutated.data()),
+            reinterpret_cast<const char*>(mutated.data() + mutated.size()),
+            SER_NETWORK, PROTOCOL_VERSION);
+        out >> tamperedSigTx;
+        BOOST_REQUIRE(tamperedSigTx.v7Data.has_value());
+    }
+
+    // Both tampered binding sig and misdescribed PQ coin reject in mempool and ConnectBlock.
+    for (const auto& invalidTx : {tamperedSigTx, wrongCoinTx}) {
+        CValidationState state;
+        int nDoS = 0;
+        BOOST_CHECK(!submit(invalidTx, state));
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 100);
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-sapling-bundle-authorization");
+        BOOST_CHECK(!mempool.exists(Txid(invalidTx)));
+
+        BOOST_CHECK_EQUAL(
+            MineWith({invalidTx}, fee).value_or("connected"),
+            "bad-sapling-bundle-authorization");
+        BOOST_CHECK_EQUAL(TipCoin(pqOut), Kind::Pq);
+    }
+
+    // Armed panic in v7::precompute maps to a local state.Error (0 DoS) in AcceptToMemoryPool.
+    {
+        ArmedPanicGuard armed("v7::precompute");
+        CValidationState state;
+        int nDoS = 0;
+        BOOST_CHECK(!submit(validTx, state));
+        BOOST_CHECK(state.IsError());
+        BOOST_CHECK(!state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 0);
+        BOOST_CHECK(!mempool.exists(Txid(validTx)));
+    }
+
+    // Armed panic in v7::precompute maps to a local state.Error (0 DoS) in ConnectBlock.
+    {
+        auto tmpl = Template();
+        boost::shared_ptr<CReserveScript> script(new CReserveScript());
+        script->reserveScript = coinbaseScript;
+        tmpl->block.vtx.clear();
+        tmpl->block.vtx.push_back(
+            CreateCoinbaseTransaction(Params(), fee, 0, script, chainActive.Height() + 1));
+        tmpl->block.vtx.push_back(validTx);
+        unsigned int extraNonce = 0;
+        IncrementExtraNonce(tmpl.get(), chainActive.Tip(), extraNonce, Params().GetConsensus());
+        CBlock block = tmpl->block;
+        Solve(block);
+
+        ArmedPanicGuard armed("v7::precompute");
+        LOCK(cs_main);
+        CValidationState state;
+        int nDoS = 0;
+        BOOST_CHECK(!TestNewBlockAtTipValidity(state, Params(), block, false));
+        BOOST_CHECK(state.IsError());
+        BOOST_CHECK(!state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 0);
+    }
+
+    // Valid SignedSapling v7 tx spending the PQ coin is accepted into mempool and mined.
+    CAmount saplingBefore = 0;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(chainActive.Tip()->nChainSaplingValue.has_value());
+        saplingBefore = chainActive.Tip()->nChainSaplingValue.value();
+    }
+    {
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(submit(validTx, state), state.GetRejectReason());
+        BOOST_CHECK(mempool.exists(Txid(validTx)));
+    }
+    const CBlock block = MineBlock();
+    BOOST_REQUIRE_EQUAL(block.vtx.size(), size_t(2));
+    BOOST_CHECK(block.vtx[1].GetHash() == Txid(validTx));
+    BOOST_CHECK(!mempool.exists(Txid(validTx)));
+    BOOST_CHECK_EQUAL(mempool.size(), size_t(0));
+    BOOST_CHECK_EQUAL(TipCoin(pqOut), Kind::None);
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(chainActive.Tip()->nChainSaplingValue.has_value());
+        BOOST_CHECK_EQUAL(
+            chainActive.Tip()->nChainSaplingValue.value(),
+            saplingBefore + 2 * saplingOutputValue);
     }
 }
 

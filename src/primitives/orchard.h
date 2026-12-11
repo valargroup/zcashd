@@ -116,6 +116,22 @@ public:
         batch.add_bundle(inner->box_clone(), sighash.GetRawBytes());
     }
 
+    /// Queues the authorization of this bundle of a v7 transaction for validation. Each
+    /// signature is checked against its own ZIP 248 digest, which `precomputed` holds.
+    /// `pool` names this bundle: the Orchard or the Ironwood bundle.
+    ///
+    /// Throws `rust::Error` if `precomputed` lacks the digests of a present bundle; that
+    /// is a local failure, not an invalid bundle.
+    ///
+    /// `precomputed` must be for the transaction this bundle is within.
+    void QueueAuthValidationV7(
+        orchard::BatchValidator& batch,
+        const v7::Precomputed& precomputed,
+        orchard::OrchardValuePool pool
+    ) const {
+        batch.add_bundle_digests(inner->box_clone(), precomputed, pool);
+    }
+
     const size_t GetNumActions() const {
         return inner->num_actions();
     }

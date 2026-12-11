@@ -81,15 +81,33 @@ impl BatchValidator {
         })
     }
 
-    #[allow(clippy::boxed_local)]
     fn add_bundle_inner(&mut self, bundle: Box<Bundle>, sighash: [u8; 32]) {
+        // Every signature of a v5 or v6 bundle signs the one sighash.
+        let _ = self.queue_bundle(bundle, || Ok((vec![sighash], sighash.into())));
+    }
+
+    /// Adds `bundle` to this batch unless the bundle validity cache already holds it.
+    ///
+    /// For a present bundle, `digests` returns the digests that its signatures sign, and
+    /// the list of digests that its cache entry hashes (`BundleValidityCache::compute_entry`).
+    /// Returns its error unchanged, and adds nothing.
+    #[allow(clippy::boxed_local)]
+    pub(crate) fn queue_bundle(
+        &mut self,
+        bundle: Box<Bundle>,
+        digests: impl FnOnce() -> Result<(Vec<[u8; 32]>, orchard::bundle::SignatureDigests), String>,
+    ) -> Result<(), String> {
         let batch = self.0.as_mut();
         let bundle = bundle.inner();
 
         match (batch, bundle) {
             (Some(batch), Some(bundle)) => {
+                let (entry_digests, digests) = digests()?;
                 let cache = orchard_bundle_validity_cache();
 
+                // Intentionally use V5/V6 (not V7) even for v7 bundles: `Bundle::commitment(TxVersion::V7)`
+                // omits `value_balance` (relying on v7's value-pool delta map instead), whereas V5/V6
+                // commit directly to actions, flags, `value_balance`, anchor, proof, and signatures.
                 let tx_version = match bundle.bundle_version().note_version() {
                     orchard::NoteVersion::V2 => orchard::bundle::TxVersion::V5,
                     orchard::NoteVersion::V3 => orchard::bundle::TxVersion::V6,
@@ -104,7 +122,7 @@ impl BatchValidator {
                                 "bundle commitment must be computable for its transaction version: {}",
                                 e
                             ));
-                            return;
+                            return Ok(());
                         }
                     };
                     let bundle_authorizing_commitment = match bundle
@@ -116,34 +134,40 @@ impl BatchValidator {
                                 "bundle authorizing commitment must be computable for its transaction version: {}",
                                 e
                             ));
-                            return;
+                            return Ok(());
                         }
                     };
                     let Ok(bundle_commitment) = bundle_commitment.0.as_bytes().try_into() else {
                         batch.poison("bundle commitment has invalid length");
-                        return;
+                        return Ok(());
                     };
                     let Ok(bundle_authorizing_commitment) =
                         bundle_authorizing_commitment.0.as_bytes().try_into()
                     else {
                         batch.poison("bundle authorizing commitment has invalid length");
-                        return;
+                        return Ok(());
                     };
-                    cache.compute_entry(bundle_commitment, bundle_authorizing_commitment, &sighash)
+                    cache.compute_entry(
+                        bundle_commitment,
+                        bundle_authorizing_commitment,
+                        &entry_digests,
+                    )
                 };
 
                 // Check if this bundle's validation result exists in the cache.
                 if !cache.contains(cache_entry, &mut batch.queued_entries) {
                     // The bundle has been added to `inner.queued_entries` because it was not
                     // in the cache. We now add its authorization to the validation batch.
-                    if batch.validator.add_bundle(bundle, sighash).is_err() {
-                        batch.poison("invalid bundle");
+                    // Digests of another pool or action count make the bundle invalid.
+                    if let Err(e) = batch.validator.add_bundle(bundle, digests) {
+                        batch.poison(&format!("invalid bundle: {}", e));
                     }
                 }
             }
             (Some(_), None) => debug!("Tx has no Orchard component"),
             (None, _) => error!("orchard::BatchValidator has already been used"),
         }
+        Ok(())
     }
 
     /// Validates this batch.

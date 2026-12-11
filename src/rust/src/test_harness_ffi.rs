@@ -186,14 +186,37 @@ pub(crate) struct V7TestBuilder {
     fee: u64,
     zip233_amount: u64,
     sapling: Option<(usize, usize, i64)>,
+    signed_sapling: Option<V7TestSignedSapling>,
     orchard: Option<(usize, i64)>,
+    signed_orchard: Option<V7TestSignedOrchard>,
     ironwood: Option<(usize, i64)>,
     ironwood_outputs: Option<(Vec<u64>, bool)>,
+    signed_ironwood: Option<V7TestSignedOrchard>,
     coinbase: Option<V7TestCoinbase>,
     delta_overrides: Vec<(u32, i64)>,
     flag_overrides: Vec<(u32, u8)>,
     sapling_copy: Option<sapling::Bundle<sapling::bundle::Authorized, ZatBalance>>,
     ironwood_copy: Option<orchard::Bundle<orchard::bundle::Authorized, ZatBalance>>,
+}
+
+/// A Sapling bundle whose proofs and signatures verify under ZIP 248.
+struct V7TestSignedSapling {
+    spends: usize,
+    spend_value: u64,
+    outputs: usize,
+    output_value: u64,
+    /// The coins that the signatures' digests describe, encoded as for `v7::precompute`.
+    legacy_spent: Vec<u8>,
+    pq_spent: Vec<u8>,
+}
+
+/// An Orchard or Ironwood bundle whose proof and signatures verify under ZIP 248.
+struct V7TestSignedOrchard {
+    outputs: usize,
+    value: u64,
+    /// The coins that the signatures' digests describe, encoded as for `v7::precompute`.
+    legacy_spent: Vec<u8>,
+    pq_spent: Vec<u8>,
 }
 
 struct V7TestCoinbase {
@@ -216,9 +239,12 @@ pub(crate) fn test_only_v7_builder() -> Box<V7TestBuilder> {
         fee: 0,
         zip233_amount: 0,
         sapling: None,
+        signed_sapling: None,
         orchard: None,
+        signed_orchard: None,
         ironwood: None,
         ironwood_outputs: None,
+        signed_ironwood: None,
         coinbase: None,
         delta_overrides: vec![],
         flag_overrides: vec![],
@@ -309,9 +335,65 @@ impl V7TestBuilder {
         self.sapling = Some((spends, outputs, value_balance));
     }
 
+    /// Adds a Sapling bundle of `outputs` outputs of `value` each, padded as a wallet pads
+    /// it, whose proofs and binding signature verify. The binding signature signs the
+    /// ZIP 248 digest that the coins `legacy_spent` and `pq_spent` give, encoded as for
+    /// `v7::precompute`. Building it needs the Sapling proving parameters.
+    pub(crate) fn set_signed_sapling_outputs(
+        &mut self,
+        outputs: usize,
+        value: u64,
+        legacy_spent: &[u8],
+        pq_spent: &[u8],
+    ) {
+        self.set_signed_sapling(0, 0, outputs, value, legacy_spent, pq_spent);
+    }
+
+    /// Adds a Sapling bundle with `spends` real spends of `spend_value` each and `outputs`
+    /// outputs of `output_value` each whose proofs, per-spend authorization signatures, and
+    /// binding signature verify under the ZIP 248 digests that `legacy_spent` and `pq_spent`
+    /// give. Building it needs the Sapling proving parameters.
+    pub(crate) fn set_signed_sapling(
+        &mut self,
+        spends: usize,
+        spend_value: u64,
+        outputs: usize,
+        output_value: u64,
+        legacy_spent: &[u8],
+        pq_spent: &[u8],
+    ) {
+        self.signed_sapling = Some(V7TestSignedSapling {
+            spends,
+            spend_value,
+            outputs,
+            output_value,
+            legacy_spent: legacy_spent.to_vec(),
+            pq_spent: pq_spent.to_vec(),
+        });
+    }
+
     /// Adds an Orchard bundle with random contents and `actions` actions.
     pub(crate) fn set_orchard(&mut self, actions: usize, value_balance: i64) {
         self.orchard = Some((actions, value_balance));
+    }
+
+    /// Adds a real proven and signed v7 Orchard bundle (`orchard_v3`) of `outputs`
+    /// wallet-controlled change outputs of `value` each, whose Halo 2 proof, per-action
+    /// spend authorization signatures, and binding signature verify under the ZIP 248
+    /// digests that `legacy_spent` and `pq_spent` give. Building it needs `ORCHARD_PK_NU6_3`.
+    pub(crate) fn set_signed_orchard(
+        &mut self,
+        outputs: usize,
+        value: u64,
+        legacy_spent: &[u8],
+        pq_spent: &[u8],
+    ) {
+        self.signed_orchard = Some(V7TestSignedOrchard {
+            outputs,
+            value,
+            legacy_spent: legacy_spent.to_vec(),
+            pq_spent: pq_spent.to_vec(),
+        });
     }
 
     /// Adds an Ironwood bundle with random contents and `actions` actions, in place of any
@@ -329,6 +411,25 @@ impl V7TestBuilder {
     pub(crate) fn set_ironwood_outputs(&mut self, values: &[u64], recoverable: bool) {
         self.ironwood_outputs = Some((values.to_vec(), recoverable));
         self.ironwood = None;
+    }
+
+    /// Adds a real proven and signed v7 Ironwood bundle (`ironwood_v3`) of `outputs` outputs
+    /// of `value` each, whose Halo 2 proof, per-action spend authorization signatures, and
+    /// binding signature verify under the ZIP 248 digests that `legacy_spent` and `pq_spent`
+    /// give. Building it needs `ORCHARD_PK_NU6_3`.
+    pub(crate) fn set_signed_ironwood(
+        &mut self,
+        outputs: usize,
+        value: u64,
+        legacy_spent: &[u8],
+        pq_spent: &[u8],
+    ) {
+        self.signed_ironwood = Some(V7TestSignedOrchard {
+            outputs,
+            value,
+            legacy_spent: legacy_spent.to_vec(),
+            pq_spent: pq_spent.to_vec(),
+        });
     }
 
     /// Makes the transaction a v7 coinbase transaction for the block at `block_height`,
@@ -392,6 +493,16 @@ impl V7TestBuilder {
     }
 
     fn build_inner(&self) -> Result<Vec<u8>, String> {
+        let tx = self.build_transaction()?;
+        let mut bytes = vec![];
+        tx.write(&mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
+
+    /// Returns the transaction, which may break limits that parsing enforces.
+    pub(crate) fn build_transaction(
+        &self,
+    ) -> Result<zcash_primitives::transaction::Transaction, String> {
         use transparent::{
             address::Script,
             bundle::{Authorized, Bundle, TxIn, TxOut},
@@ -615,22 +726,583 @@ impl V7TestBuilder {
                 .or_else(|| self.ironwood_copy.clone()),
         };
 
-        let data = TransactionData::from_parts_v7_with_pq(
-            branch,
-            self.lock_time,
-            BlockHeight::from_u32(expiry_height),
-            transparent_bundle,
-            sapling_bundle,
-            orchard_bundle,
-            ironwood_bundle,
-            fields,
-            Some(pq),
-        )
-        .map_err(|e| e.to_string())?;
-        let tx = data.freeze().map_err(|e| e.to_string())?;
-        let mut bytes = vec![];
-        tx.write(&mut bytes).map_err(|e| e.to_string())?;
-        Ok(bytes)
+        let has_signed = self.signed_sapling.is_some()
+            || self.signed_orchard.is_some()
+            || self.signed_ironwood.is_some();
+        let data = if !has_signed {
+            TransactionData::from_parts_v7_with_pq(
+                branch,
+                self.lock_time,
+                BlockHeight::from_u32(expiry_height),
+                transparent_bundle,
+                sapling_bundle,
+                orchard_bundle,
+                ironwood_bundle,
+                fields,
+                Some(pq),
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            if self.signed_sapling.is_some() && self.sapling.is_some() {
+                return Err("set_sapling and set_signed_sapling conflict".into());
+            }
+            if self.signed_orchard.is_some() && self.orchard.is_some() {
+                return Err("set_orchard and set_signed_orchard conflict".into());
+            }
+            if self.signed_ironwood.is_some() && self.ironwood.is_some() {
+                return Err("set_ironwood and set_signed_ironwood conflict".into());
+            }
+            if (self.signed_orchard.is_some() && self.ironwood.is_some())
+                || (self.signed_ironwood.is_some() && self.orchard.is_some())
+            {
+                return Err(
+                    "cannot combine a signed Orchard/Ironwood bundle with a random peer bundle"
+                        .into(),
+                );
+            }
+            sign_v7_shielded_bundles(
+                branch,
+                self.lock_time,
+                BlockHeight::from_u32(expiry_height),
+                transparent_bundle,
+                sapling_bundle,
+                orchard_bundle,
+                ironwood_bundle,
+                fields,
+                pq,
+                self.signed_sapling.as_ref(),
+                self.signed_orchard.as_ref(),
+                self.signed_ironwood.as_ref(),
+                self.coinbase.is_some(),
+            )?
+        };
+        data.freeze().map_err(|e| e.to_string())
+    }
+}
+
+type ProvenSaplingBundle = sapling::Bundle<
+    sapling::builder::InProgress<sapling::builder::Proven, sapling::builder::Unsigned>,
+    ZatBalance,
+>;
+
+type ProvenOrchardBundle = orchard::Bundle<
+    orchard::builder::InProgress<orchard::Proof, orchard::builder::Unauthorized>,
+    ZatBalance,
+>;
+
+/// Builds a proven, unsigned Sapling bundle according to `spec`, returning the bundle and
+/// its spend authorizing keys.
+fn build_proven_sapling(
+    spec: &V7TestSignedSapling,
+    is_coinbase: bool,
+) -> Result<(ProvenSaplingBundle, Vec<sapling::keys::SpendAuthorizingKey>), String> {
+    use rand_10::rngs::SysRng;
+    use rand_core_10::UnwrapErr;
+    use sapling::{
+        builder::{Builder, BundleType},
+        keys::OutgoingViewingKey,
+        note_encryption::Zip212Enforcement,
+        value::NoteValue,
+        zip32::ExtendedSpendingKey,
+        Anchor, CommitmentTree, IncrementalWitness, Node, Rseed,
+    };
+
+    use crate::sapling::StaticTxProver;
+
+    let rng = UnwrapErr(SysRng);
+    let (bundle_type, ovk) = if is_coinbase {
+        if spec.spends > 0 {
+            return Err("a coinbase Sapling bundle cannot have spends".into());
+        }
+        (BundleType::Coinbase, Some(OutgoingViewingKey([0u8; 32])))
+    } else {
+        (BundleType::DEFAULT, None)
+    };
+
+    let mut extsks = Vec::with_capacity(spec.spends);
+    let mut notes = Vec::with_capacity(spec.spends);
+    let mut tree = CommitmentTree::empty();
+    let mut witnesses: Vec<IncrementalWitness> = Vec::with_capacity(spec.spends);
+    for i in 0..spec.spends {
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&((i as u64) + 1).to_le_bytes());
+        let extsk = ExtendedSpendingKey::master(&seed);
+        let (_, addr) = extsk.default_address();
+        let mut rseed = [0u8; 32];
+        rseed[..8].copy_from_slice(&((i as u64) + 1).to_le_bytes());
+        let note = addr.create_note(
+            NoteValue::from_raw(spec.spend_value),
+            Rseed::AfterZip212(rseed),
+        );
+        let node = Node::from_cmu(&note.cmu());
+        tree.append(node).map_err(|_| "Sapling note tree full")?;
+        for w in &mut witnesses {
+            w.append(node).map_err(|_| "Sapling witness tree full")?;
+        }
+        witnesses.push(
+            IncrementalWitness::from_tree(tree.clone())
+                .ok_or("failed to create Sapling witness")?,
+        );
+        extsks.push(extsk);
+        notes.push(note);
+    }
+
+    let anchor = if spec.spends > 0 {
+        tree.root().into()
+    } else {
+        Anchor::empty_tree()
+    };
+    let mut builder = Builder::new(Zip212Enforcement::On, bundle_type, anchor);
+    for ((extsk, note), witness) in extsks.iter().zip(notes).zip(witnesses) {
+        let fvk = extsk.to_diversifiable_full_viewing_key().fvk().clone();
+        let path = witness.path().ok_or("Sapling witness has no path")?;
+        builder
+            .add_spend(fvk, note, path)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let (_, address) = ExtendedSpendingKey::master(&[0; 32]).default_address();
+    for _ in 0..spec.outputs {
+        builder
+            .add_output(
+                ovk,
+                address,
+                NoteValue::from_raw(spec.output_value),
+                zcash_protocol::memo::MemoBytes::empty().into_bytes(),
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    let prover = StaticTxProver;
+    let unsigned = builder
+        .build::<StaticTxProver, StaticTxProver, _, ZatBalance>(&extsks, rng)
+        .map_err(|e| e.to_string())?
+        .ok_or("the Sapling bundle has no spends or outputs")?
+        .0
+        .create_proofs(&prover, &prover, rng, ());
+    let signing_keys = extsks.into_iter().map(|extsk| extsk.expsk.ask).collect();
+    Ok((unsigned, signing_keys))
+}
+
+/// Builds a proven, unauthorized Orchard or Ironwood bundle according to `spec`, returning
+/// the bundle and its spend authorizing keys.
+fn build_proven_orchard(
+    spec: &V7TestSignedOrchard,
+    pool: orchard::ValuePool,
+    is_coinbase: bool,
+) -> Result<(ProvenOrchardBundle, Vec<orchard::keys::SpendAuthorizingKey>), String> {
+    use incrementalmerkletree::Hashable;
+    use orchard::{
+        builder::{Builder, BundleType},
+        bundle::{BundleVersion, Flags},
+        keys::{FullViewingKey, OutgoingViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
+        tree::MerkleHashOrchard,
+        value::NoteValue,
+        ValuePool,
+    };
+    use rand_10::rngs::SysRng;
+    use rand_core_10::UnwrapErr;
+
+    let mut rng = UnwrapErr(SysRng);
+    let anchor = MerkleHashOrchard::empty_root(32.into()).into();
+    let pk = crate::ORCHARD_PK_NU6_3
+        .get()
+        .ok_or("ORCHARD_PK_NU6_3 is not initialized")?;
+
+    match pool {
+        ValuePool::Orchard => {
+            if is_coinbase {
+                return Err("a v7 coinbase cannot have Orchard outputs".into());
+            }
+            let sk = Option::<SpendingKey>::from(SpendingKey::from_bytes([0x11; 32]))
+                .ok_or("invalid Orchard test spending key")?;
+            let fvk = FullViewingKey::from(&sk);
+            let recipient = fvk.address_at(0u32, Scope::Internal);
+            let version = BundleVersion::orchard_v3();
+            let mut builder = Builder::new(
+                BundleType::DEFAULT,
+                version,
+                version.default_flags(),
+                anchor,
+            )
+            .map_err(|e| e.to_string())?;
+            for _ in 0..spec.outputs {
+                builder
+                    .add_change_output(
+                        fvk.clone(),
+                        None,
+                        recipient,
+                        NoteValue::from_raw(spec.value),
+                        [0u8; 512],
+                    )
+                    .map_err(|e| format!("{:?}", e))?;
+            }
+            let (unproven, _) = builder
+                .build::<ZatBalance>(&mut rng)
+                .map_err(|e| e.to_string())?
+                .ok_or("the Orchard bundle has no outputs")?;
+            let proven = unproven
+                .create_proof(pk, &mut rng)
+                .map_err(|e| e.to_string())?;
+            Ok((proven, vec![SpendAuthorizingKey::from(&sk)]))
+        }
+        ValuePool::Ironwood => {
+            let sk = Option::<SpendingKey>::from(SpendingKey::from_bytes([0x22; 32]))
+                .ok_or("invalid Ironwood test spending key")?;
+            let fvk = FullViewingKey::from(&sk);
+            let recipient = fvk.address_at(0u32, Scope::External);
+            let version = BundleVersion::ironwood_v3();
+            let (bundle_type, flags, ovk) = if is_coinbase {
+                (
+                    BundleType::Coinbase,
+                    Flags::from_byte(0b110, version).ok_or("invalid Ironwood coinbase flags")?,
+                    Some(OutgoingViewingKey::from([0u8; 32])),
+                )
+            } else {
+                (BundleType::DEFAULT, version.default_flags(), None)
+            };
+            let mut builder =
+                Builder::new(bundle_type, version, flags, anchor).map_err(|e| e.to_string())?;
+            for _ in 0..spec.outputs {
+                builder
+                    .add_output(
+                        ovk.clone(),
+                        recipient,
+                        NoteValue::from_raw(spec.value),
+                        [0u8; 512],
+                    )
+                    .map_err(|e| format!("{:?}", e))?;
+            }
+            let (unproven, _) = builder
+                .build::<ZatBalance>(&mut rng)
+                .map_err(|e| e.to_string())?
+                .ok_or("the Ironwood bundle has no outputs")?;
+            let proven = unproven
+                .create_proof(pk, &mut rng)
+                .map_err(|e| e.to_string())?;
+            Ok((proven, vec![]))
+        }
+    }
+}
+
+/// Returns the v7 transaction of the given parts with any requested signed Sapling,
+/// Orchard, and/or Ironwood bundles signed under ZIP 248 (`V7SignatureHashes::new`).
+#[allow(clippy::too_many_arguments)]
+fn sign_v7_shielded_bundles(
+    branch: zcash_protocol::consensus::BranchId,
+    lock_time: u32,
+    expiry_height: zcash_protocol::consensus::BlockHeight,
+    transparent_bundle: Option<transparent::bundle::Bundle<transparent::bundle::Authorized>>,
+    random_sapling: Option<sapling::Bundle<sapling::bundle::Authorized, ZatBalance>>,
+    random_orchard: Option<orchard::Bundle<orchard::bundle::Authorized, ZatBalance>>,
+    random_ironwood: Option<orchard::Bundle<orchard::bundle::Authorized, ZatBalance>>,
+    fields: zcash_primitives::transaction::v7::V7Fields,
+    pq: zcash_primitives::transaction::v7::PqParts<transparent::bundle::Authorized>,
+    signed_sapling: Option<&V7TestSignedSapling>,
+    signed_orchard: Option<&V7TestSignedOrchard>,
+    signed_ironwood: Option<&V7TestSignedOrchard>,
+    is_coinbase: bool,
+) -> Result<
+    zcash_primitives::transaction::TransactionData<zcash_primitives::transaction::Authorized>,
+    String,
+> {
+    use rand_10::rngs::SysRng;
+    use rand_core_10::UnwrapErr;
+    use zcash_primitives::transaction::{
+        sighash::V7SignatureHashes, v7::ShieldedBundleType, Authorization, Authorized,
+        TransactionData,
+    };
+
+    use crate::{
+        transaction_ffi::{MapTransparent, TransparentAuth},
+        v7_ffi::{pq_coin, read_outputs},
+    };
+
+    /// Drops the coins that signing needed.
+    struct DropCoins;
+    impl transparent::bundle::MapAuth<TransparentAuth, transparent::bundle::Authorized> for DropCoins {
+        fn map_script_sig(&self, s: transparent::address::Script) -> transparent::address::Script {
+            s
+        }
+        fn map_authorization(&self, _: TransparentAuth) -> transparent::bundle::Authorized {
+            transparent::bundle::Authorized
+        }
+    }
+
+    let coin_specs: Vec<(&[u8], &[u8])> = [
+        signed_sapling.map(|s| (&s.legacy_spent[..], &s.pq_spent[..])),
+        signed_orchard.map(|o| (&o.legacy_spent[..], &o.pq_spent[..])),
+        signed_ironwood.map(|i| (&i.legacy_spent[..], &i.pq_spent[..])),
+    ]
+    .iter()
+    .flatten()
+    .copied()
+    .collect();
+    let (legacy_bytes, pq_bytes) = *coin_specs.first().ok_or("no signed shielded bundles")?;
+    if coin_specs
+        .iter()
+        .any(|&(l, p)| l != legacy_bytes || p != pq_bytes)
+    {
+        return Err("signed shielded bundles in one transaction must share spent coins".into());
+    }
+
+    let legacy_spent = read_outputs(legacy_bytes, "legacy_spent")?;
+    let legacy_inputs = transparent_bundle.as_ref().map_or(0, |b| b.vin.len());
+    if legacy_spent.len() != legacy_inputs {
+        return Err(format!(
+            "expected {} legacy coins, got {}",
+            legacy_inputs,
+            legacy_spent.len(),
+        ));
+    }
+    let pq_spent = read_outputs(pq_bytes, "pq_spent")?
+        .iter()
+        .map(|out| pq_coin(out).ok_or("pq_spent holds a coin that is not a PQ coin"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if pq_spent.len() != pq.inputs().len() {
+        return Err(format!(
+            "expected {} PQ coins, got {}",
+            pq.inputs().len(),
+            pq_spent.len(),
+        ));
+    }
+
+    let rng = UnwrapErr(SysRng);
+    let proven_sapling = signed_sapling
+        .map(|spec| build_proven_sapling(spec, is_coinbase))
+        .transpose()?;
+    let proven_orchard = signed_orchard
+        .map(|spec| build_proven_orchard(spec, orchard::ValuePool::Orchard, is_coinbase))
+        .transpose()?;
+    let proven_ironwood = signed_ironwood
+        .map(|spec| build_proven_orchard(spec, orchard::ValuePool::Ironwood, is_coinbase))
+        .transpose()?;
+
+    let transparent_mapped =
+        transparent_bundle.map(|b| b.map_authorization(MapTransparent::new(legacy_spent)));
+    let pq_mapped = Some(pq.map_script_sigs::<TransparentAuth>(|s| s));
+
+    fn extract_orchard_digests<A: Authorization>(
+        hashes: &V7SignatureHashes<'_, A>,
+        bundle_type: ShieldedBundleType,
+        pool: orchard::ValuePool,
+    ) -> Result<orchard::bundle::SignatureDigests, String> {
+        hashes
+            .shielded_sighashes(bundle_type)
+            .and_then(|s| s.into_orchard_digests(pool))
+            .map_err(|e| e.to_string())
+    }
+
+    match (proven_sapling, proven_orchard, proven_ironwood) {
+        (Some((sapling_unsigned, sapling_keys)), None, None) => {
+            struct SignableAuth;
+            impl Authorization for SignableAuth {
+                type TransparentAuth = TransparentAuth;
+                type SaplingAuth = sapling::builder::InProgress<
+                    sapling::builder::Proven,
+                    sapling::builder::Unsigned,
+                >;
+                type OrchardAuth = orchard::bundle::Authorized;
+            }
+            let unsigned_tx = TransactionData::<SignableAuth>::from_parts_v7_with_pq(
+                branch,
+                lock_time,
+                expiry_height,
+                transparent_mapped,
+                Some(sapling_unsigned),
+                random_orchard,
+                random_ironwood,
+                fields,
+                pq_mapped,
+            )
+            .map_err(|e| e.to_string())?;
+            let digests = V7SignatureHashes::new(&unsigned_tx, &pq_spent)
+                .and_then(|hashes| hashes.shielded_sighashes(ShieldedBundleType::Sapling))
+                .and_then(|sighashes| sighashes.into_sapling_digests())
+                .map_err(|e| e.to_string())?;
+            unsigned_tx.try_map_bundles::<Authorized, String>(
+                |t| Ok(t.map(|b| b.map_authorization(DropCoins))),
+                |s| {
+                    s.map(|b| {
+                        b.apply_signatures(rng, digests, &sapling_keys)
+                            .map_err(|e| e.to_string())
+                    })
+                    .transpose()
+                },
+                Ok,
+                |p| Ok(p.map(|p| p.map_script_sigs::<transparent::bundle::Authorized>(|s| s))),
+            )
+        }
+        (None, orchard_opt, ironwood_opt) => {
+            struct SignableAuth;
+            impl Authorization for SignableAuth {
+                type TransparentAuth = TransparentAuth;
+                type SaplingAuth = sapling::bundle::Authorized;
+                type OrchardAuth =
+                    orchard::builder::InProgress<orchard::Proof, orchard::builder::Unauthorized>;
+            }
+            let (orchard_bundle, orchard_keys) = match orchard_opt {
+                Some((b, k)) => (Some(b), k),
+                None => (None, vec![]),
+            };
+            let (ironwood_bundle, ironwood_keys) = match ironwood_opt {
+                Some((b, k)) => (Some(b), k),
+                None => (None, vec![]),
+            };
+            let has_orchard = orchard_bundle.is_some();
+            let has_ironwood = ironwood_bundle.is_some();
+            let unsigned_tx = TransactionData::<SignableAuth>::from_parts_v7_with_pq(
+                branch,
+                lock_time,
+                expiry_height,
+                transparent_mapped,
+                random_sapling,
+                orchard_bundle,
+                ironwood_bundle,
+                fields,
+                pq_mapped,
+            )
+            .map_err(|e| e.to_string())?;
+            let hashes =
+                V7SignatureHashes::new(&unsigned_tx, &pq_spent).map_err(|e| e.to_string())?;
+            let mut orchard_digests = if has_orchard {
+                Some(extract_orchard_digests(
+                    &hashes,
+                    ShieldedBundleType::Orchard,
+                    orchard::ValuePool::Orchard,
+                )?)
+            } else {
+                None
+            };
+            let mut ironwood_digests = if has_ironwood {
+                Some(extract_orchard_digests(
+                    &hashes,
+                    ShieldedBundleType::Ironwood,
+                    orchard::ValuePool::Ironwood,
+                )?)
+            } else {
+                None
+            };
+            unsigned_tx.try_map_bundles::<Authorized, String>(
+                |t| Ok(t.map(|b| b.map_authorization(DropCoins))),
+                Ok,
+                |o| {
+                    o.map(|b| match b.bundle_version().value_pool() {
+                        orchard::ValuePool::Orchard => b
+                            .apply_signatures(
+                                rng,
+                                orchard_digests
+                                    .take()
+                                    .ok_or("missing Orchard signature digests")?,
+                                &orchard_keys,
+                            )
+                            .map_err(|e| e.to_string()),
+                        orchard::ValuePool::Ironwood => b
+                            .apply_signatures(
+                                rng,
+                                ironwood_digests
+                                    .take()
+                                    .ok_or("missing Ironwood signature digests")?,
+                                &ironwood_keys,
+                            )
+                            .map_err(|e| e.to_string()),
+                    })
+                    .transpose()
+                },
+                |p| Ok(p.map(|p| p.map_script_sigs::<transparent::bundle::Authorized>(|s| s))),
+            )
+        }
+        (Some((sapling_unsigned, sapling_keys)), orchard_opt, ironwood_opt) => {
+            struct SignableAuth;
+            impl Authorization for SignableAuth {
+                type TransparentAuth = TransparentAuth;
+                type SaplingAuth = sapling::builder::InProgress<
+                    sapling::builder::Proven,
+                    sapling::builder::Unsigned,
+                >;
+                type OrchardAuth =
+                    orchard::builder::InProgress<orchard::Proof, orchard::builder::Unauthorized>;
+            }
+            let (orchard_bundle, orchard_keys) = match orchard_opt {
+                Some((b, k)) => (Some(b), k),
+                None => (None, vec![]),
+            };
+            let (ironwood_bundle, ironwood_keys) = match ironwood_opt {
+                Some((b, k)) => (Some(b), k),
+                None => (None, vec![]),
+            };
+            let has_orchard = orchard_bundle.is_some();
+            let has_ironwood = ironwood_bundle.is_some();
+            let unsigned_tx = TransactionData::<SignableAuth>::from_parts_v7_with_pq(
+                branch,
+                lock_time,
+                expiry_height,
+                transparent_mapped,
+                Some(sapling_unsigned),
+                orchard_bundle,
+                ironwood_bundle,
+                fields,
+                pq_mapped,
+            )
+            .map_err(|e| e.to_string())?;
+            let hashes =
+                V7SignatureHashes::new(&unsigned_tx, &pq_spent).map_err(|e| e.to_string())?;
+            let sapling_digests = hashes
+                .shielded_sighashes(ShieldedBundleType::Sapling)
+                .and_then(|s| s.into_sapling_digests())
+                .map_err(|e| e.to_string())?;
+            let mut orchard_digests = if has_orchard {
+                Some(extract_orchard_digests(
+                    &hashes,
+                    ShieldedBundleType::Orchard,
+                    orchard::ValuePool::Orchard,
+                )?)
+            } else {
+                None
+            };
+            let mut ironwood_digests = if has_ironwood {
+                Some(extract_orchard_digests(
+                    &hashes,
+                    ShieldedBundleType::Ironwood,
+                    orchard::ValuePool::Ironwood,
+                )?)
+            } else {
+                None
+            };
+            unsigned_tx.try_map_bundles::<Authorized, String>(
+                |t| Ok(t.map(|b| b.map_authorization(DropCoins))),
+                |s| {
+                    s.map(|b| {
+                        b.apply_signatures(rng, sapling_digests, &sapling_keys)
+                            .map_err(|e| e.to_string())
+                    })
+                    .transpose()
+                },
+                |o| {
+                    o.map(|b| match b.bundle_version().value_pool() {
+                        orchard::ValuePool::Orchard => b
+                            .apply_signatures(
+                                rng,
+                                orchard_digests
+                                    .take()
+                                    .ok_or("missing Orchard signature digests")?,
+                                &orchard_keys,
+                            )
+                            .map_err(|e| e.to_string()),
+                        orchard::ValuePool::Ironwood => b
+                            .apply_signatures(
+                                rng,
+                                ironwood_digests
+                                    .take()
+                                    .ok_or("missing Ironwood signature digests")?,
+                                &ironwood_keys,
+                            )
+                            .map_err(|e| e.to_string()),
+                    })
+                    .transpose()
+                },
+                |p| Ok(p.map(|p| p.map_script_sigs::<transparent::bundle::Authorized>(|s| s))),
+            )
+        }
     }
 }
 
@@ -812,6 +1484,27 @@ pub(crate) fn test_only_v7_mutate(tx: &[u8], from: &[u8], to: &[u8]) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::{test_only_v7_builder, test_only_v7_mutate};
+
+    #[test]
+    fn signed_builder_rejects_mismatched_legacy_spent_without_transparent_bundle() {
+        use transparent::{address::Script, bundle::TxOut};
+        use zcash_encoding::Vector;
+        use zcash_protocol::value::Zatoshis;
+
+        let coin = TxOut::new(
+            Zatoshis::from_u64(1000).unwrap(),
+            Script::read(&[1u8, 0x51][..]).unwrap(),
+        );
+        let mut non_empty_legacy = vec![];
+        Vector::write(&mut non_empty_legacy, &[coin], |w, o| o.write(w)).unwrap();
+        let mut empty = vec![];
+        Vector::write(&mut empty, &[] as &[TxOut], |w, o| o.write(w)).unwrap();
+
+        let mut builder = test_only_v7_builder();
+        builder.set_signed_sapling_outputs(2, 500, &non_empty_legacy, &empty);
+        let err = builder.build().unwrap_err();
+        assert!(err.contains("expected 0 legacy coins, got 1"), "{}", err);
+    }
 
     #[test]
     fn v7_mutate_handles_empty_missing_single_and_duplicate_patterns() {

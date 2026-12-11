@@ -120,6 +120,13 @@ pub(crate) struct MapTransparent {
 }
 
 impl MapTransparent {
+    /// Gives each legacy transparent input the output in `all_prev_outputs` at its index.
+    pub(crate) fn new(all_prev_outputs: Vec<transparent::bundle::TxOut>) -> Self {
+        MapTransparent {
+            auth: TransparentAuth { all_prev_outputs },
+        }
+    }
+
     pub(crate) fn parse(all_prev_outputs: &[u8], tx: &Transaction) -> Result<Self, String> {
         let mut cursor = Cursor::new(all_prev_outputs);
         match Vector::read(&mut cursor, transparent::bundle::TxOut::read) {
@@ -192,7 +199,7 @@ pub struct PrecomputedTxParts {
 
 /// Precomputes the `TxDigest` struct for the given transaction.
 ///
-/// Writes `nullptr` to `*pre_tx_ret` if the transaction is invalid, uses a v1-v4
+/// Writes `nullptr` to `*pre_tx_ret` if the transaction is invalid, uses a v1-v4 or v7
 /// transaction format, or panics.
 ///
 /// Returns a `ZcashTxPrecomputedStatus` (`rust/transaction.h`): OK, invalid, or a caught
@@ -263,11 +270,7 @@ fn transaction_precomputed_init(
     };
 
     match tx.version() {
-        TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 => {
-            // We don't support these legacy transaction formats in this API.
-            None
-        }
-        _ => {
+        TxVersion::V5 | TxVersion::V6 => {
             let all_prev_outputs =
                 unsafe { slice::from_raw_parts(all_prev_outputs, all_prev_outputs_len) };
 
@@ -286,6 +289,10 @@ fn transaction_precomputed_init(
                 tx,
                 txid_parts,
             })))
+        }
+        TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 | TxVersion::V7 => {
+            // This ZIP 244 API supports only v5 and v6 transactions; v7 uses `v7::precompute`.
+            None
         }
     }
 }
@@ -341,11 +348,8 @@ fn transaction_zip244_signature_digest(
         error!("Invalid precomputed transaction");
         return false;
     };
-    if matches!(
-        precomputed_tx.tx.version(),
-        TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4,
-    ) {
-        error!("Cannot calculate ZIP 244 digest for pre-v5 transaction");
+    if !matches!(precomputed_tx.tx.version(), TxVersion::V5 | TxVersion::V6) {
+        error!("Cannot calculate ZIP 244 digest for non-v5/v6 transaction");
         return false;
     }
 
@@ -421,5 +425,38 @@ fn transaction_zip244_signature_digest(
     } else {
         error!("Invalid sighash_ret pointer");
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_harness_ffi::test_only_v7_builder;
+
+    #[test]
+    fn zip244_precomputed_init_rejects_v7() {
+        let mut builder = test_only_v7_builder();
+        builder.add_legacy_input([1; 32], 0, &[0x51], u32::MAX, 1000);
+        builder.add_legacy_output(500, &[0x51]);
+        builder.set_fee(500);
+        let tx_bytes = builder.build().unwrap();
+
+        let prev_out = transparent::bundle::TxOut::new(
+            Zatoshis::from_u64(1000).unwrap(),
+            Script::read(&[1u8, 0x51][..]).unwrap(),
+        );
+        let mut encoded_prev = vec![];
+        Vector::write(&mut encoded_prev, &[prev_out], |w, o| o.write(w)).unwrap();
+
+        let mut pre_tx: *mut PrecomputedTxParts = ptr::null_mut();
+        let status = zcash_transaction_precomputed_init(
+            tx_bytes.as_ptr(),
+            tx_bytes.len(),
+            encoded_prev.as_ptr(),
+            encoded_prev.len(),
+            &mut pre_tx,
+        );
+        assert_eq!(status, 1);
+        assert!(pre_tx.is_null());
     }
 }

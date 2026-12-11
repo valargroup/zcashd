@@ -121,6 +121,21 @@ public:
         return batch.check_bundle(inner->box_clone(), sighash.GetRawBytes());
     }
 
+    /// Checks this bundle of a v7 transaction against the Sapling-specific consensus
+    /// rules, and queues its authorization for validation. Each signature is checked
+    /// against its own ZIP 248 digest, which `precomputed` holds.
+    ///
+    /// Returns `false` if the bundle doesn't satisfy the checked consensus rules, as
+    /// `QueueAuthValidation` does. Throws `rust::Error` if `precomputed` lacks the digests
+    /// of a present bundle; that is a local failure, not an invalid bundle.
+    ///
+    /// `precomputed` must be for the transaction this bundle is within.
+    bool QueueAuthValidationV7(
+        sapling::BatchValidator& batch, const v7::Precomputed& precomputed) const
+    {
+        return batch.check_bundle_digests(inner->box_clone(), precomputed);
+    }
+
     const size_t GetSpendsCount() const {
         return inner->num_spends();
     }

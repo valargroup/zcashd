@@ -573,8 +573,9 @@ TEST(NU8Codec, RecursiveDynamicUsageAccountsForV7Data) {
     EXPECT_GE(RecursiveDynamicUsage(largeMtx) - RecursiveDynamicUsage(smallMtx), 16384u - 32u);
 }
 
-// Until digests-1 lands, SignatureHash refuses v7 transactions, and every caller treats
-// that as a failed signature. It never returns a digest of another transaction version.
+// SignatureHash refuses v7 transactions, and every caller treats that as a failed
+// signature. It never returns a digest of another transaction version. Each v7 signature
+// signs its own ZIP 248 digest instead (test_nu8_digests.cpp).
 TEST(NU8Codec, SignatureHashRefusesV7) {
     const CTransaction tx = Parse<CTransaction>(Build(LegacyBuilder()));
     const PrecomputedTransactionData txdata(tx, {CTxOut(100000, P2shOpTrue())});
