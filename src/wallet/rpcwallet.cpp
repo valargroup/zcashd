@@ -5321,40 +5321,6 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "No recipients");
     }
 
-    const bool ironwoodSweep =
-        IsIronwoodSweepPayment(*pwalletMain, recipients) &&
-        chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU6_3);
-    const bool nu8Active =
-        chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU8);
-    bool hasTransparentRecipient = false;
-    for (const auto& recipient : recipients) {
-        hasTransparentRecipient = hasTransparentRecipient || examine(recipient.GetAddress(), match {
-            [](const CKeyID &) { return true; },
-            [](const CScriptID &) { return true; },
-            [&](const UnifiedAddress &ua) {
-                auto preferredRecipient =
-                    ua.GetPreferredRecipientAddress(chainparams.GetConsensus(), nextBlockHeight);
-                // From NU8 the wallet pays a Bonsai PQ receiver unless Ironwood actually
-                // handles an Orchard receiver first. A PQ receiver is transparent (ZIP 316),
-                // so a send to one never selects coinbase coins.
-                auto pq = ua.GetPqReceiver();
-                if (pq.has_value() && pq->scheme == PQ_SCHEME_BONSAI && nu8Active
-                    && !(ironwoodSweep
-                         && preferredRecipient.has_value()
-                         && std::holds_alternative<libzcash::OrchardRawAddress>(preferredRecipient.value()))) {
-                    return true;
-                }
-                return preferredRecipient.has_value()
-                        && examine(preferredRecipient.value(), match {
-                            [](const CKeyID &) { return true; },
-                            [](const CScriptID &) { return true; },
-                            [](const auto &) { return false; }
-                        });
-            },
-            [](const auto &) { return false; }
-        });
-    }
-
     // Check that the from address is valid.
     // Unified address (UA) allowed here (#5185)
     auto fromaddress = params[0].get_str();
@@ -5368,6 +5334,46 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
                     RPC_INVALID_ADDRESS_OR_KEY,
                     "Invalid from address: should be a taddr, zaddr, UA, or the string 'ANY_TADDR'.");
         }
+    }
+
+    const bool ironwoodSweep =
+        IsIronwoodSweepPayment(*pwalletMain, recipients) &&
+        chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU6_3);
+    const bool nu8Active =
+        chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU8);
+    // A PQ Unified Address holds only PQ coins (its Orchard receiver, if paired, is not
+    // spent without Ironwood enabled), so from NU8 PaysIronwoodFromPq pays any recipient's
+    // Orchard receiver into Ironwood (iw6-2).
+    const bool pqSender = nu8Active && sender.has_value()
+        && std::holds_alternative<UnifiedAddress>(*sender)
+        && std::get<UnifiedAddress>(*sender).GetPqReceiver().has_value();
+    bool hasTransparentRecipient = false;
+    for (const auto& recipient : recipients) {
+        hasTransparentRecipient = hasTransparentRecipient || examine(recipient.GetAddress(), match {
+            [](const CKeyID &) { return true; },
+            [](const CScriptID &) { return true; },
+            [&](const UnifiedAddress &ua) {
+                auto preferredRecipient =
+                    ua.GetPreferredRecipientAddress(chainparams.GetConsensus(), nextBlockHeight);
+                // From NU8 the wallet pays a Bonsai PQ receiver unless Ironwood actually
+                // handles an Orchard receiver first. A PQ receiver is transparent (ZIP 316),
+                // so a send to one never selects coinbase coins.
+                auto pq = ua.GetPqReceiver();
+                if (pq.has_value() && pq->scheme == PQ_SCHEME_BONSAI && nu8Active
+                    && !((ironwoodSweep || pqSender)
+                         && preferredRecipient.has_value()
+                         && std::holds_alternative<libzcash::OrchardRawAddress>(preferredRecipient.value()))) {
+                    return true;
+                }
+                return preferredRecipient.has_value()
+                        && examine(preferredRecipient.value(), match {
+                            [](const CKeyID &) { return true; },
+                            [](const CScriptID &) { return true; },
+                            [](const auto &) { return false; }
+                        });
+            },
+            [](const auto &) { return false; }
+        });
     }
 
     auto strategy =
@@ -5466,7 +5472,6 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
     // From NU8 a payout may also pay PQ receivers, through the v7 builder (case-185).
     std::optional<TransactionStrategy> ironwoodPayoutStrategy;
     const auto* ua = sender ? std::get_if<UnifiedAddress>(&*sender) : nullptr;
-    const bool nu8Active = chainparams.GetConsensus().NetworkUpgradeActive(nextBlockHeight, Consensus::UPGRADE_NU8);
     if (ua && ua->GetReceiversAsParsed().size() == 1 && ua->GetOrchardReceiver() &&
         std::all_of(recipientAddrs.begin(), recipientAddrs.end(), [&](const PaymentAddress& addr) {
             if (std::holds_alternative<CKeyID>(addr) || std::holds_alternative<CScriptID>(addr)) {
