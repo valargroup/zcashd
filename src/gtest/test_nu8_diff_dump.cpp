@@ -10,11 +10,15 @@
 #include "miner.h"
 #include "pow.h"
 #include "primitives/transaction.h"
+#include "rust/bridge.h"
 #include "script/standard.h"
+#include "streams.h"
 #include "tinyformat.h"
 #include "util/match.h"
+#include "version.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
@@ -39,13 +43,9 @@
 
 namespace {
 
-// ---- Interfaces that later NU8 lanes provide. Each returns "unsupported" until then, and
-// the dump reports what it cannot compute, so the comparison counts it as a difference.
+// ---- NU8 lane interfaces wired into the dump.
 
-/**
- * NU8's upgrade index (lane declare-1). Without it the Regtest scenarios run with no NU8
- * height, and the configured Testnet scenarios are SCENARIO errors.
- */
+/** NU8's upgrade index. */
 std::optional<Consensus::UpgradeIndex> Nu8Upgrade()
 {
     return Consensus::UPGRADE_NU8;
@@ -57,7 +57,7 @@ std::unique_ptr<CChainParams> TestnetWithNU8(int nu8)
     return CreateTestnetParamsWithNU8ForTesting(nu8);
 }
 
-/** The ZIP 248 `lockboxId` of a lockbox recipient: 0 for the deferred pool, 1 for FDLDF (pools-1). */
+/** The ZIP 248 `lockboxId` of a lockbox recipient: 0 for the deferred pool, 1 for FDLDF. */
 uint32_t LockboxIdOf(const Consensus::Lockbox& lockbox)
 {
     return lockbox.Id();
@@ -65,12 +65,12 @@ uint32_t LockboxIdOf(const Consensus::Lockbox& lockbox)
 
 /**
  * The value pool delta that a v7 coinbase at `height` must state with aggregate fees
- * `fees` and a zero parent NSM balance (lane coinbase-1), or nullopt.
+ * `fees` and a zero parent NSM balance.
  */
 std::optional<CAmount> V7CoinbaseDelta(const Consensus::Params& p, int height, CAmount fees)
 {
     // A zero parent NSM balance gives no ZIP 237 reissuance bonus.
-    const CAmount bonus = p.IsNSMReissuanceActive(height) ? p.AdditionalBlockSubsidy(height, 0) : 0;
+    const CAmount bonus = p.AdditionalBlockSubsidy(height, 0);
     return GetV7CoinbaseIssuance(p, height, p.GetBlockSubsidy(height) + bonus, fees).CoinbaseDelta();
 }
 
@@ -489,8 +489,26 @@ public:
                 Emit("tx_version_allowed", key + "-coinbase", h,
                      "MISSING:zcashd checks coinbase versions in ContextualCheckTransaction together with funding stream outputs");
             }
-            for (const char* key : {"v7", "v7-coinbase"}) {
-                Emit("tx_version_allowed", key, h, "MISSING:zcashd-compat has no v7 transaction (lane codec-1)");
+            {
+                auto builder = v7_test::new_builder();
+                builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
+                std::array<uint8_t, 32> prevHash{};
+                prevHash[0] = 1;
+                const std::array<uint8_t, 1> opTrue{0x51};
+                builder->add_legacy_input(prevHash, 0, {opTrue.data(), opTrue.size()}, 0xffffffffU, 1000);
+                builder->add_legacy_output(1000, {opTrue.data(), opTrue.size()});
+                const auto bytes = builder->build();
+                CDataStream ss(
+                    reinterpret_cast<const char*>(bytes.data()),
+                    reinterpret_cast<const char*>(bytes.data() + bytes.size()),
+                    SER_NETWORK, PROTOCOL_VERSION);
+                CMutableTransaction v7mtx;
+                ss >> v7mtx;
+                CValidationState state;
+                const bool ok = ContextualCheckTransaction(CTransaction(v7mtx), state, chainparams, h, true);
+                Emit("tx_version_allowed", "v7", h, ok ? "true" : "false");
+                Emit("tx_version_allowed", "v7-coinbase", h,
+                     "MISSING:zcashd checks coinbase versions in ContextualCheckTransaction together with funding stream outputs");
             }
         }
     }

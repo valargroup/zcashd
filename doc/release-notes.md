@@ -101,7 +101,7 @@ Wallet changes from NU8:
   addresses by default.
 - `z_shieldcoinbase` and other sends to a Sapling-only address fail, because
   ZIP 219 forbids new Sapling deposits. Pools that shield coinbase to Sapling
-  must switch to Orchard or Ironwood.
+  must switch to Ironwood (using a Unified Address with an Orchard receiver).
 
 RPC changes from NU8:
 
