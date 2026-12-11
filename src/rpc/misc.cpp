@@ -347,6 +347,7 @@ UniValue z_validateaddress(const UniValue& params, bool fHelp)
             for (const auto& receiver : *ua) {
                 if (std::holds_alternative<libzcash::UnknownReceiver>(receiver)) {
                     isValid = false;
+                    break;
                 }
             }
         }

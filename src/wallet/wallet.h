@@ -2048,12 +2048,14 @@ public:
     CAmount GetPqDebit(const CTransaction& tx) const;
 
     //! The wallet's unspent, mature PQ coins with depth in [minDepth, maxDepth], of
-    //! `account` if one is given. Locked coins are included; zero-valued coins are not.
+    //! `account` if one is given. Locked coins are included when `includeLocked` is
+    //! true; zero-valued coins are not.
     std::vector<PqCoin> GetUnspentPqCoins(
         const std::optional<int>& asOfHeight,
         int minDepth,
         int maxDepth,
-        std::optional<libzcash::AccountId> account = std::nullopt) const;
+        std::optional<libzcash::AccountId> account = std::nullopt,
+        bool includeLocked = true) const;
 
     //! ZIP 333 "Window" (nu8-229, wd-5): derives and watches every external key below the
     //! watch window end of each PQ account, at settlement depth

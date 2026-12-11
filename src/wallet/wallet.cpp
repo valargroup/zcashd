@@ -1207,7 +1207,8 @@ std::vector<PqCoin> CWallet::GetUnspentPqCoins(
     const std::optional<int>& asOfHeight,
     int minDepth,
     int maxDepth,
-    std::optional<libzcash::AccountId> account) const
+    std::optional<libzcash::AccountId> account,
+    bool includeLocked) const
 {
     AssertLockHeld(cs_main);
     AssertLockHeld(cs_wallet);
@@ -1229,6 +1230,7 @@ std::vector<PqCoin> CWallet::GetUnspentPqCoins(
         // A PQ coinbase coin matures at 100 confirmations (iw3-3).
         if (wtx.IsCoinBase() && depth < COINBASE_MATURITY) continue;
         if (IsSpent(outpoint.hash, outpoint.n, asOfHeight)) continue;
+        if (!includeLocked && IsLockedCoin(outpoint.hash, outpoint.n)) continue;
         auto pqOutputs = wtx.GetPqOutputs();
         if (outpoint.n < wtx.vout.size() || outpoint.n - wtx.vout.size() >= pqOutputs.size()) continue;
         const CTxOut& out = pqOutputs[outpoint.n - wtx.vout.size()];
@@ -6135,8 +6137,13 @@ CAmount CWalletTx::GetDebit(const isminefilter& filter) const
 CAmount CWalletTx::GetCredit(const std::optional<int>& asOfHeight, const isminefilter& filter) const
 {
     // Must wait until coinbase is safely deep enough in the chain before valuing it
-    if (IsCoinBase() && GetBlocksToMaturity(asOfHeight) > 0)
+    if (IsCoinBase() && GetBlocksToMaturity(asOfHeight) > 0) {
+        // A PQ coinbase coin matures at 100 confirmations (iw3-3); legacy coinbase
+        // outputs wait for 101 confirmations (GetBlocksToMaturity == 0).
+        if ((filter & ISMINE_SPENDABLE) && GetDepthInMainChain(asOfHeight) >= COINBASE_MATURITY)
+            return pwallet->GetPqCredit(*this);
         return 0;
+    }
 
     int64_t credit = 0;
     if (filter & ISMINE_SPENDABLE)
