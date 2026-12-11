@@ -3381,6 +3381,9 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
         j = libzcash::diversifier_index_t(parsed_diversifier_index);
     }
 
+    EnsureWalletIsUnlocked();
+    EnsureWalletIsBackedUp(Params());
+
     // The default changes at NU8, so an address made earlier at this index keeps the
     // receiver types it was made with.
     if (defaultReceiverTypes && j.has_value()) {
@@ -3395,9 +3398,6 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
             }
         }
     }
-
-    EnsureWalletIsUnlocked();
-    EnsureWalletIsBackedUp(Params());
 
     auto res = pwalletMain->GenerateUnifiedAddress(account, receiverTypes, j);
 
