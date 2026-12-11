@@ -715,6 +715,10 @@ TEST(WalletPqSpend, Case198SignerBudgetAndLockedWallet)
         auto res = s.wallet.GenerateUnifiedAddress(
             s.account, {ReceiverType::P2PKH, ReceiverType::Orchard}, diversifier_index_t(1));
         accountTaddr = std::get<AddressAndIndex>(res).first.GetP2PKHReceiver().value();
+        // Pre-derive the account's internal transparent change key while unlocked so
+        // PrepareTransaction succeeds after locking and BuildV7 exercises the locked check.
+        ASSERT_TRUE(s.wallet.GenerateChangeAddressForAccount(
+            s.account, {OutputPool::Transparent}).has_value());
     }
     s.MineAndSync(Fund({}, {{500000, GetScriptForDestination(accountTaddr)}}));
     {

@@ -510,7 +510,7 @@ BOOST_AUTO_TEST_CASE(locked_restart_recovers_missed_pq_payment)
         BOOST_REQUIRE(wallet->EncryptWallet(passphrase));
         BOOST_REQUIRE(wallet->IsLocked());
 
-        const auto pay0 = V7(FundCoin(0), {}, {{70000, c0}});
+        const auto pay0 = V7(FundCoin(0), {{70000, c0}});
         Mine({pay0});
         paidHeight = chainActive.Height();
         coin0 = COutPoint(CTransaction(pay0).GetHash(), 1);
@@ -523,7 +523,7 @@ BOOST_AUTO_TEST_CASE(locked_restart_recovers_missed_pq_payment)
             wallet->UpdatePqWatchWindow();
             BOOST_CHECK(!wallet->mapPqPendingWatch.empty());
         }
-        const auto pay1 = V7(FundCoin(1), {}, {{30000, c1}});
+        const auto pay1 = V7(FundCoin(1), {{30000, c1}});
         Mine({pay1});
         coin1 = COutPoint(CTransaction(pay1).GetHash(), 1);
     }
@@ -600,14 +600,14 @@ BOOST_AUTO_TEST_CASE(reload_persists_pq_coins_and_spends)
             wallet->nTimeFirstKey = 1;
         }
         const uint256 c0 = IssuePq(*wallet, 0);
-        const auto pay0 = V7(FundCoin(0), {}, {{70000, c0}});
-        const auto pay1 = V7(FundCoin(1), {}, {{30000, c0}});
+        const auto pay0 = V7(FundCoin(0), {{70000, c0}});
+        const auto pay1 = V7(FundCoin(1), {{30000, c0}});
         Mine({pay0, pay1});
         coin0 = COutPoint(CTransaction(pay0).GetHash(), 1);
         coin1 = COutPoint(CTransaction(pay1).GetHash(), 1);
         Scan(*wallet, chainActive.Height());
 
-        const auto spend0 = V7(std::nullopt, {{coin0, 70000, 0}}, {{70000, ForeignCommitment(9)}}, wallet.get());
+        const auto spend0 = SignedPqSpend(*wallet, {coin0, 70000}, 0, 0, c0, ForeignCommitment(9));
         spendHash = CTransaction(spend0).GetHash();
         Mine({spend0});
         Scan(*wallet, chainActive.Height());
@@ -667,7 +667,7 @@ BOOST_AUTO_TEST_CASE(chain_tip_advances_watch_window)
 
     // Pay index 0: syncing the block resets nPqNextWatchHeight, and ChainTip computes the
     // exact settlement height paidHeight + 99.
-    const auto pay0 = V7(FundCoin(0), {}, {{70000, c0}});
+    const auto pay0 = V7(FundCoin(0), {{70000, c0}});
     Mine({pay0});
     const int paidHeight = chainActive.Height();
     CBlock paidBlock;
