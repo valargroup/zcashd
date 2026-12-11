@@ -268,4 +268,9 @@ MapCheckpoints UpdateRegtestCheckpointsForTesting(const MapCheckpoints& checkpoi
  */
 bool UpdateRegtestRequireStandardForTesting(bool requireStandard);
 
+/**
+ * For tests only: enables or disables regtest ZIP 209 turnstile and supply consistency checks.
+ */
+void UpdateRegtestZIP209EnabledForTesting(bool enabled);
+
 #endif // BITCOIN_CHAINPARAMS_H

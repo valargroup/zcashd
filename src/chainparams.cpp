@@ -1116,8 +1116,8 @@ public:
         fRequireStandard = requireStandard;
     }
 
-    void SetRegTestZIP209Enabled() {
-        fZIP209Enabled = true;
+    void SetRegTestZIP209Enabled(bool enabled = true) {
+        fZIP209Enabled = enabled;
     }
 
     void SetRegTestAcceptUnvalidatedPow() {
@@ -1309,4 +1309,9 @@ bool UpdateRegtestRequireStandardForTesting(bool requireStandard)
     const bool previous = regTestParams.RequireStandard();
     regTestParams.UpdateRequireStandard(requireStandard);
     return previous;
+}
+
+void UpdateRegtestZIP209EnabledForTesting(bool enabled)
+{
+    regTestParams.SetRegTestZIP209Enabled(enabled);
 }

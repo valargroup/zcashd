@@ -63,12 +63,16 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const CChainParam
     bool nu6point3Active = chainparams.GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU6_3);
     bool nu8Active = chainparams.GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_NU8);
 
-    if (nu6point3Active) {
-        // NU6.3 standard rules apply: v6 (ZIP 248) transactions are valid from NU6.3, and
-        // v7 (ZIP 248) transactions from NU8.
-        const int32_t maxVersion = nu8Active ?
-            CTransaction::NU8_MAX_CURRENT_VERSION : CTransaction::NU6_3_MAX_CURRENT_VERSION;
-        if (tx.nVersion > maxVersion || tx.nVersion < CTransaction::NU6_3_MIN_CURRENT_VERSION) {
+    if (nu8Active) {
+        // NU8 standard rules apply: v5, v6, and v7 (ZIP 248) transactions are valid from NU8
+        // (v4 was deprecated in NU7 per ZIP 2003).
+        if (tx.nVersion > CTransaction::NU8_MAX_CURRENT_VERSION || tx.nVersion < CTransaction::NU8_MIN_CURRENT_VERSION) {
+            reason = "nu8-version";
+            return false;
+        }
+    } else if (nu6point3Active) {
+        // NU6.3 standard rules apply: v6 transactions are valid from NU6.3.
+        if (tx.nVersion > CTransaction::NU6_3_MAX_CURRENT_VERSION || tx.nVersion < CTransaction::NU6_3_MIN_CURRENT_VERSION) {
             reason = "nu6.3-version";
             return false;
         }

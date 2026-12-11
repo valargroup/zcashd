@@ -77,11 +77,19 @@ impl UnifiedAddressHelper {
             return false;
         }
 
-        // The C++ `UnifiedAddress` has no revision, so it re-encodes every address as
-        // Revision 0. Refuse Revision 2 addresses until the wallet supports them, as
-        // zcashd did before Common decoded them.
+        // The C++ `UnifiedAddress` has no revision and holds no metadata items, so it
+        // re-encodes every address as Revision 0 without metadata. Refuse non-R0
+        // revisions and metadata items until the wallet supports them, as zcashd did
+        // before Common decoded them.
         if self.ua.revision() != Revision::R0 {
-            tracing::error!("Revision 2 Unified Addresses are not supported");
+            tracing::error!(
+                "Revision {} Unified Addresses are not supported",
+                self.ua.revision()
+            );
+            return false;
+        }
+        if !self.ua.metadata_items().is_empty() {
+            tracing::error!("Unified Address metadata items are not supported");
             return false;
         }
 
@@ -244,5 +252,7 @@ pub extern "C" fn zcash_address_serialize_unified(
 
 #[no_mangle]
 pub extern "C" fn zcash_address_string_free(encoded: *mut c_char) {
-    let _ = unsafe { CString::from_raw(encoded) };
+    if !encoded.is_null() {
+        let _ = unsafe { CString::from_raw(encoded) };
+    }
 }

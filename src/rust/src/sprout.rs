@@ -4,7 +4,7 @@ use std::io::BufReader;
 use bellman::groth16::Parameters;
 use zcash_proofs::sprout;
 
-use crate::{GROTH_PROOF_SIZE, SPROUT_GROTH16_PARAMS_PATH, SPROUT_GROTH16_VK};
+use crate::{ffi_guard::guard, GROTH_PROOF_SIZE, SPROUT_GROTH16_PARAMS_PATH, SPROUT_GROTH16_VK};
 
 #[allow(clippy::too_many_arguments)]
 #[cxx::bridge]
@@ -47,7 +47,7 @@ mod ffi {
             cm2: &[u8; 32],
             vpub_old: u64,
             vpub_new: u64,
-        ) -> bool;
+        ) -> Result<bool>;
     }
 }
 
@@ -159,21 +159,23 @@ fn verify(
     cm2: &[u8; 32],
     vpub_old: u64,
     vpub_new: u64,
-) -> bool {
-    sprout::verify_proof(
-        proof,
-        rt,
-        h_sig,
-        mac1,
-        mac2,
-        nf1,
-        nf2,
-        cm1,
-        cm2,
-        vpub_old,
-        vpub_new,
-        SPROUT_GROTH16_VK
-            .get()
-            .expect("Parameters not loaded: SPROUT_GROTH16_VK should have been initialized"),
-    )
+) -> Result<bool, String> {
+    guard("sprout::verify", || {
+        sprout::verify_proof(
+            proof,
+            rt,
+            h_sig,
+            mac1,
+            mac2,
+            nf1,
+            nf2,
+            cm1,
+            cm2,
+            vpub_old,
+            vpub_new,
+            SPROUT_GROTH16_VK
+                .get()
+                .expect("Parameters not loaded: SPROUT_GROTH16_VK should have been initialized"),
+        )
+    })
 }

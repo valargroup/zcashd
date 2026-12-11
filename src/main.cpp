@@ -982,12 +982,23 @@ unsigned int GetP2SHSigOpCount(const CTransaction& tx, const CCoinsViewCache& in
 
 unsigned int GetPqSigOpCount(const CTransaction& tx, const CCoinsViewCache& inputs)
 {
-    if (!tx.IsV7()) {
+    if (!tx.IsV7() || tx.IsCoinBase()) {
+        return 0;
+    }
+    const std::vector<COutPoint> pqPrevouts = tx.GetPqPrevouts();
+    if (pqPrevouts.empty()) {
         return 0;
     }
     std::vector<CTxOut> pqPrevOutputs;
-    for (const COutPoint& pqPrevout : tx.GetPqPrevouts()) {
-        pqPrevOutputs.push_back(inputs.GetOutputFor(pqPrevout));
+    pqPrevOutputs.reserve(pqPrevouts.size());
+    for (const COutPoint& pqPrevout : pqPrevouts) {
+        const CTxOut& coin = inputs.GetOutputFor(pqPrevout);
+        const CCoins* coins = inputs.AccessCoins(pqPrevout.hash);
+        // The kind of a coin comes from its index, never from its script bytes (`coins.h`).
+        // Substitute a non-PQ placeholder for a legacy coin whose script happens to be
+        // 34 bytes `[0x00, 0x01, ...]` so it is not counted as PQ before `CheckTxInputs`
+        // rejects the kind mismatch.
+        pqPrevOutputs.push_back(coins && coins->IsPqCoin(pqPrevout.n) ? coin : CTxOut(0, CScript()));
     }
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
     ss << pqPrevOutputs;
@@ -1219,6 +1230,9 @@ static bool ContextualCheckTransactionWithSubsidy(
                     std::tie(notePt, zaddr) = SaplingNotePlaintext::from_rust(std::move(decrypted));
                     value = notePt.value();
                 } catch (const rust::Error &e) {
+                    if (IsRustPanic(e)) {
+                        throw;
+                    }
                     return state.DoS(
                         DOS_LEVEL_BLOCK,
                         error("ContextualCheckTransaction(): failed to recover plaintext of coinbase output description"),
@@ -2048,6 +2062,18 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         if (!MoneyRange(nValueOut))
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-txouttotal-toolarge");
     }
+    if (tx.IsV7()) {
+        for (const auto& out : tx.GetV7().GetShape().pq_outputs)
+        {
+            if (out.value < 0)
+                return state.DoS(100, false, REJECT_INVALID, "bad-txns-vout-negative");
+            if (out.value > MAX_MONEY)
+                return state.DoS(100, false, REJECT_INVALID, "bad-txns-vout-toolarge");
+            nValueOut += out.value;
+            if (!MoneyRange(nValueOut))
+                return state.DoS(100, false, REJECT_INVALID, "bad-txns-txouttotal-toolarge");
+        }
+    }
 
     // Check for non-zero valueBalanceSapling when there are no Sapling inputs or outputs
     if (tx.GetSaplingSpendsCount() == 0 && tx.GetSaplingOutputsCount() == 0 && tx.GetValueBalanceSapling() != 0)
@@ -2364,6 +2390,9 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         for (const CTxIn& txin : tx.vin)
             if (txin.prevout.IsNull())
                 return state.DoS(10, false, REJECT_INVALID, "bad-txns-prevout-null");
+        for (const COutPoint& prevout : tx.GetPqPrevouts())
+            if (prevout.IsNull())
+                return state.DoS(10, false, REJECT_INVALID, "bad-txns-prevout-null");
     }
 
     return true;
@@ -2584,7 +2613,7 @@ static bool AcceptToMemoryPoolUnguarded(
         // Keep track of transactions that spend a coinbase, with a legacy or a PQ
         // input, which we re-scan during reorgs to ensure COINBASE_MATURITY is still met.
         bool fSpendsCoinbase = false;
-        for (const COutPoint &prevout : tx.GetAllPrevouts()) {
+        for (const COutPoint &prevout : prevouts) {
             const CCoins *coins = view.AccessCoins(prevout.hash);
             if (coins->IsCoinBase()) {
                 fSpendsCoinbase = true;
@@ -2930,18 +2959,17 @@ bool ReadBlockFromDisk(CBlock& block, const CDiskBlockPos& pos, const Consensus:
     if (filein.IsNull())
         return error("ReadBlockFromDisk: OpenBlockFile failed for %s", pos.ToString());
 
-    // Read block
+    // Read block and check header
     try {
         filein >> block;
+
+        if (!(CheckEquihashSolution(&block, consensusParams) &&
+              CheckProofOfWork(block.GetHash(), block.nBits, consensusParams)))
+            return error("ReadBlockFromDisk: Errors in block header at %s", pos.ToString());
     }
     catch (const std::exception& e) {
         return error("%s: Deserialize or I/O error - %s at %s", __func__, e.what(), pos.ToString());
     }
-
-    // Check the header
-    if (!(CheckEquihashSolution(&block, consensusParams) &&
-          CheckProofOfWork(block.GetHash(), block.nBits, consensusParams)))
-        return error("ReadBlockFromDisk: Errors in block header at %s", pos.ToString());
 
     return true;
 }
@@ -3353,16 +3381,23 @@ bool CScriptCheck::operator()() {
     // input spends a PQ coin, which Common can read, and the caller passes one coin per
     // input. Only a bug or a Rust panic causes one, and ConnectBlock then returns an error
     // rather than an invalid block.
+    auto recordLocalFailure = [&]() noexcept {
+        error = SCRIPT_ERR_UNKNOWN_ERROR;
+        localFailure = true;
+        if (localFailureFlag) {
+            *localFailureFlag = true;
+        }
+    };
     try {
-        if (!txdata->v7Precomputed.has_value()) {
-            throw std::logic_error("v7 input check without v7 signature digests");
+        if (!txdata || !ptxTo || !txdata->v7Precomputed.has_value()) {
+            throw std::logic_error("v7 input check without transaction or v7 signature digests");
         }
         const v7::Precomputed& precomputed = *txdata->v7Precomputed.value();
         uint32_t code;
         if (kind == Kind::Pq) {
             code = precomputed.verify_pq_input(nIn);
         } else {
-            const CTxIn& txin = ptxTo->vin[nIn];
+            const CTxIn& txin = ptxTo->vin.at(nIn);
             auto slice = [](const CScript& script) -> rust::Slice<const uint8_t> {
                 return {script.empty() ? nullptr : &script[0], script.size()};
             };
@@ -3372,12 +3407,21 @@ bool CScriptCheck::operator()() {
         error = code < SCRIPT_ERR_ERROR_COUNT ? ScriptError(code) : SCRIPT_ERR_UNKNOWN_ERROR;
         return code == SCRIPT_ERR_OK;
     } catch (const std::exception& e) {
-        LogPrintf("ERROR: %s: %s input %u of %s could not be verified: %s\n", __func__,
-            kind == Kind::Pq ? "PQ" : "legacy", nIn, ptxTo->GetHash().ToString(), e.what());
-        error = SCRIPT_ERR_UNKNOWN_ERROR;
-        localFailure = true;
-        if (localFailureFlag) {
-            *localFailureFlag = true;
+        recordLocalFailure();
+        try {
+            LogPrintf("ERROR: %s: %s input %u of %s could not be verified: %s\n", __func__,
+                kind == Kind::Pq ? "PQ" : "legacy", nIn,
+                ptxTo ? ptxTo->GetHash().ToString() : "<null>", e.what());
+        } catch (...) {
+        }
+        return false;
+    } catch (...) {
+        recordLocalFailure();
+        try {
+            LogPrintf("ERROR: %s: %s input %u of %s could not be verified: unknown exception\n", __func__,
+                kind == Kind::Pq ? "PQ" : "legacy", nIn,
+                ptxTo ? ptxTo->GetHash().ToString() : "<null>");
+        } catch (...) {
         }
         return false;
     }
@@ -3430,7 +3474,7 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
 
         CAmount nValueIn = 0;
         CAmount nFees = 0;
-        for (unsigned int i = 0; i < tx.vin.size() + pqPrevouts.size(); i++)
+        for (size_t i = 0; i < tx.vin.size() + pqPrevouts.size(); i++)
         {
             const bool fPqInput = i >= tx.vin.size();
             const COutPoint &prevout = fPqInput ? pqPrevouts[i - tx.vin.size()] : tx.vin[i].prevout;
@@ -3487,13 +3531,17 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
         if (tx.IsV7()) {
             CAmount nTransparentValueOut = 0;
             for (const CTxOut& out : tx.vout) {
+                if (!MoneyRange(out.nValue))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
                 nTransparentValueOut += out.nValue;
-                if (!MoneyRange(out.nValue) || !MoneyRange(nTransparentValueOut))
+                if (!MoneyRange(nTransparentValueOut))
                     return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
             }
             for (const auto& out : tx.GetV7().GetShape().pq_outputs) {
+                if (!MoneyRange(out.value))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
                 nTransparentValueOut += out.value;
-                if (!MoneyRange(out.value) || !MoneyRange(nTransparentValueOut))
+                if (!MoneyRange(nTransparentValueOut))
                     return state.DoS(100, false, REJECT_INVALID, "bad-txns-outputvalues-outofrange");
             }
             const CAmount transparentDelta = tx.GetV7().GetShape().transparent_delta;
@@ -3632,9 +3680,6 @@ bool ContextualCheckInputs(
             return false;
         }
 
-        if (pvChecks)
-            pvChecks->reserve(tx.vin.size());
-
         // The first loop above does all the inexpensive checks.
         // Only if ALL inputs pass do we perform expensive ECDSA signature checks.
         // Helps prevent CPU exhaustion attacks.
@@ -3647,6 +3692,8 @@ bool ContextualCheckInputs(
             return CheckV7Inputs(tx, state, inputs, txdata, pvChecks);
         }
         if (fScriptChecks) {
+            if (pvChecks)
+                pvChecks->reserve(tx.vin.size());
             for (unsigned int i = 0; i < tx.vin.size(); i++) {
                 const COutPoint &prevout = tx.vin[i].prevout;
                 const CCoins* coins = inputs.AccessCoins(prevout.hash);
@@ -3801,7 +3848,7 @@ enum DisconnectResult
  *  When UNCLEAN or FAILED is returned, view is left in an indeterminate state.
  *  The addressIndex and spentIndex will be updated if requested.
  */
-static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& state,
+static DisconnectResult DisconnectBlockUnguarded(const CBlock& block, CValidationState& state,
     const CBlockIndex* pindex, CCoinsViewCache& view, const CChainParams& chainparams,
     const bool updateIndices)
 {
@@ -4026,6 +4073,24 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
         }
     }
     return fClean ? DISCONNECT_OK : DISCONNECT_UNCLEAN;
+}
+
+static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& state,
+    const CBlockIndex* pindex, CCoinsViewCache& view, const CChainParams& chainparams,
+    const bool updateIndices)
+{
+    try {
+        return DisconnectBlockUnguarded(block, state, pindex, view, chainparams, updateIndices);
+    } catch (const RustPanicError& e) {
+        state.Error(strprintf("DisconnectBlock: %s", e.what()));
+        return DISCONNECT_FAILED;
+    } catch (const rust::Error& e) {
+        if (!IsRustPanic(e)) {
+            throw;
+        }
+        state.Error(strprintf("DisconnectBlock: %s", e.what()));
+        return DISCONNECT_FAILED;
+    }
 }
 
 void static FlushBlockFile(bool fFinalize = false)
@@ -4744,7 +4809,7 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
         const CTransaction &tx = block.vtx[i];
         const uint256 hash = tx.GetHash();
 
-        nInputs += tx.vin.size();
+        nInputs += tx.vin.size() + (tx.IsV7() ? tx.GetV7().GetShape().pq_inputs.size() : 0);
         nSigOps += GetLegacySigOpCount(tx);
         if (nSigOps > MAX_BLOCK_SIGOPS)
             return state.DoS(100, error("%s: too many sigops", __func__),
@@ -5028,6 +5093,9 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                     assert((latest->index + 1) == orchard_tree.current_subtree_index());
                 }
             } catch (const rust::Error& e) {
+                if (IsRustPanic(e)) {
+                    throw;
+                }
                 return state.DoS(100,
                     error("%s: block would overfill the Orchard commitment tree.", __func__),
                     REJECT_INVALID, "orchard-commitment-tree-full");
@@ -5050,6 +5118,9 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                     assert((latest->index + 1) == ironwood_tree.current_subtree_index());
                 }
             } catch (const rust::Error& e) {
+                if (IsRustPanic(e)) {
+                    throw;
+                }
                 return state.DoS(100,
                     error("%s: block would overfill the Ironwood commitment tree.", __func__),
                     REJECT_INVALID, "ironwood-commitment-tree-full");
@@ -5063,11 +5134,13 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
                     REJECT_INVALID, "bad-transparent-value-delta-out-of-range");
             }
         }
-        for (const CTxOut& out : tx.GetPqOutputs()) {
-            transparentValueDelta += out.nValue;
-            if (!MoneyDeltaRange(transparentValueDelta)) {
-                return state.DoS(100, error("%s: transparent value delta out of range: %d at height %d", __func__, transparentValueDelta, pindex->nHeight),
-                    REJECT_INVALID, "bad-transparent-value-delta-out-of-range");
+        if (tx.IsV7()) {
+            for (const auto& out : tx.GetV7().GetShape().pq_outputs) {
+                transparentValueDelta += out.value;
+                if (!MoneyDeltaRange(transparentValueDelta)) {
+                    return state.DoS(100, error("%s: transparent value delta out of range: %d at height %d", __func__, transparentValueDelta, pindex->nHeight),
+                        REJECT_INVALID, "bad-transparent-value-delta-out-of-range");
+                }
             }
         }
 
@@ -7091,7 +7164,7 @@ bool FindUndoPos(CValidationState &state, int nFile, CDiskBlockPos &pos, unsigne
     return true;
 }
 
-bool CheckBlockHeader(
+static bool CheckBlockHeaderUnguarded(
     const CBlockHeader& block,
     CValidationState& state,
     const CChainParams& chainparams,
@@ -7117,6 +7190,17 @@ bool CheckBlockHeader(
                          REJECT_INVALID, "high-hash", BodyCorruption::HeaderOnly);
 
     return true;
+}
+
+bool CheckBlockHeader(
+    const CBlockHeader& block,
+    CValidationState& state,
+    const CChainParams& chainparams,
+    bool fCheckPOW)
+{
+    return MapRustPanicToError("CheckBlockHeader", state, [&] {
+        return CheckBlockHeaderUnguarded(block, state, chainparams, fCheckPOW);
+    });
 }
 
 // Verify that the block's transactions produce the expected Merkle root
