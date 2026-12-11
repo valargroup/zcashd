@@ -14,6 +14,7 @@
 #include "test/test_util.h"
 #include "txdb.h"
 #include "txmempool.h"
+#include "zcash/History.hpp"
 
 #include <rust/bridge.h>
 
@@ -29,6 +30,7 @@
 // carry an OP_TRUE scriptSig, which nothing verifies before lane scripts-1.
 
 extern bool SetChainPoolValues(const CChainParams& chainparams, const CBlock& block, CBlockIndex* pindex);
+extern bool CheckRecomputedPoolDeltas(const CBlockIndex* pindex, const CChainParams& chainparams, bool fHavePruned);
 
 #ifdef ENABLE_MINING
 
@@ -838,6 +840,244 @@ BOOST_AUTO_TEST_CASE(pre_fdldf_block_index_loads)
     BOOST_CHECK_EQUAL(loaded.nLockboxValue, 1234);
     BOOST_CHECK_EQUAL(loaded.nIronwoodValue, 5678);
     BOOST_CHECK(loaded.GetBlockHash() == block.GetHash());
+}
+
+// getblocksubsidy sorts lockboxstreams by ZIP 248 lockboxId even when a custom regtest
+// configuration assigns FDLDF_POOL (ID 1) to a lower stream index than DEFERRED_POOL (ID 0).
+BOOST_AUTO_TEST_CASE(getblocksubsidy_sorts_lockboxstreams_by_lockbox_id)
+{
+    ScopedFundingStream lowerIndexFdldf(Consensus::FS_DEFERRED, nu8Height, nu8Height + 20, "FDLDF_POOL");
+    ScopedFundingStream higherIndexDeferred(Consensus::FS_CCF_H3, nu8Height, nu8Height + 20, "DEFERRED_POOL");
+    MineTo(nu8Height);
+
+    const UniValue rpc = CallRPC(strprintf("getblocksubsidy %d", nu8Height));
+    const UniValue& lockboxStreams = find_value(rpc, "lockboxstreams");
+    BOOST_REQUIRE_EQUAL(lockboxStreams.size(), 2u);
+    BOOST_CHECK_EQUAL(
+        find_value(lockboxStreams[0], "recipient").get_str(),
+        Consensus::FundingStreamInfo[Consensus::FS_CCF_H3].recipient);
+    BOOST_CHECK_EQUAL(
+        find_value(lockboxStreams[1], "recipient").get_str(),
+        Consensus::FundingStreamInfo[Consensus::FS_DEFERRED].recipient);
+}
+
+// CheckRecomputedPoolDeltas verifies persisted lockbox and FDLDF deltas over the
+// reissuance-inclusive subsidy for consensus-valid blocks at reissuance heights, while
+// skipping unconnected or failed blocks whose persisted deltas may still be halving-only.
+BOOST_AUTO_TEST_CASE(check_recomputed_pool_deltas_at_reissuance_height)
+{
+    UpdateNetworkUpgradeParameters(Consensus::UPGRADE_NU7, nu8Height);
+    const int R = nu8Height + 1;
+    ScopedReissuance reissuance(1000000000000, R);
+    ScopedFundingStream deferred(Consensus::FS_DEFERRED, 2, R + 10, "DEFERRED_POOL");
+    ScopedFundingStream fdldf(Consensus::FS_FDLDF_H3, nu8Height, R + 10, "FDLDF_POOL");
+    const auto& consensus = Params().GetConsensus();
+    MineTo(R - 1);
+
+    CreateAndProcessBlock({}, NextV7Coinbase());
+    CreateAndProcessBlock({}, NextV7Coinbase());
+
+    LOCK(cs_main);
+    const CBlockIndex* tip = chainActive.Tip();
+    BOOST_REQUIRE_EQUAL(tip->nHeight, R + 1);
+    BOOST_REQUIRE(tip->IsValid(BLOCK_VALID_CONSENSUS));
+    BOOST_REQUIRE(tip->pprev && tip->pprev->nChainNSMValueBalance.has_value());
+
+    const CAmount halvingLockbox = consensus.GetBlockSubsidy(R + 1) * 12 / 100;
+    const CAmount halvingFdldf = consensus.GetBlockSubsidy(R + 1) * 8 / 100;
+    BOOST_REQUIRE(tip->nLockboxValue > halvingLockbox);
+    BOOST_REQUIRE(tip->nFdldfValue > halvingFdldf);
+
+    // Valid connected block passes.
+    BOOST_CHECK(CheckRecomputedPoolDeltas(tip, Params(), false));
+
+    // Corrupted nLockboxValue (halving-only or off-by-one) fails.
+    {
+        CBlockIndex corrupted = *tip;
+        corrupted.nLockboxValue = halvingLockbox;
+        BOOST_CHECK(!CheckRecomputedPoolDeltas(&corrupted, Params(), false));
+        corrupted.nLockboxValue = tip->nLockboxValue + 1;
+        BOOST_CHECK(!CheckRecomputedPoolDeltas(&corrupted, Params(), false));
+    }
+
+    // Corrupted nFdldfValue (halving-only, off-by-one, or negative) fails.
+    {
+        CBlockIndex corrupted = *tip;
+        corrupted.nFdldfValue = halvingFdldf;
+        BOOST_CHECK(!CheckRecomputedPoolDeltas(&corrupted, Params(), false));
+        corrupted.nFdldfValue = tip->nFdldfValue + 1;
+        BOOST_CHECK(!CheckRecomputedPoolDeltas(&corrupted, Params(), false));
+        corrupted.nFdldfValue = -1;
+        BOOST_CHECK(!CheckRecomputedPoolDeltas(&corrupted, Params(), false));
+    }
+
+    // Unconnected block with halving-only lockbox deltas is skipped and passes.
+    {
+        CBlockIndex unconnected = *tip;
+        unconnected.nStatus = (unconnected.nStatus & ~BLOCK_VALID_MASK) | BLOCK_PARTIALLY_VALID_TRANSACTIONS;
+        unconnected.nLockboxValue = halvingLockbox;
+        unconnected.nFdldfValue = halvingFdldf;
+        BOOST_CHECK(CheckRecomputedPoolDeltas(&unconnected, Params(), false));
+    }
+
+    // Failed block is skipped and passes.
+    {
+        CBlockIndex failed = *tip;
+        failed.nStatus |= BLOCK_FAILED_VALID;
+        failed.nLockboxValue = 0;
+        failed.nFdldfValue = 0;
+        BOOST_CHECK(CheckRecomputedPoolDeltas(&failed, Params(), false));
+    }
+}
+
+// A multi-block sidechain at reissuance heights R, R + 1 accepted while another chain is
+// active initially stores halving-only lockbox deltas; reorganizing onto it updates every
+// block's per-block deltas and propagates re-accumulated chain pool totals cleanly.
+BOOST_AUTO_TEST_CASE(reissuance_multi_block_sidechain_reorg)
+{
+    UpdateNetworkUpgradeParameters(Consensus::UPGRADE_NU7, nu8Height);
+    const int R = nu8Height + 1;
+    ScopedReissuance reissuance(1000000000000, R);
+    ScopedFundingStream deferred(Consensus::FS_DEFERRED, 2, R + 10, "DEFERRED_POOL");
+    ScopedFundingStream fdldf(Consensus::FS_FDLDF_H3, nu8Height, R + 10, "FDLDF_POOL");
+    const auto& consensus = Params().GetConsensus();
+    MineTo(R - 1);
+
+    CBlockIndex* forkTip = chainActive.Tip();
+    const Pools forkPools = Pools::Tip();
+    const uint32_t branchId = CurrentEpochBranchId(R, consensus);
+
+    // Pre-build sidechain B (heights R, R + 1, R + 2) off forkTip without processing it yet.
+    // Give bR a ZIP 233 coinbase removal so Chain B's NSM balance (and therefore bR1/bR2's
+    // reissuance bonus and lockbox deposits) diverges from Chain A's.
+    std::vector<CBlock> sideBlocks;
+    std::vector<CAmount> sideSubsidies;
+    CAmount nsmB = forkPools.nsm;
+    {
+        LOCK(cs_main);
+        CCoinsViewCache scratchView(pcoinsTip);
+        const std::array<CAmount, 3> removals = {100000000, 0, 0};
+
+        for (int i = 0; i < 3; i++) {
+            const int height = R + i;
+            const CAmount halving = consensus.GetBlockSubsidy(height);
+            const CAmount bonus = consensus.AdditionalBlockSubsidy(height, nsmB);
+            const CAmount subsidy = halving + bonus;
+            BOOST_REQUIRE(bonus > 0);
+            sideSubsidies.push_back(subsidy);
+
+            V7CoinbaseSpec spec;
+            spec.blockHeight = height;
+            spec.blockSubsidy = subsidy;
+            spec.deposits = GetV7CoinbaseIssuance(consensus, height, subsidy, 0).lockboxDeposits;
+            spec.zip233Amount = removals[i];
+            const CMutableTransaction cb = V7Coinbase(spec, coinbaseScript);
+
+            CBlock blk;
+            if (i == 0) {
+                blk = NextBlockWith(cb, {});
+            } else {
+                const CBlock& prev = sideBlocks.back();
+                blk.nVersion = prev.nVersion;
+                blk.hashPrevBlock = prev.GetHash();
+                blk.nTime = prev.nTime + 1;
+                blk.nBits = prev.nBits;
+                blk.vtx.push_back(cb);
+                blk.hashMerkleRoot = BlockMerkleRoot(blk);
+                blk.hashBlockCommitments = DeriveBlockCommitmentsHash(
+                    scratchView.GetHistoryRoot(branchId), blk.BuildAuthDataMerkleTree());
+                Solve(blk);
+            }
+
+            CBlockIndex tmpIdx(blk);
+            scratchView.PushHistoryNode(branchId, libzcash::NewV3Leaf(
+                blk.GetHash(),
+                blk.nTime,
+                blk.nBits,
+                forkTip->hashFinalSaplingRoot,
+                forkTip->hashFinalOrchardRoot,
+                forkTip->hashFinalIronwoodRoot,
+                ArithToUint256(GetBlockProof(tmpIdx)),
+                height,
+                0, 0, 0));
+
+            sideBlocks.push_back(blk);
+            nsmB = nsmB - bonus + removals[i];
+        }
+    }
+
+    // Mine Chain A (heights R, R + 1) onto the active chain.
+    CreateAndProcessBlock({}, NextV7Coinbase());
+    CreateAndProcessBlock({}, NextV7Coinbase());
+    CBlockIndex* aTip = chainActive.Tip();
+    BOOST_REQUIRE_EQUAL(aTip->nHeight, R + 1);
+
+    // Feed Chain B's first two blocks (R, R + 1): equal work to Chain A, so they are
+    // accepted as an unconnected sidechain with halving-only lockbox deltas.
+    for (int i = 0; i < 2; i++) {
+        CValidationState state;
+        ProcessNewBlock(state, Params(), NULL, &sideBlocks[i], true, NULL);
+    }
+    BOOST_REQUIRE(chainActive.Tip() == aTip);
+
+    {
+        LOCK(cs_main);
+        CAmount halvingLockboxSum = forkPools.lockbox;
+        CAmount halvingFdldfSum = forkPools.fdldf;
+        for (int i = 0; i < 2; i++) {
+            CBlockIndex* pindex = mapBlockIndex.at(sideBlocks[i].GetHash());
+            const CAmount halving = consensus.GetBlockSubsidy(R + i);
+            const CAmount hLockbox = halving * 12 / 100;
+            const CAmount hFdldf = halving * 8 / 100;
+            halvingLockboxSum += hLockbox;
+            halvingFdldfSum += hFdldf;
+
+            BOOST_CHECK(!pindex->IsValid(BLOCK_VALID_CONSENSUS));
+            BOOST_CHECK_EQUAL(pindex->nLockboxValue, hLockbox);
+            BOOST_CHECK_EQUAL(pindex->nFdldfValue, hFdldf);
+            BOOST_CHECK_EQUAL(pindex->nChainLockboxValue.value(), halvingLockboxSum);
+            BOOST_CHECK_EQUAL(pindex->nChainFdldfValue.value(), halvingFdldfSum);
+            BOOST_CHECK(CheckRecomputedPoolDeltas(pindex, Params(), false));
+        }
+    }
+
+    // Feed Chain B's third block (R + 2) to trigger a reorg onto Chain B.
+    {
+        CValidationState state;
+        ProcessNewBlock(state, Params(), NULL, &sideBlocks[2], true, NULL);
+    }
+    BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == sideBlocks[2].GetHash());
+    BOOST_REQUIRE_EQUAL(chainActive.Height(), R + 2);
+
+    std::vector<std::pair<uint256, Pools>> expectedPools;
+    {
+        LOCK(cs_main);
+        CAmount expectedLockbox = forkPools.lockbox;
+        CAmount expectedFdldf = forkPools.fdldf;
+        for (int i = 0; i < 3; i++) {
+            CBlockIndex* pindex = mapBlockIndex.at(sideBlocks[i].GetHash());
+            const CAmount lockboxDelta = sideSubsidies[i] * 12 / 100;
+            const CAmount fdldfDelta = sideSubsidies[i] * 8 / 100;
+            expectedLockbox += lockboxDelta;
+            expectedFdldf += fdldfDelta;
+
+            BOOST_CHECK(pindex->IsValid(BLOCK_VALID_CONSENSUS));
+            BOOST_CHECK_EQUAL(pindex->nLockboxValue, lockboxDelta);
+            BOOST_CHECK_EQUAL(pindex->nFdldfValue, fdldfDelta);
+            BOOST_CHECK_EQUAL(pindex->nChainLockboxValue.value(), expectedLockbox);
+            BOOST_CHECK_EQUAL(pindex->nChainFdldfValue.value(), expectedFdldf);
+            BOOST_CHECK(CheckRecomputedPoolDeltas(pindex, Params(), false));
+            expectedPools.emplace_back(pindex->GetBlockHash(), Pools::At(pindex));
+        }
+    }
+    BOOST_CHECK_EQUAL(Pools::Tip().nsm, nsmB);
+
+    // Reloading from disk keeps all reorged blocks' pool balances intact.
+    Reload();
+    BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == sideBlocks[2].GetHash());
+    for (const auto& [hash, expected] : expectedPools) {
+        BOOST_CHECK_EQUAL(Pools::At(mapBlockIndex.at(hash)), expected);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -3896,9 +3896,10 @@ V7CoinbaseIssuance GetV7CoinbaseIssuance(
     // The streams take their shares of the block subsidy with the reissuance bonus, as in
     // Zakura's `V7CoinbaseIssuance`.
     std::map<uint32_t, CAmount> deposits;
-    for (const auto& [recipient, value] : params.GetActiveFundingStreamElements(nHeight, blockSubsidy)) {
+    for (const auto& [fsinfo, fs] : params.GetActiveFundingStreams(nHeight)) {
+        const auto recipient = fs.Recipient(params, nHeight);
         if (const auto* lockbox = std::get_if<Consensus::Lockbox>(&recipient)) {
-            deposits[lockbox->Id()] += value;
+            deposits[lockbox->Id()] += fsinfo.Value(blockSubsidy);
         }
     }
 
@@ -4141,14 +4142,14 @@ static std::optional<CAmount> NextNSMValueBalance(
     return *parentBalance + consensusParams.GetBlockSubsidy(nHeight) - chainSupplyDelta;
 }
 
-static bool ComputeLockboxDeltas(
+bool ComputeLockboxDeltas(
     const CChainParams& chainparams,
     int nHeight,
     CAmount blockSubsidy,
     const char* corruptionHint,
     CAmount& lockboxValue,
     CAmount& fdldfValue);
-static bool AccumulateChainPoolValues(CBlockIndex *pindex);
+bool AccumulateChainPoolValues(CBlockIndex *pindex);
 
 static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, CBlockIndex* pindex,
                   CCoinsViewCache& view, const CChainParams& chainparams,
@@ -4371,24 +4372,24 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
         }
         if (!MoneyRange(pindex->nChainSproutValue.value())) {
             return state.DoS(100,
-                error("%s: turnstile violation in Sprout shielded value pool at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d)", __func__,
-                      pindex->nHeight, pindex->nChainSproutValue.value(), sapling_supply, orchard_supply, ironwood_supply, lockbox_supply),
+                error("%s: turnstile violation in Sprout shielded value pool at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d, fdldf=%d)", __func__,
+                      pindex->nHeight, pindex->nChainSproutValue.value(), sapling_supply, orchard_supply, ironwood_supply, lockbox_supply, fdldf_supply),
                 REJECT_INVALID, "turnstile-violation-sprout-shielded-pool");
         }
 
         // Sapling
         if (!MoneyRange(sapling_supply)) {
             return state.DoS(100,
-                error("%s: turnstile violation in Sapling shielded value pool at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d)", __func__,
-                      pindex->nHeight, pindex->nChainSproutValue.value(), sapling_supply, orchard_supply, ironwood_supply, lockbox_supply),
+                error("%s: turnstile violation in Sapling shielded value pool at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d, fdldf=%d)", __func__,
+                      pindex->nHeight, pindex->nChainSproutValue.value(), sapling_supply, orchard_supply, ironwood_supply, lockbox_supply, fdldf_supply),
                 REJECT_INVALID, "turnstile-violation-sapling-shielded-pool");
         }
 
         // Orchard
         if (!MoneyRange(orchard_supply)) {
             return state.DoS(100,
-                error("%s: turnstile violation in Orchard shielded value pool at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d)", __func__,
-                      pindex->nHeight, pindex->nChainSproutValue.value(), sapling_supply, orchard_supply, ironwood_supply, lockbox_supply),
+                error("%s: turnstile violation in Orchard shielded value pool at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d, fdldf=%d)", __func__,
+                      pindex->nHeight, pindex->nChainSproutValue.value(), sapling_supply, orchard_supply, ironwood_supply, lockbox_supply, fdldf_supply),
                 REJECT_INVALID, "turnstile-violation-orchard");
         }
         // Ironwood
@@ -4400,8 +4401,8 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
         // rule; using a looser range here would split consensus.
         if (!MoneyRange(ironwood_supply)) {
             return state.DoS(100,
-                error("%s: turnstile violation in Ironwood shielded value pool at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d)", __func__,
-                      pindex->nHeight, pindex->nChainSproutValue.value(), sapling_supply, orchard_supply, ironwood_supply, lockbox_supply),
+                error("%s: turnstile violation in Ironwood shielded value pool at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d, fdldf=%d)", __func__,
+                      pindex->nHeight, pindex->nChainSproutValue.value(), sapling_supply, orchard_supply, ironwood_supply, lockbox_supply, fdldf_supply),
                 REJECT_INVALID, "turnstile-violation-ironwood");
         }
     }
@@ -4415,10 +4416,10 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
     // conditional on `chainparams.ZIP209Enabled()`.
     if (!MoneyRange(lockbox_supply)) {
         return state.DoS(100,
-            error("%s: invalid lockbox disbursement amount at height %d (sprout=%s, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d)", __func__,
+            error("%s: invalid lockbox disbursement amount at height %d (sprout=%s, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d, fdldf=%d)", __func__,
                   pindex->nHeight,
                   pindex->nChainSproutValue.has_value() ? strprintf("%d", pindex->nChainSproutValue.value()) : "nullopt",
-                  sapling_supply, orchard_supply, ironwood_supply, lockbox_supply),
+                  sapling_supply, orchard_supply, ironwood_supply, lockbox_supply, fdldf_supply),
             REJECT_INVALID, "invalid-lockbox-disbursement-amount");
     }
 
@@ -4982,14 +4983,14 @@ static bool ConnectBlockUnguarded(const CBlock& block, CValidationState& state, 
 
                 if (!MoneyRange(transparent_supply)) {
                     return state.DoS(100,
-                        error("%s: turnstile violation in transparent value pool at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d, transparent=%d, total=%d)", __func__,
-                              pindex->nHeight, sprout_supply, sapling_supply, orchard_supply, ironwood_supply, lockbox_supply, transparent_supply, total_supply),
+                        error("%s: turnstile violation in transparent value pool at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d, fdldf=%d, transparent=%d, total=%d)", __func__,
+                              pindex->nHeight, sprout_supply, sapling_supply, orchard_supply, ironwood_supply, lockbox_supply, fdldf_supply, transparent_supply, total_supply),
                         REJECT_INVALID, "turnstile-violation-transparent");
                 }
                 if (!MoneyRange(total_supply)) {
                     return state.DoS(100,
-                        error("%s: turnstile violation in total supply at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d, transparent=%d, total=%d)", __func__,
-                              pindex->nHeight, sprout_supply, sapling_supply, orchard_supply, ironwood_supply, lockbox_supply, transparent_supply, total_supply),
+                        error("%s: turnstile violation in total supply at height %d (sprout=%d, sapling=%d, orchard=%d, ironwood=%d, lockbox=%d, fdldf=%d, transparent=%d, total=%d)", __func__,
+                              pindex->nHeight, sprout_supply, sapling_supply, orchard_supply, ironwood_supply, lockbox_supply, fdldf_supply, transparent_supply, total_supply),
                         REJECT_INVALID, "turnstile-violation-total");
                 }
 
@@ -6234,7 +6235,7 @@ static bool CheckBlockMerkleRoot(const CBlock& block, bool* mutated);
 // On success, sets lockboxValue and fdldfValue to the changes in the deferred and FDLDF
 // lockboxes at nHeight, where the funding streams take their shares of blockSubsidy, and
 // returns true. Returns false if either running sum goes out of MoneyDeltaRange.
-static bool ComputeLockboxDeltas(
+bool ComputeLockboxDeltas(
     const CChainParams& chainparams,
     int nHeight,
     CAmount blockSubsidy,
@@ -6248,20 +6249,36 @@ static bool ComputeLockboxDeltas(
     // rule ever draws from.
     lockboxValue = 0;
     fdldfValue = 0;
-    for (auto disbursement : chainparams.GetConsensus().GetLockboxDisbursementsForHeight(nHeight)) {
+    const auto& consensus = chainparams.GetConsensus();
+    for (auto disbursement : consensus.GetLockboxDisbursementsForHeight(nHeight)) {
         lockboxValue -= disbursement.GetAmount();
         if (!MoneyDeltaRange(lockboxValue)) {
             return error("%s: lockbox value delta out of range: %d at height %d.%s", __func__,
                 lockboxValue, nHeight, corruptionHint);
         }
     }
-    for (auto elem : chainparams.GetConsensus().GetActiveFundingStreamElements(nHeight, blockSubsidy)) {
-        if (const auto* lockbox = std::get_if<Consensus::Lockbox>(&elem.first)) {
-            CAmount& value = lockbox->Id() == Consensus::Lockbox::FDLDF_POOL ? fdldfValue : lockboxValue;
-            value += elem.second;
-            if (!MoneyDeltaRange(value)) {
-                return error("%s: lockbox %d value delta out of range: %d at height %d.%s", __func__,
-                    lockbox->Id(), value, nHeight, corruptionHint);
+    for (const auto& [fsinfo, fs] : consensus.GetActiveFundingStreams(nHeight)) {
+        const auto recipient = fs.Recipient(consensus, nHeight);
+        if (const auto* lockbox = std::get_if<Consensus::Lockbox>(&recipient)) {
+            const CAmount amount = fsinfo.Value(blockSubsidy);
+            switch (lockbox->Id()) {
+                case Consensus::Lockbox::DEFERRED_POOL:
+                    lockboxValue += amount;
+                    if (!MoneyDeltaRange(lockboxValue)) {
+                        return error("%s: lockbox %u value delta out of range: %d at height %d.%s", __func__,
+                            lockbox->Id(), lockboxValue, nHeight, corruptionHint);
+                    }
+                    break;
+                case Consensus::Lockbox::FDLDF_POOL:
+                    fdldfValue += amount;
+                    if (!MoneyRange(fdldfValue)) {
+                        return error("%s: lockbox %u value delta out of range: %d at height %d.%s", __func__,
+                            lockbox->Id(), fdldfValue, nHeight, corruptionHint);
+                    }
+                    break;
+                default:
+                    return error("%s: unknown lockbox ID %u at height %d.%s", __func__,
+                        lockbox->Id(), nHeight, corruptionHint);
             }
         }
     }
@@ -6277,8 +6294,8 @@ static bool LockboxDepositsUseReissuanceBonus(const Consensus::Params& params, i
     if (!params.IsNSMReissuanceActive(nHeight)) {
         return false;
     }
-    for (const auto& elem : params.GetActiveFundingStreamElements(nHeight)) {
-        if (std::holds_alternative<Consensus::Lockbox>(elem.first)) {
+    for (const auto& [fsinfo, fs] : params.GetActiveFundingStreams(nHeight)) {
+        if (std::holds_alternative<Consensus::Lockbox>(fs.Recipient(params, nHeight))) {
             return true;
         }
     }
@@ -6375,7 +6392,7 @@ static bool ComputePoolDeltas(
 // block data being missing.
 //
 // Returns false on error or if an inconsistency is detected.
-static bool CheckRecomputedPoolDeltas(const CBlockIndex* pindex, const CChainParams& chainparams, bool fHavePruned)
+bool CheckRecomputedPoolDeltas(const CBlockIndex* pindex, const CChainParams& chainparams, bool fHavePruned)
 {
     CBlock block;
     if (!ReadBlockFromDisk(block, pindex, chainparams.GetConsensus())) {
@@ -6429,10 +6446,32 @@ static bool CheckRecomputedPoolDeltas(const CBlockIndex* pindex, const CChainPar
             pindex->nHeight, chainparams.ChainSupplyCheckpointHeight());
     }
     // Where the lockbox deposits take the reissuance bonus, the block alone does not
-    // determine them, and ConnectBlock has checked the persisted values (if it has
-    // connected the block).
-    const bool checkLockboxes =
-        !LockboxDepositsUseReissuanceBonus(chainparams.GetConsensus(), pindex->nHeight);
+    // determine them. For already-connected consensus-valid blocks whose parent's NSM
+    // value balance is known, recompute the lockbox deltas over the reissuance-inclusive
+    // subsidy; skip only unconnected or failed blocks whose persisted deltas may still
+    // be halving-only.
+    const auto& consensus = chainparams.GetConsensus();
+    bool checkLockboxes = true;
+    if (LockboxDepositsUseReissuanceBonus(consensus, pindex->nHeight)) {
+        if (pindex->IsValid(BLOCK_VALID_CONSENSUS) && !(pindex->nStatus & BLOCK_FAILED_MASK)
+                && pindex->pprev && pindex->pprev->nChainNSMValueBalance.has_value()) {
+            const CAmount parentNSMValueBalance = pindex->pprev->nChainNSMValueBalance.value();
+            if (!MoneyRange(parentNSMValueBalance)) {
+                return error("%s: parent NSM value balance out of range at height %d. "
+                    "This may indicate on-disk corruption; please restart with -reindex.", __func__,
+                    pindex->nHeight);
+            }
+            const CAmount blockSubsidy = consensus.GetBlockSubsidy(pindex->nHeight)
+                + consensus.AdditionalBlockSubsidy(pindex->nHeight, parentNSMValueBalance);
+            if (!ComputeLockboxDeltas(chainparams, pindex->nHeight, blockSubsidy,
+                                      " This may indicate on-disk corruption; please restart with -reindex.",
+                                      lockboxValue, fdldfValue)) {
+                return false;
+            }
+        } else {
+            checkLockboxes = false;
+        }
+    }
     return checkDelta("nSproutValue", pindex->nSproutValue.value(), sproutValue)
         && checkDelta("nSaplingValue", pindex->nSaplingValue, saplingValue)
         && checkDelta("nOrchardValue", pindex->nOrchardValue, orchardValue)
@@ -6527,7 +6566,7 @@ bool FallbackChainSupplyCheckpoint(CBlockIndex *pindex, const CChainParams& chai
 //
 // This does NOT touch `nChainTotalSupply` or `nChainTransparentValue`; those
 // require a coins view and are set in `ConnectBlock`.
-static bool AccumulateChainPoolValues(CBlockIndex *pindex)
+bool AccumulateChainPoolValues(CBlockIndex *pindex)
 {
     if (pindex->pprev == nullptr) {
         // Only the genesis block has a null parent. A non-genesis block with
@@ -6535,6 +6574,9 @@ static bool AccumulateChainPoolValues(CBlockIndex *pindex)
         // by setting chain values equal to the per-block deltas instead of
         // accumulating from the parent.
         assert(pindex->nHeight == 0);
+        if (!MoneyRange(pindex->nFdldfValue)) {
+            return error("%s: FDLDF lockbox pool value out of range at height %d", __func__, pindex->nHeight);
+        }
         pindex->nChainSproutValue = pindex->nSproutValue;
         pindex->nChainSaplingValue = pindex->nSaplingValue;
         pindex->nChainOrchardValue = pindex->nOrchardValue;
@@ -6604,10 +6646,14 @@ static bool AccumulateChainPoolValues(CBlockIndex *pindex)
         pindex->nChainLockboxValue = std::nullopt;
     }
 
-    // FDLDF lockbox
+    // FDLDF lockbox (ZIP 1018): no rule withdraws from it, so its per-block
+    // delta is strictly nonnegative.
+    if (!MoneyRange(pindex->nFdldfValue)) {
+        return error("%s: FDLDF lockbox pool value out of range at height %d", __func__, pindex->nHeight);
+    }
     if (pindex->pprev->nChainFdldfValue.has_value()) {
         CAmount chainFdldfValue = pindex->pprev->nChainFdldfValue.value();
-        if (!MoneyRange(chainFdldfValue) || !MoneyDeltaRange(pindex->nFdldfValue)) {
+        if (!MoneyRange(chainFdldfValue)) {
             return error("%s: FDLDF lockbox pool value out of range at height %d", __func__, pindex->nHeight);
         }
         pindex->nChainFdldfValue = chainFdldfValue + pindex->nFdldfValue;
