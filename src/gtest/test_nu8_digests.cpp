@@ -164,6 +164,60 @@ CTransaction SignedSapling(const std::vector<CTxOut>& legacy, const std::vector<
     return Build(builder);
 }
 
+/**
+ * A transaction that spends LEGACY_COINS and PQ_COINS with a Sapling bundle of real
+ * spends and outputs whose proofs, spend-auth signatures, and binding signature sign the
+ * digests that `legacy` and `pq` give.
+ */
+CTransaction SignedSaplingWithSpends(
+    size_t spends,
+    CAmount spendValue,
+    size_t outputs,
+    CAmount outputValue,
+    const std::vector<CTxOut>& legacy,
+    const std::vector<CTxOut>& pq)
+{
+    auto builder = Spender(0);
+    builder->set_signed_sapling(
+        spends, spendValue, outputs, outputValue, Slice(Encode(legacy)), Slice(Encode(pq)));
+    return Build(builder);
+}
+
+/**
+ * A transaction that spends LEGACY_COINS and PQ_COINS into a real signed v7 Orchard
+ * bundle (`orchard_v3`).
+ */
+CTransaction SignedOrchard(const std::vector<CTxOut>& legacy, const std::vector<CTxOut>& pq)
+{
+    auto builder = Spender(0);
+    builder->set_signed_orchard(1, 2000, Slice(Encode(legacy)), Slice(Encode(pq)));
+    return Build(builder);
+}
+
+/**
+ * A transaction that spends LEGACY_COINS and PQ_COINS into a real signed v7 Ironwood
+ * bundle (`ironwood_v3`).
+ */
+CTransaction SignedIronwood(const std::vector<CTxOut>& legacy, const std::vector<CTxOut>& pq)
+{
+    auto builder = Spender(0);
+    builder->set_signed_ironwood(1, 2000, Slice(Encode(legacy)), Slice(Encode(pq)));
+    return Build(builder);
+}
+
+/**
+ * A transaction that spends LEGACY_COINS and PQ_COINS into both a real signed v7 Orchard
+ * bundle and a real signed v7 Ironwood bundle.
+ */
+CTransaction SignedOrchardAndIronwood(
+    const std::vector<CTxOut>& legacy, const std::vector<CTxOut>& pq)
+{
+    auto builder = Spender(0);
+    builder->set_signed_orchard(1, 1000, Slice(Encode(legacy)), Slice(Encode(pq)));
+    builder->set_signed_ironwood(1, 1000, Slice(Encode(legacy)), Slice(Encode(pq)));
+    return Build(builder);
+}
+
 /** Whether the Sapling bundle of `tx` validates when it spends `legacy` and `pq`. */
 bool SaplingValid(
     const CTransaction& tx,
@@ -175,6 +229,39 @@ bool SaplingValid(
     auto batch = sapling::init_batch_validator(cacheStore);
     return tx.GetSaplingBundle().QueueAuthValidationV7(*batch, *txdata.v7Precomputed.value()) &&
         batch->validate();
+}
+
+/** Whether the Orchard or Ironwood bundle of `tx` validates when it spends `legacy` and `pq`. */
+bool OrchardValid(
+    const CTransaction& tx,
+    const std::vector<CTxOut>& legacy,
+    const std::vector<CTxOut>& pq,
+    orchard::OrchardValuePool pool,
+    bool cacheStore = false)
+{
+    const PrecomputedTransactionData txdata(tx, legacy, pq);
+    auto batch = orchard::init_batch_validator(cacheStore, orchard::OrchardCircuitVersion::PostNu6_3);
+    const auto& bundle =
+        pool == orchard::OrchardValuePool::Orchard ? tx.GetOrchardBundle() : tx.GetIronwoodBundle();
+    bundle.QueueAuthValidationV7(*batch, *txdata.v7Precomputed.value(), pool);
+    return batch->validate();
+}
+
+/** Serializes `tx`, replaces the single occurrence of `from` with `to`, and parses it back. */
+CTransaction MutateTx(const CTransaction& tx, const Bytes& from, const Bytes& to)
+{
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << tx;
+    const Bytes raw(ss.begin(), ss.end());
+    const auto mutated = v7_test::mutate(Slice(raw), Slice(from), Slice(to));
+    CDataStream out(
+        reinterpret_cast<const char*>(mutated.data()),
+        reinterpret_cast<const char*>(mutated.data() + mutated.size()),
+        SER_NETWORK, PROTOCOL_VERSION);
+    CTransaction parsed;
+    out >> parsed;
+    EXPECT_TRUE(parsed.IsV7());
+    return parsed;
 }
 
 /** Arms a panic at a Rust entry point for the lifetime of the object. */
@@ -282,7 +369,9 @@ TEST(NU8Digests, SignatureHashRefusesV7)
 
     const CTransaction coinbase = Parse(TV_COINBASE);
     ASSERT_TRUE(coinbase.IsCoinBase());
-    const PrecomputedTransactionData coinbaseData(coinbase, {}, {});
+    const PrecomputedTransactionData coinbaseData(
+        coinbase, std::vector<CTxOut>{}, std::vector<CTxOut>{});
+    ASSERT_TRUE(coinbaseData.v7Precomputed.has_value());
     EXPECT_THROW(
         SignatureHash(CScript(), coinbase, NOT_AN_INPUT, SIGHASH_ALL, 0, NU8_BRANCH_ID, coinbaseData),
         std::logic_error);
@@ -450,26 +539,140 @@ TEST(NU8Digests, BundleCacheEntryCoversEverySignatureDigest)
     EXPECT_TRUE(SaplingValid(tx, LEGACY_COINS, PQ_COINS, false));
 }
 
-// The pool names the digests of an Orchard-protocol bundle: an Orchard bundle has no
-// Ironwood digests, and asking for them is a local error.
-TEST(NU8Digests, OrchardBundlesTakeTheDigestsOfTheirPool)
+// case-80, nd-19, nd-20, nd-23: a real signed v7 Sapling bundle with multiple spends
+// verifies each spend's authorization signature against its own per-position digest, and
+// keys the Sapling bundle validity cache on all spend-auth digests plus the binding digest.
+TEST(NU8Digests, SaplingSpendAuthAndMultiDigestCache)
 {
-    auto builder = Spender(2000);
-    builder->set_orchard(2, 0);
-    const CTransaction tx = Build(builder);
-    const PrecomputedTransactionData txdata(tx, LEGACY_COINS, PQ_COINS);
-    const v7::Precomputed& precomputed = *txdata.v7Precomputed.value();
+    LoadProofParameters();
+    // 2 spends * 500 - 2 outputs * 1500 = -2000, balancing Spender(0)'s +2500 - 500 fee.
+    const CTransaction tx = SignedSaplingWithSpends(2, 500, 2, 1500, LEGACY_COINS, PQ_COINS);
+    ASSERT_EQ(tx.GetSaplingSpends().size(), size_t(2));
+    ASSERT_EQ(tx.GetSaplingOutputs().size(), size_t(2));
 
-    auto batch = orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
-    EXPECT_NO_THROW(tx.GetOrchardBundle().QueueAuthValidationV7(
-        *batch, precomputed, orchard::OrchardValuePool::Orchard));
-    EXPECT_THROW(tx.GetOrchardBundle().QueueAuthValidationV7(
-        *batch, precomputed, orchard::OrchardValuePool::Ironwood), rust::Error);
+    const Digests digests = DigestsOf(tx, LEGACY_COINS, PQ_COINS);
+    for (const char* label : {"s 2 0", "s 2 1", "s 2 b"}) {
+        ASSERT_EQ(digests.count(label), size_t(1)) << label;
+    }
+    EXPECT_NE(digests.at("s 2 0"), digests.at("s 2 1"));
+    EXPECT_NE(digests.at("s 2 0"), digests.at("s 2 b"));
+    EXPECT_NE(digests.at("s 2 1"), digests.at("s 2 b"));
+    EXPECT_NE(digests.at("s 2 0"), tx.GetHash().GetHex());
+
+    // Validating with the real coins caches the bundle under [s 2 0, s 2 1, s 2 b].
+    const std::vector<CTxOut> otherPqCoins{PQ_COINS[0], PqCoin(801, 0x44)};
+    EXPECT_TRUE(SaplingValid(tx, LEGACY_COINS, PQ_COINS, true));
+    // Misdescribed PQ coins change every digest, missing the multi-digest cache entry.
+    EXPECT_FALSE(SaplingValid(tx, LEGACY_COINS, otherPqCoins, true));
+    // Real coins hit the cached entry and evict it cleanly.
+    EXPECT_TRUE(SaplingValid(tx, LEGACY_COINS, PQ_COINS, false));
+
+    // A single v5/v6 transaction-wide digest does not verify a v7 Sapling bundle.
+    {
+        auto batch = sapling::init_batch_validator(false);
+        EXPECT_TRUE(tx.GetSaplingBundle().QueueAuthValidation(*batch, tx.GetHash()));
+        EXPECT_FALSE(batch->validate());
+    }
+
+    // Tampering with only spend 0's spend_auth_sig (leaving proofs and binding_sig intact)
+    // fails per-signature spend-auth verification.
+    const auto sig0 = tx.GetSaplingSpends()[0].spend_auth_sig();
+    Bytes origSig(sig0.begin(), sig0.end());
+    Bytes badSig = origSig;
+    badSig[0] ^= 0x01;
+    const CTransaction tampered = MutateTx(tx, origSig, badSig);
+    EXPECT_FALSE(SaplingValid(tampered, LEGACY_COINS, PQ_COINS, false));
 }
 
-// ContextualCheckShieldedInputs checks the shielded signatures of a v7 transaction against
-// its per-signature digests. Missing digests are a local error. Without batch validators,
-// as below the last checkpoint, it checks nothing.
+// The pool names the digests of an Orchard-protocol bundle:
+// - Asking for an absent peer pool's digests throws `rust::Error` (local error).
+// - Real signed v7 Orchard and Ironwood bundles validate under their own per-signature
+//   digests, fail on misdescribed PQ coins or a v5/v6 single sighash, and key the Orchard
+//   bundle validity cache on all per-action + binding digests.
+// - On a tx containing BOTH Orchard and Ironwood bundles, passing the peer pool's digests
+//   does not throw (those digests exist) and instead poisons the batch via
+//   `BatchError::SignatureDigestPool`, so `validate()` returns `false`.
+TEST(NU8Digests, OrchardBundlesTakeTheDigestsOfTheirPool)
+{
+    LoadProofParameters();
+    const std::vector<CTxOut> otherPqCoins{PQ_COINS[0], PqCoin(801, 0x44)};
+
+    // Single-pool Orchard bundle: validates with real coins, fails on misdescribed coins,
+    // rejects v5/v6 single sighash, respects cache hit/miss, and throws on absent Ironwood.
+    const CTransaction orchardTx = SignedOrchard(LEGACY_COINS, PQ_COINS);
+    EXPECT_TRUE(OrchardValid(orchardTx, LEGACY_COINS, PQ_COINS, orchard::OrchardValuePool::Orchard, true));
+    EXPECT_FALSE(OrchardValid(orchardTx, LEGACY_COINS, otherPqCoins, orchard::OrchardValuePool::Orchard, true));
+    EXPECT_TRUE(OrchardValid(orchardTx, LEGACY_COINS, PQ_COINS, orchard::OrchardValuePool::Orchard, false));
+    {
+        auto batch = orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
+        orchardTx.GetOrchardBundle().QueueAuthValidation(*batch, orchardTx.GetHash());
+        EXPECT_FALSE(batch->validate());
+    }
+    {
+        const PrecomputedTransactionData txdata(orchardTx, LEGACY_COINS, PQ_COINS);
+        auto batch = orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
+        EXPECT_THROW(orchardTx.GetOrchardBundle().QueueAuthValidationV7(
+            *batch, *txdata.v7Precomputed.value(), orchard::OrchardValuePool::Ironwood), rust::Error);
+    }
+
+    // Single-pool Ironwood bundle: validates with real coins, fails on misdescribed coins,
+    // rejects v5/v6 single sighash, respects cache hit/miss, and throws on absent Orchard.
+    const CTransaction ironwoodTx = SignedIronwood(LEGACY_COINS, PQ_COINS);
+    EXPECT_TRUE(OrchardValid(ironwoodTx, LEGACY_COINS, PQ_COINS, orchard::OrchardValuePool::Ironwood, true));
+    EXPECT_FALSE(OrchardValid(ironwoodTx, LEGACY_COINS, otherPqCoins, orchard::OrchardValuePool::Ironwood, true));
+    EXPECT_TRUE(OrchardValid(ironwoodTx, LEGACY_COINS, PQ_COINS, orchard::OrchardValuePool::Ironwood, false));
+    {
+        auto batch = orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
+        ironwoodTx.GetIronwoodBundle().QueueAuthValidation(*batch, ironwoodTx.GetHash());
+        EXPECT_FALSE(batch->validate());
+    }
+    {
+        const PrecomputedTransactionData txdata(ironwoodTx, LEGACY_COINS, PQ_COINS);
+        auto batch = orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
+        EXPECT_THROW(ironwoodTx.GetIronwoodBundle().QueueAuthValidationV7(
+            *batch, *txdata.v7Precomputed.value(), orchard::OrchardValuePool::Orchard), rust::Error);
+    }
+
+    // Dual-pool transaction (both Orchard and Ironwood): both bundles validate together in
+    // one batch with their own pools, fail on misdescribed PQ coins, and pool-swapped
+    // queuing poisons the batch (`validate() == false`) rather than throwing.
+    const CTransaction bothTx = SignedOrchardAndIronwood(LEGACY_COINS, PQ_COINS);
+    const PrecomputedTransactionData bothData(bothTx, LEGACY_COINS, PQ_COINS);
+    const v7::Precomputed& bothPrecomputed = *bothData.v7Precomputed.value();
+    {
+        auto batch = orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
+        EXPECT_NO_THROW(bothTx.GetOrchardBundle().QueueAuthValidationV7(
+            *batch, bothPrecomputed, orchard::OrchardValuePool::Orchard));
+        EXPECT_NO_THROW(bothTx.GetIronwoodBundle().QueueAuthValidationV7(
+            *batch, bothPrecomputed, orchard::OrchardValuePool::Ironwood));
+        EXPECT_TRUE(batch->validate());
+    }
+    {
+        const PrecomputedTransactionData badData(bothTx, LEGACY_COINS, otherPqCoins);
+        auto batch = orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
+        bothTx.GetOrchardBundle().QueueAuthValidationV7(
+            *batch, *badData.v7Precomputed.value(), orchard::OrchardValuePool::Orchard);
+        bothTx.GetIronwoodBundle().QueueAuthValidationV7(
+            *batch, *badData.v7Precomputed.value(), orchard::OrchardValuePool::Ironwood);
+        EXPECT_FALSE(batch->validate());
+    }
+    {
+        auto batch = orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
+        EXPECT_NO_THROW(bothTx.GetOrchardBundle().QueueAuthValidationV7(
+            *batch, bothPrecomputed, orchard::OrchardValuePool::Ironwood));
+        EXPECT_FALSE(batch->validate());
+    }
+    {
+        auto batch = orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
+        EXPECT_NO_THROW(bothTx.GetIronwoodBundle().QueueAuthValidationV7(
+            *batch, bothPrecomputed, orchard::OrchardValuePool::Orchard));
+        EXPECT_FALSE(batch->validate());
+    }
+}
+
+// ContextualCheckShieldedInputs checks the shielded signatures of a v7 transaction
+// (Sapling, Orchard, and Ironwood) against its per-signature digests. Missing digests are
+// a local error. Without batch validators, as below the last checkpoint, it checks nothing.
 TEST(NU8Digests, ContextualCheckShieldedInputsUsesTheV7Digests)
 {
     LoadProofParameters();
@@ -477,9 +680,10 @@ TEST(NU8Digests, ContextualCheckShieldedInputsUsesTheV7Digests)
     const auto& consensus = Params().GetConsensus();
     CCoinsViewDummy dummy;
     CCoinsViewCache view(&dummy);
-    const CTransaction tx = SignedSapling(LEGACY_COINS, PQ_COINS);
+    view.PushAnchor(OrchardMerkleFrontier());
+    view.PushAnchor(IronwoodMerkleFrontier());
 
-    const auto check = [&](const PrecomputedTransactionData& txdata, bool validators) {
+    const auto check = [&](const CTransaction& tx, const PrecomputedTransactionData& txdata, bool validators) {
         std::optional<rust::Box<sapling::BatchValidator>> saplingAuth;
         std::optional<rust::Box<orchard::BatchValidator>> orchardAuth;
         if (validators) {
@@ -491,20 +695,92 @@ TEST(NU8Digests, ContextualCheckShieldedInputsUsesTheV7Digests)
         const bool queued = ContextualCheckShieldedInputs(
             tx, txdata, state, view, saplingAuth, orchardAuth, consensus,
             NU8_BRANCH_ID, true, true);
-        const bool valid = queued && (!validators || saplingAuth.value()->validate());
+        const bool valid = queued && (!validators ||
+            (saplingAuth.value()->validate() && orchardAuth.value()->validate()));
         return std::make_pair(valid, state.IsError());
     };
 
-    EXPECT_EQ(check(PrecomputedTransactionData(tx, LEGACY_COINS, PQ_COINS), true),
+    const std::vector<CTxOut> otherPqCoins{PQ_COINS[0], PqCoin(801, 0x44)};
+
+    // Sapling through ContextualCheckShieldedInputs.
+    const CTransaction saplingTx = SignedSapling(LEGACY_COINS, PQ_COINS);
+    EXPECT_EQ(check(saplingTx, PrecomputedTransactionData(saplingTx, LEGACY_COINS, PQ_COINS), true),
         std::make_pair(true, false));
-    EXPECT_EQ(check(PrecomputedTransactionData(tx, LEGACY_COINS, {PQ_COINS[0], PqCoin(801, 0x44)}), true),
+    EXPECT_EQ(check(saplingTx, PrecomputedTransactionData(saplingTx, LEGACY_COINS, otherPqCoins), true),
         std::make_pair(false, false));
-    EXPECT_EQ(check(PrecomputedTransactionData(tx, LEGACY_COINS), true),
+    EXPECT_EQ(check(saplingTx, PrecomputedTransactionData(saplingTx, LEGACY_COINS), true),
         std::make_pair(false, true));
-    EXPECT_EQ(check(PrecomputedTransactionData(tx, LEGACY_COINS, {}), true),
+    EXPECT_EQ(check(saplingTx, PrecomputedTransactionData(saplingTx, LEGACY_COINS, {}), true),
         std::make_pair(false, true));
-    EXPECT_EQ(check(PrecomputedTransactionData(tx, LEGACY_COINS), false),
+    EXPECT_EQ(check(saplingTx, PrecomputedTransactionData(saplingTx, LEGACY_COINS), false),
         std::make_pair(true, false));
+
+    // Orchard and Ironwood through ContextualCheckShieldedInputs.
+    const CTransaction bothTx = SignedOrchardAndIronwood(LEGACY_COINS, PQ_COINS);
+    EXPECT_EQ(check(bothTx, PrecomputedTransactionData(bothTx, LEGACY_COINS, PQ_COINS), true),
+        std::make_pair(true, false));
+    EXPECT_EQ(check(bothTx, PrecomputedTransactionData(bothTx, LEGACY_COINS, otherPqCoins), true),
+        std::make_pair(false, false));
+    EXPECT_EQ(check(bothTx, PrecomputedTransactionData(bothTx, LEGACY_COINS), true),
+        std::make_pair(false, true));
+    EXPECT_EQ(check(bothTx, PrecomputedTransactionData(bothTx, LEGACY_COINS, {}), true),
+        std::make_pair(false, true));
+    EXPECT_EQ(check(bothTx, PrecomputedTransactionData(bothTx, LEGACY_COINS), false),
+        std::make_pair(true, false));
+}
+
+// A v7 coinbase transaction with shielded outputs (Sapling and Ironwood) has per-signature
+// digests with empty legacy/PQ prevouts, validates through the batch validators and
+// ContextualCheckShieldedInputs, and rejects non-empty spent coins.
+TEST(NU8Digests, ShieldedCoinbaseDigestsAndValidation)
+{
+    LoadProofParameters();
+    SelectParams(CBaseChainParams::REGTEST);
+    const Bytes emptyCoins = Encode({});
+
+    auto builder = v7_test::new_builder();
+    builder->set_header(NU8_BRANCH_ID, 0);
+    builder->set_coinbase(106, 10000, {}, {}, 0, {});
+    builder->set_signed_sapling_outputs(1, 4000, Slice(emptyCoins), Slice(emptyCoins));
+    builder->set_signed_ironwood(1, 6000, Slice(emptyCoins), Slice(emptyCoins));
+    const CTransaction coinbase = Build(builder);
+    ASSERT_TRUE(coinbase.IsCoinBase());
+    ASSERT_TRUE(coinbase.GetSaplingBundle().IsPresent());
+    ASSERT_TRUE(coinbase.GetIronwoodBundle().IsPresent());
+    EXPECT_TRUE(coinbase.GetIronwoodBundle().CoinbaseOutputsAreValid());
+
+    const Digests digests = DigestsOf(coinbase, {}, {});
+    for (const char* label : {"s 2 b", "s 4 0", "s 4 b"}) {
+        ASSERT_EQ(digests.count(label), size_t(1)) << label;
+    }
+    EXPECT_NE(digests.at("s 2 b"), digests.at("s 4 b"));
+    EXPECT_NE(digests.at("s 4 0"), digests.at("s 4 b"));
+    EXPECT_NE(digests.at("s 2 b"), coinbase.GetHash().GetHex());
+    EXPECT_NE(digests.at("s 4 b"), coinbase.GetHash().GetHex());
+
+    // Passing non-empty legacy or PQ coins to a v7 coinbase leaves digests unavailable.
+    EXPECT_THROW(DigestsOf(coinbase, LEGACY_COINS, {}), rust::Error);
+    EXPECT_THROW(DigestsOf(coinbase, {}, PQ_COINS), rust::Error);
+
+    EXPECT_TRUE(SaplingValid(coinbase, {}, {}));
+    EXPECT_TRUE(OrchardValid(coinbase, {}, {}, orchard::OrchardValuePool::Ironwood));
+
+    CCoinsViewDummy dummy;
+    CCoinsViewCache view(&dummy);
+    view.PushAnchor(IronwoodMerkleFrontier());
+    const PrecomputedTransactionData txdata(
+        coinbase, std::vector<CTxOut>{}, std::vector<CTxOut>{});
+    ASSERT_TRUE(txdata.v7Precomputed.has_value());
+    std::optional<rust::Box<sapling::BatchValidator>> saplingAuth = sapling::init_batch_validator(false);
+    std::optional<rust::Box<orchard::BatchValidator>> orchardAuth =
+        orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
+    CValidationState state;
+    EXPECT_TRUE(ContextualCheckShieldedInputs(
+        coinbase, txdata, state, view, saplingAuth, orchardAuth, Params().GetConsensus(),
+        NU8_BRANCH_ID, true, true));
+    EXPECT_FALSE(state.IsError());
+    EXPECT_TRUE(saplingAuth.value()->validate());
+    EXPECT_TRUE(orchardAuth.value()->validate());
 }
 
 // D-16: each bridge entry that this lane adds returns a panic as an error, and
@@ -549,6 +825,26 @@ TEST(NU8Digests, EntriesRunUnderTheGuard)
     ArmedPanic armed("sapling::BatchValidator::check_bundle_digests");
     EXPECT_FALSE(ContextualCheckShieldedInputs(
         outputs, outputsData, state, view, saplingAuth, orchardAuth, Params().GetConsensus(),
+        NU8_BRANCH_ID, true, true));
+    EXPECT_TRUE(state.IsError());
+}
+
+TEST(NU8Digests, OrchardGuardPanicBecomesLocalError)
+{
+    LoadProofParameters();
+    SelectParams(CBaseChainParams::REGTEST);
+    const CTransaction ironwoodTx = SignedIronwood(LEGACY_COINS, PQ_COINS);
+    const PrecomputedTransactionData txdata(ironwoodTx, LEGACY_COINS, PQ_COINS);
+    CCoinsViewDummy dummy;
+    CCoinsViewCache view(&dummy);
+    view.PushAnchor(IronwoodMerkleFrontier());
+    std::optional<rust::Box<sapling::BatchValidator>> saplingAuth = sapling::init_batch_validator(false);
+    std::optional<rust::Box<orchard::BatchValidator>> orchardAuth =
+        orchard::init_batch_validator(false, orchard::OrchardCircuitVersion::PostNu6_3);
+    CValidationState state;
+    ArmedPanic armed("orchard::BatchValidator::add_bundle_digests");
+    EXPECT_FALSE(ContextualCheckShieldedInputs(
+        ironwoodTx, txdata, state, view, saplingAuth, orchardAuth, Params().GetConsensus(),
         NU8_BRANCH_ID, true, true));
     EXPECT_TRUE(state.IsError());
 }

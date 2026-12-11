@@ -643,6 +643,13 @@ bool GetAddressIndex(const uint160& addressHash, int type,
         int start = 0, int end = 0);
 bool GetAddressUnspent(const uint160& addressHash, int type,
         std::vector<CAddressUnspentDbEntry>& unspentOutputs);
+/** Reads the PQ address index rows of a PQ lookup key (nu8-338). */
+bool GetPqAddressIndex(const CPqLookupKey& key,
+        std::vector<CPqAddressIndexDbEntry>& addressIndex,
+        int start = 0, int end = 0);
+/** Reads the unspent PQ coins of a PQ lookup key (nu8-338). */
+bool GetPqAddressUnspent(const CPqLookupKey& key,
+        std::vector<CPqAddressUnspentDbEntry>& unspentOutputs);
 bool GetTimestampIndex(unsigned int high, unsigned int low, bool fActiveOnly,
     std::vector<std::pair<uint256, unsigned int> > &hashes);
 
@@ -703,7 +710,8 @@ struct V7CoinbaseIssuance {
 
 /**
  * Returns what a v7 coinbase transaction states for the block at `nHeight`, whose block
- * subsidy is `blockSubsidy` and whose other transactions pay `fees` (0 to MAX_MONEY).
+ * subsidy is `blockSubsidy` (0 to MAX_MONEY) and whose other transactions pay `fees`
+ * (0 to MAX_MONEY).
  */
 V7CoinbaseIssuance GetV7CoinbaseIssuance(
     const Consensus::Params& params, int nHeight, CAmount blockSubsidy, CAmount fees);

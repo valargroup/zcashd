@@ -524,7 +524,7 @@ private:
             const TransactionStrategy& strategy,
             bool afterNU5,
             bool allowOrchard,
-            uint32_t consensusBranchId) const;
+            bool nu8Active) const;
 
     tl::expected<
         std::tuple<SpendableInputs, CAmount, std::optional<ChangeAddress>>,
@@ -539,6 +539,7 @@ private:
             Payments& resolved,
             bool afterNU5,
             bool allowOrchard,
+            bool nu8Active,
             uint32_t consensusBranchId) const;
 
     /**
@@ -556,6 +557,7 @@ private:
             const std::optional<CAmount>& fee,
             bool afterNU5,
             bool allowOrchard,
+            bool nu8Active,
             uint32_t consensusBranchId) const;
     /**
      * Compute the internal and external OVKs to use in transaction construction, given

@@ -529,7 +529,7 @@ public:
     static const int32_t NU5_MAX_CURRENT_VERSION = 5;
     static const int32_t NU6_3_MIN_CURRENT_VERSION = 4;
     static const int32_t NU6_3_MAX_CURRENT_VERSION = 6;
-    // NU8 adds v7 (ZIP 248) to the versions that NU6.3 admits (decision D-13).
+    static const int32_t NU8_MIN_CURRENT_VERSION = 5;
     static const int32_t NU8_MAX_CURRENT_VERSION = 7;
 
     static_assert(SPROUT_MIN_CURRENT_VERSION >= SPROUT_MIN_TX_VERSION,
@@ -560,7 +560,9 @@ public:
                     NU6_3_MAX_CURRENT_VERSION >= NU6_3_MIN_CURRENT_VERSION),
                   "standard rule for tx version should be consistent with network rule");
 
-    static_assert(NU8_MAX_CURRENT_VERSION == V7_TX_VERSION,
+    static_assert( (NU8_MIN_CURRENT_VERSION >= ZIP225_MIN_TX_VERSION &&
+                    NU8_MAX_CURRENT_VERSION <= V7_MAX_TX_VERSION &&
+                    NU8_MAX_CURRENT_VERSION >= NU8_MIN_CURRENT_VERSION),
                   "standard rule for tx version should be consistent with network rule");
 
     // The local variables are made const to prevent unintended modification

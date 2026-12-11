@@ -161,20 +161,24 @@ impl Bundle {
         writer: &mut CppStream<'_>,
         has_sapling: bool,
     ) -> Result<(), String> {
-        sapling_serialization::temporary_zcashd_write_v4_components(
-            writer,
-            self.0.as_ref(),
-            has_sapling,
-        )
-        .map_err(|e| format!("{}", e))
+        guard_result("sapling::serialize_v4_components", || {
+            sapling_serialization::temporary_zcashd_write_v4_components(
+                writer,
+                self.0.as_ref(),
+                has_sapling,
+            )
+            .map_err(|e| format!("{}", e))
+        })
     }
 
     /// Serializes an authorized Sapling bundle to the given stream.
     ///
     /// If `bundle == None`, this serializes `nSpendsSapling = nOutputsSapling = 0`.
     pub(crate) fn serialize_v5(&self, writer: &mut CppStream<'_>) -> Result<(), String> {
-        Transaction::temporary_zcashd_write_v5_sapling(self.inner(), writer)
-            .map_err(|e| format!("Failed to serialize Sapling bundle: {}", e))
+        guard_result("sapling::serialize_v5", || {
+            Transaction::temporary_zcashd_write_v5_sapling(self.inner(), writer)
+                .map_err(|e| format!("Failed to serialize Sapling bundle: {}", e))
+        })
     }
 
     pub(crate) fn inner(
@@ -316,15 +320,17 @@ impl BundleAssembler {
 pub(crate) fn finish_bundle_assembly(
     assembler: Box<BundleAssembler>,
     binding_sig: [u8; 64],
-) -> Box<Bundle> {
-    let binding_sig = redjubjub::Signature::from(binding_sig);
+) -> Result<Box<Bundle>, String> {
+    guard("sapling::finish_bundle_assembly", || {
+        let binding_sig = redjubjub::Signature::from(binding_sig);
 
-    Box::new(Bundle(sapling::Bundle::from_parts(
-        assembler.shielded_spends,
-        assembler.shielded_outputs,
-        assembler.value_balance,
-        sapling::bundle::Authorized { binding_sig },
-    )))
+        Box::new(Bundle(sapling::Bundle::from_parts(
+            assembler.shielded_spends,
+            assembler.shielded_outputs,
+            assembler.value_balance,
+            sapling::bundle::Authorized { binding_sig },
+        )))
+    })
 }
 
 pub(crate) struct StaticTxProver;
@@ -826,7 +832,9 @@ impl BatchValidator {
 /// the estimate the removed implementation made: each `Vec` allocates one element per
 /// description, and the descriptions hold their proofs inline, so they allocate nothing
 /// further. Parsed bundles allocate their `Vec`s at exact capacity.
-fn bundle_heap_usage(bundle: &sapling::Bundle<sapling::bundle::Authorized, ZatBalance>) -> usize {
+pub(crate) fn bundle_heap_usage(
+    bundle: &sapling::Bundle<sapling::bundle::Authorized, ZatBalance>,
+) -> usize {
     mem::size_of_val(bundle.shielded_spends()) + mem::size_of_val(bundle.shielded_outputs())
 }
 

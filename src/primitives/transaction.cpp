@@ -263,6 +263,13 @@ CTransaction::CTransaction() : nVersion(CTransaction::SPROUT_MIN_CURRENT_VERSION
                                ironwoodBundle(),
                                vJoinSplit(), joinSplitPubKey(), joinSplitSig() { }
 
+static bool HasV7Header(const CMutableTransaction& tx)
+{
+    return tx.fOverwintered &&
+        tx.nVersion == V7_TX_VERSION &&
+        tx.nVersionGroupId == V7_VERSION_GROUP_ID;
+}
+
 CTransaction::CTransaction(const CMutableTransaction &tx) : nVersion(tx.nVersion), fOverwintered(tx.fOverwintered), nVersionGroupId(tx.nVersionGroupId), nExpiryHeight(tx.nExpiryHeight),
                                                             nConsensusBranchId(tx.nConsensusBranchId),
                                                             vin(tx.vin), vout(tx.vout), nLockTime(tx.nLockTime),
@@ -270,7 +277,7 @@ CTransaction::CTransaction(const CMutableTransaction &tx) : nVersion(tx.nVersion
                                                             orchardBundle(tx.orchardBundle),
                                                             ironwoodBundle(tx.ironwoodBundle),
                                                             vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig),
-                                                            v7Data(tx.v7Data)
+                                                            v7Data(HasV7Header(tx) ? tx.v7Data : std::nullopt)
 {
     UpdateHash();
 }
@@ -286,7 +293,7 @@ CTransaction::CTransaction(
                               orchardBundle(tx.orchardBundle),
                               ironwoodBundle(tx.ironwoodBundle),
                               vJoinSplit(tx.vJoinSplit), joinSplitPubKey(tx.joinSplitPubKey), joinSplitSig(tx.joinSplitSig),
-                              v7Data(tx.v7Data)
+                              v7Data(HasV7Header(tx) ? tx.v7Data : std::nullopt)
 {
     assert(evilDeveloperFlag);
 }
@@ -301,7 +308,7 @@ CTransaction::CTransaction(CMutableTransaction &&tx) : nVersion(tx.nVersion),
                                                        ironwoodBundle(std::move(tx.ironwoodBundle)),
                                                        vJoinSplit(std::move(tx.vJoinSplit)),
                                                        joinSplitPubKey(std::move(tx.joinSplitPubKey)), joinSplitSig(std::move(tx.joinSplitSig)),
-                                                       v7Data(std::move(tx.v7Data))
+                                                       v7Data(HasV7Header(tx) ? std::move(tx.v7Data) : std::nullopt)
 {
     UpdateHash();
 }
@@ -334,9 +341,7 @@ std::vector<COutPoint> CTransaction::GetPqPrevouts() const
         const auto& inputs = v7Data->GetShape().pq_inputs;
         prevouts.reserve(inputs.size());
         for (const auto& input : inputs) {
-            std::array<uint8_t, 32> hash;
-            std::copy(input.prevout_hash.begin(), input.prevout_hash.end(), hash.begin());
-            prevouts.emplace_back(uint256::FromRawBytes(hash), input.prevout_n);
+            prevouts.emplace_back(uint256::FromRawBytes(input.prevout_hash), input.prevout_n);
         }
     }
     return prevouts;
@@ -345,12 +350,14 @@ std::vector<COutPoint> CTransaction::GetPqPrevouts() const
 std::vector<COutPoint> CTransaction::GetAllPrevouts() const
 {
     std::vector<COutPoint> prevouts;
-    prevouts.reserve(vin.size());
+    prevouts.reserve(vin.size() + (v7Data ? v7Data->GetShape().pq_inputs.size() : 0));
     for (const CTxIn& txin : vin) {
         prevouts.push_back(txin.prevout);
     }
-    for (const COutPoint& prevout : GetPqPrevouts()) {
-        prevouts.push_back(prevout);
+    if (v7Data) {
+        for (const auto& input : v7Data->GetShape().pq_inputs) {
+            prevouts.emplace_back(uint256::FromRawBytes(input.prevout_hash), input.prevout_n);
+        }
     }
     return prevouts;
 }

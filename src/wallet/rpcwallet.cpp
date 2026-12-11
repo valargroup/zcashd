@@ -3036,6 +3036,12 @@ UniValue fundrawtransaction(const UniValue& params, bool fHelp)
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, std::string("TX decode failed: ") + e.what());
     }
 
+    // A v7 transaction serializes from its parsed form alone, so inputs and change
+    // outputs added by FundTransaction would not reach the returned hex.
+    if (origTx.IsV7()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "fundrawtransaction does not support v7 transactions");
+    }
+
     bool includeWatching = false;
     if (params.size() > 1)
         includeWatching = true;
@@ -3426,6 +3432,9 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
         parsed_diversifier_index.resize(SAPLING_DIVERSIFIER_SIZE);
         j = libzcash::diversifier_index_t(parsed_diversifier_index);
     }
+
+    EnsureWalletIsUnlocked();
+    EnsureWalletIsBackedUp(Params());
 
     // The default changes at NU8, so an address made earlier at this index keeps the
     // receiver types it was made with.

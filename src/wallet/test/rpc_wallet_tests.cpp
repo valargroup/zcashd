@@ -7,6 +7,7 @@
 #include "rpc/client.h"
 
 #include "consensus/merkle.h"
+#include "core_io.h"
 #include "fs.h"
 #include "key_io.h"
 #include "main.h"
@@ -42,6 +43,8 @@
 #include <boost/format.hpp>
 
 #include <univalue.h>
+
+#include <rust/bridge.h>
 
 using namespace std;
 
@@ -1889,5 +1892,33 @@ BOOST_AUTO_TEST_CASE(rpc_z_mergetoaddress_pq_foreign_receiver)
         "PQ addresses to merge must belong to one account of this wallet.");
 }
 
+BOOST_AUTO_TEST_CASE(fundrawtransaction_refuses_v7)
+{
+    const CScript opTrue = CScript() << OP_TRUE;
+    const CScript spk = GetScriptForDestination(CScriptID(opTrue));
+    const CScript scriptSig = CScript() << ToByteVector(opTrue);
+    const std::vector<uint8_t> sigBytes(scriptSig.begin(), scriptSig.end());
+    const std::vector<uint8_t> spkBytes(spk.begin(), spk.end());
+
+    auto builder = v7_test::new_builder();
+    builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
+    builder->add_legacy_input(std::array<uint8_t, 32>{1}, 0, {sigBytes.data(), sigBytes.size()}, 0xffffffff, 1000);
+    builder->add_legacy_output(1000, {spkBytes.data(), spkBytes.size()});
+    const auto bytes = builder->build();
+    CDataStream ss(
+        reinterpret_cast<const char*>(bytes.data()),
+        reinterpret_cast<const char*>(bytes.data() + bytes.size()),
+        SER_NETWORK, PROTOCOL_VERSION);
+    CTransaction v7Tx;
+    ss >> v7Tx;
+    BOOST_REQUIRE(v7Tx.IsV7());
+
+    try {
+        CallRPC("fundrawtransaction " + EncodeHexTx(v7Tx));
+        BOOST_ERROR("fundrawtransaction accepted a v7 transaction");
+    } catch (const std::runtime_error& e) {
+        BOOST_CHECK_EQUAL(e.what(), std::string("fundrawtransaction does not support v7 transactions"));
+    }
+}
 
 BOOST_AUTO_TEST_SUITE_END()
