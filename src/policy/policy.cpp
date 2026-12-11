@@ -146,10 +146,13 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const CChainParam
             return false;
         }
     }
-    for (const CTxOut& pqOut : tx.GetPqOutputs()) {
-        if (pqOut.IsPqDust()) {
-            reason = "dust";
-            return false;
+    if (tx.IsV7()) {
+        const CAmount pqDustThreshold = CTxOut::GetPqDustThreshold();
+        for (const auto& pqOut : tx.GetV7().GetShape().pq_outputs) {
+            if (pqOut.value < pqDustThreshold) {
+                reason = "dust";
+                return false;
+            }
         }
     }
 

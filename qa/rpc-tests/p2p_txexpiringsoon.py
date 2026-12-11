@@ -147,12 +147,6 @@ class TxExpiringSoonTest(BitcoinTestFramework):
         # Reconnect node 2 to the network
         connect_nodes_bi(self.nodes, 0, 2)
 
-        # Set up test node for node 2
-        testnode2 = TestNode()
-        connections.append(NodeConn('127.0.0.1', p2p_port(2), self.nodes[2],
-                                    testnode2, "regtest", SAPLING_PROTO_VERSION))
-        testnode2.add_connection(connections[-1])
-
         # Verify block count
         sync_blocks(self.nodes[:3])
         assert_equal(self.nodes[0].getblockcount(), 201)
