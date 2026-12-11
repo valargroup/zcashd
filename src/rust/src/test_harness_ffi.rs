@@ -193,6 +193,7 @@ pub(crate) struct V7TestBuilder {
     ironwood_outputs: Option<(Vec<u64>, bool)>,
     signed_ironwood: Option<V7TestSignedOrchard>,
     coinbase: Option<V7TestCoinbase>,
+    miner_poll: Option<([u8; 16], Vec<u8>, Vec<u8>)>,
     delta_overrides: Vec<(u32, i64)>,
     flag_overrides: Vec<(u32, u8)>,
     sapling_copy: Option<sapling::Bundle<sapling::bundle::Authorized, ZatBalance>>,
@@ -246,6 +247,7 @@ pub(crate) fn test_only_v7_builder() -> Box<V7TestBuilder> {
         ironwood_outputs: None,
         signed_ironwood: None,
         coinbase: None,
+        miner_poll: None,
         delta_overrides: vec![],
         flag_overrides: vec![],
         sapling_copy: None,
@@ -602,6 +604,20 @@ impl V7TestBuilder {
         });
     }
 
+    /// Attaches a miner poll response to the coinbase bundle.
+    pub(crate) fn set_miner_poll(
+        &mut self,
+        poll_digest: [u8; 16],
+        signal_codes: &[u8],
+        levels_of_support: &[u8],
+    ) {
+        self.miner_poll = Some((
+            poll_digest,
+            signal_codes.to_vec(),
+            levels_of_support.to_vec(),
+        ));
+    }
+
     /// Sets the Orchard-protocol flags byte of `bundle_type` (3 = Orchard, 4 = Ironwood),
     /// overriding the default `0b011` (spends and outputs enabled).
     pub(crate) fn set_bundle_flags(&mut self, bundle_type: u32, flags: u8) {
@@ -654,7 +670,10 @@ impl V7TestBuilder {
         };
         use zcash_primitives::transaction::{
             components::orchard as orchard_serialization,
-            v7::{CoinbaseBundle, LockboxDeposit, LockboxId, PqParts, PqTxIn, PqTxOut, V7Fields},
+            v7::{
+                CoinbaseBundle, LockboxDeposit, LockboxId, MinerPoll, MinerSignal, PqParts, PqTxIn,
+                PqTxOut, V7Fields,
+            },
             TransactionData,
         };
         use zcash_protocol::{
@@ -737,6 +756,26 @@ impl V7TestBuilder {
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
+            let miner_poll = match &self.miner_poll {
+                Some((poll_digest, codes, levels)) => {
+                    if codes.len() != levels.len() {
+                        return Err(
+                            "signal_codes and levels_of_support must have the same length".into(),
+                        );
+                    }
+                    let signals = codes
+                        .iter()
+                        .copied()
+                        .zip(levels.iter().copied())
+                        .map(|(signal_code, level_of_support)| MinerSignal {
+                            signal_code,
+                            level_of_support,
+                        })
+                        .collect();
+                    Some(MinerPoll::new(signals, *poll_digest).map_err(|e| format!("{:?}", e))?)
+                }
+                None => None,
+            };
             let deposited: u64 = cb.deposits.iter().map(|d| d.1).sum();
             fields.coinbase_bundle = Some(
                 CoinbaseBundle::new(
@@ -744,7 +783,7 @@ impl V7TestBuilder {
                     zats(cb.block_subsidy)?,
                     deposits,
                     cb.coinbase_data.clone(),
-                    None,
+                    miner_poll,
                 )
                 .map_err(|e| e.to_string())?,
             );

@@ -283,3 +283,50 @@ TEST(NU8Bridge, PanicBecomesAStateError) {
     }), rust::Error);
     EXPECT_FALSE(otherState.IsError());
 }
+
+// Lane rpc-1 (nu8-336, nu8-338): the entry points that the RPCs call run under the guard
+// (D-16), and the PQ lookup strings round-trip through Common's `pq_lookup`.
+TEST(NU8Bridge, RpcEntriesRunUnderTheGuard)
+{
+    auto builder = v7_test::new_builder();
+    builder->set_header(NU8_BRANCH_ID, 0);
+    const std::vector<uint8_t> opTrue{0x51};
+    std::array<uint8_t, 32> prevout;
+    prevout.fill(1);
+    builder->add_legacy_input(prevout, 0, {opTrue.data(), opTrue.size()}, 0xffffffff, 1000);
+    builder->add_pq_output(1000, v7_test::pq_commitment(0));
+    const auto bytes = builder->build();
+    CDataStream ss(
+        reinterpret_cast<const char*>(bytes.data()),
+        reinterpret_cast<const char*>(bytes.data() + bytes.size()),
+        SER_NETWORK, PROTOCOL_VERSION);
+    CTransaction tx;
+    ss >> tx;
+    ASSERT_TRUE(tx.IsV7());
+    const auto fields = tx.GetV7().GetTx().rpc_fields();
+    ASSERT_EQ(fields.pq_output_parameter_sets.size(), 1u);
+    EXPECT_EQ(std::string(fields.pq_output_parameter_sets[0]), "bonsai");
+    EXPECT_TRUE(fields.pq_input_scripts.empty());
+    EXPECT_FALSE(fields.has_miner_poll);
+    ExpectPanicError("v7::Tx::rpc_fields", [&] { tx.GetV7().GetTx().rpc_fields(); });
+
+    std::array<uint8_t, 34> key{};
+    key[1] = 1; // Bonsai
+    const std::string encoded(insight::encode_pq_lookup("regtest", key));
+    const auto parsed = insight::parse_pq_lookup("regtest", encoded);
+    EXPECT_TRUE(parsed.is_pq_address);
+    EXPECT_TRUE(parsed.has_lock);
+    EXPECT_EQ(parsed.key, key);
+    // A transparent address is not a PQ address, and the caller parses it as one.
+    EXPECT_FALSE(insight::parse_pq_lookup("regtest", "tmYXBYJj1K7vhejSec5osXK2QsGa5MTisUQ").is_pq_address);
+    // An undefined scheme names no coins.
+    key[1] = 7;
+    const auto unknown = insight::parse_pq_lookup("regtest", std::string(insight::encode_pq_lookup("regtest", key)));
+    EXPECT_TRUE(unknown.is_pq_address);
+    EXPECT_FALSE(unknown.has_lock);
+    // Another network's PQ address is an error, not a transparent address.
+    EXPECT_THROW(insight::parse_pq_lookup("main", encoded), rust::Error);
+
+    ExpectPanicError("insight::parse_pq_lookup", [&] { insight::parse_pq_lookup("regtest", encoded); });
+    ExpectPanicError("insight::encode_pq_lookup", [&] { insight::encode_pq_lookup("regtest", key); });
+}

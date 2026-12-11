@@ -11,6 +11,7 @@ use crate::{
     builder_ffi::shielded_signature_digest,
     bundlecache::init as bundlecache_init,
     ffi_guard::{test_only_arm_panic, test_only_disarm_panic, test_only_panic_in_guard},
+    insight_ffi::{encode_pq_lookup, parse_pq_lookup},
     merkle_frontier::{new_orchard, orchard_empty_root, parse_orchard, Orchard, OrchardWallet},
     note_encryption::{
         try_sapling_note_decryption, try_sapling_output_recovery, DecryptedSaplingOutput,
@@ -516,6 +517,46 @@ pub(crate) mod ffi {
         lockbox_deposits: Vec<LockboxDeposit>,
     }
 
+    /// One `mValuePoolDeltas` entry of a v7 transaction: a bundle's nonzero change to the
+    /// transparent transaction value pool.
+    #[namespace = "v7"]
+    struct ValuePoolDeltaEntry {
+        bundle_type: u32,
+        bundle_variant: u32,
+        value: i64,
+    }
+
+    /// One signal of a miner's poll response in a v7 coinbase bundle.
+    #[namespace = "v7"]
+    struct MinerSignal {
+        signal_code: u8,
+        level_of_support: u8,
+    }
+
+    /// The `scriptSig` of one PQ input.
+    #[namespace = "v7"]
+    struct PqInputScript {
+        script: Vec<u8>,
+    }
+
+    /// The fields of a v7 transaction that the verbose transaction RPCs show beyond
+    /// `V7Shape`, as Zakura shows them (zakura #2921, #2814, #2910).
+    ///
+    /// `pq_input_scripts` and `pq_output_parameter_sets` follow the order of
+    /// `V7Shape::pq_inputs` and `V7Shape::pq_outputs`. `value_pool_deltas` holds the
+    /// `mValuePoolDeltas` entries in encoding order. The coinbase fields are empty for a
+    /// transaction that is not a coinbase, and `poll_digest` is zero without a poll.
+    #[namespace = "v7"]
+    struct V7RpcFields {
+        pq_input_scripts: Vec<PqInputScript>,
+        pq_output_parameter_sets: Vec<String>,
+        value_pool_deltas: Vec<ValuePoolDeltaEntry>,
+        coinbase_data: Vec<u8>,
+        has_miner_poll: bool,
+        poll_digest: [u8; 16],
+        miner_signals: Vec<MinerSignal>,
+    }
+
     // The v7 transaction surface, implemented in `v7_ffi.rs`. Each function is a stub
     // that returns an error until its owning lane fills it in.
     #[namespace = "v7"]
@@ -529,6 +570,7 @@ pub(crate) mod ffi {
         fn box_clone(self: &Tx) -> Result<Box<Tx>>;
         fn recursive_dynamic_usage(self: &Tx) -> usize;
         fn shape(self: &Tx) -> Result<V7Shape>;
+        fn rpc_fields(self: &Tx) -> Result<V7RpcFields>;
         fn legacy_transparent(self: &Tx) -> Result<Vec<u8>>;
         fn sapling_bundle(self: &Tx) -> Result<Box<SaplingBundle>>;
         fn orchard_bundle(self: &Tx) -> Result<Box<Bundle>>;
@@ -558,6 +600,21 @@ pub(crate) mod ffi {
     struct V7TestDigest {
         label: String,
         digest: [u8; 32],
+    }
+
+    /// The 34-byte lookup key of a PQ address, `format || scheme || commitment`, which is
+    /// the script of the PQ coins it names (`insight_ffi.rs`, nu8-338).
+    #[namespace = "insight"]
+    struct PqLookupKey {
+        is_pq_address: bool,
+        has_lock: bool,
+        key: [u8; 34],
+    }
+
+    #[namespace = "insight"]
+    extern "Rust" {
+        fn parse_pq_lookup(network: &str, s: &str) -> Result<PqLookupKey>;
+        fn encode_pq_lookup(network: &str, key: &[u8; 34]) -> Result<String>;
     }
 
     // Test-only v7 transaction builder (`test_harness_ffi.rs`).
@@ -671,6 +728,12 @@ pub(crate) mod ffi {
             deposit_values: &[u64],
             fees: u64,
             coinbase_data: &[u8],
+        );
+        fn set_miner_poll(
+            self: &mut V7TestBuilder,
+            poll_digest: [u8; 16],
+            signal_codes: &[u8],
+            levels_of_support: &[u8],
         );
         fn set_delta(self: &mut V7TestBuilder, bundle_type: u32, value: i64);
         fn copy_shielded_bundles(self: &mut V7TestBuilder, tx: &[u8]) -> Result<()>;
