@@ -626,8 +626,12 @@ BOOST_AUTO_TEST_CASE(v7_signed_sapling_pq_mempool_and_block)
 
     Fund();
     const CAmount pqValue = 50000;
+    const CAmount pqOutputValue = 30000;
     const CAmount fee = 20000;
-    const CAmount saplingOutputValue = 15000;
+    // ZIP 219 forbids negative Sapling valueBalance in v7 (SaplingBalanceNegative), so use
+    // zero-value Sapling outputs while still exercising real proofs and binding signatures
+    // over the spent PQ coin.
+    const CAmount saplingOutputValue = 0;
     const auto fundPq = V7({FundCoin(0)}, {}, {fundValue - pqValue}, {pqValue});
     MineRequired({fundPq});
     const COutPoint pqOut(Txid(fundPq), 1);
@@ -651,6 +655,7 @@ BOOST_AUTO_TEST_CASE(v7_signed_sapling_pq_mempool_and_block)
         builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
         builder->add_pq_input(
             HashBytes(pqOut.hash), pqOut.n, {pqSig.data(), pqSig.size()}, SEQUENCE_FINAL, pqValue);
+        builder->add_pq_output(pqOutputValue, nu8_pq::CommitmentTo(OpOneBody()));
         builder->set_fee(fee);
         builder->set_signed_sapling_outputs(
             2, saplingOutputValue, {legacyBytes.data(), legacyBytes.size()}, {pqBytes.data(), pqBytes.size()});
@@ -759,6 +764,7 @@ BOOST_AUTO_TEST_CASE(v7_signed_sapling_pq_mempool_and_block)
     BOOST_CHECK(!mempool.exists(Txid(validTx)));
     BOOST_CHECK_EQUAL(mempool.size(), size_t(0));
     BOOST_CHECK_EQUAL(TipCoin(pqOut), Kind::None);
+    BOOST_CHECK_EQUAL(TipCoin(COutPoint(Txid(validTx), 0)), Kind::Pq);
     {
         LOCK(cs_main);
         BOOST_REQUIRE(chainActive.Tip()->nChainSaplingValue.has_value());
