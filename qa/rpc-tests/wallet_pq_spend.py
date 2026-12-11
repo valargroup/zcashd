@@ -15,7 +15,7 @@ Sapling. From NU8 it funds its first PQ coin from that P2PKH coin (case-184). zc
 follows zakurad over the sidecar link with one `-connect`, as `wallet_ironwood_payouts.py`
 runs it.
 
-The script needs a zakurad with NU8 (Zakura b613f680f9 or later). The upstream RPC harness
+The script needs a zakurad with NU8 (Zakura v1.9.3 or later). The upstream RPC harness
 is disabled in this sidecar build, so the script runs both nodes directly.
 """
 import argparse

@@ -12,11 +12,14 @@ REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
 
 def lock(commit="aaaa", zpq="0.4.0-rc.2", extra="", transparent_source=None,
-         zpq_source=REGISTRY, zpq_checksum="default"):
+         zpq_source=REGISTRY, zpq_checksum="default", common_source=None, common_checksum="c"):
     """A Cargo.lock with two Common crates and the four audited crypto crates."""
-    common_url = COMMON.format(commit)
+    common_url = COMMON.format(commit) if common_source is None else common_source
+    p_checksum_line = 'checksum = "{}-p"\n'.format(common_checksum) if common_url == REGISTRY else ""
     t_src = common_url if transparent_source is None else transparent_source
     t_source_line = 'source = "{}"\n'.format(t_src) if t_src else ""
+    if t_src == REGISTRY:
+        t_source_line += 'checksum = "{}-t"\n'.format(common_checksum)
     zpq_source_line = 'source = "{}"\n'.format(zpq_source) if zpq_source else ""
     if zpq_checksum == "default":
         zpq_checksum = "z-{}".format(zpq) if zpq_source == REGISTRY else None
@@ -28,7 +31,7 @@ version = 4
 name = "zakura-primitives"
 version = "0.28.0"
 source = "{common}"
-dependencies = ["zakura-transparent 7.0.0-alpha.5"]
+{p_checksum}dependencies = ["zakura-transparent 7.0.0-alpha.5"]
 
 [[package]]
 name = "zakura-transparent"
@@ -58,6 +61,7 @@ source = "{registry}"
 checksum = "k14"
 {extra}""".format(
         common=common_url,
+        p_checksum=p_checksum_line,
         t_source=t_source_line,
         registry=REGISTRY,
         zpq=zpq,
@@ -70,6 +74,13 @@ checksum = "k14"
 class CheckTest(unittest.TestCase):
     def test_identical_locks_pass(self):
         self.assertEqual(audit(lock(), lock()), [])
+
+    def test_common_from_crates_io_with_the_same_checksums_passes(self):
+        self.assertEqual(audit(lock(common_source=REGISTRY), lock(common_source=REGISTRY)), [])
+
+    def test_common_from_crates_io_with_another_checksum_fails(self):
+        problems = audit(lock(common_source=REGISTRY, common_checksum="x"), lock(common_source=REGISTRY))
+        self.assertTrue(any("zakura-primitives" in p for p in problems), problems)
 
     def test_another_common_commit_fails(self):
         self.assertTrue(audit(lock(commit="bbbb"), lock()))

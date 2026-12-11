@@ -5,8 +5,10 @@ zcashd-compat must link the same consensus code as Zakura (decision D-6). This s
 compares the consensus crates in zcashd-compat's Cargo.lock with those in Zakura's
 Cargo.lock at ZAKURA_COMMIT, and exits 1 on any difference:
 
-- every Common crate (source git+https://github.com/zakura-core/common) must come from
-  the same Common commit in both locks, and every crate that either lock takes from
+- every Common crate (source git+https://github.com/zakura-core/common, or a zakura-*
+  crate from crates.io, where Common publishes its releases) must come from the same
+  Common commit, or from crates.io with the same checksum, in both locks, and every
+  crate that either lock takes from
   Common must resolve from Common with the same (version, commit) in both locks (whenever
   present in both);
 - each crate in AUDITED that Common's crates depend on must resolve to the same set of
@@ -27,11 +29,12 @@ import tomllib
 import urllib.error
 import urllib.request
 
-# Zakura main at #2975 (2026-12-09), which pins Common 38ce631413.
-ZAKURA_COMMIT = "b613f680f920c3d5eea331705962a2d79ad4859a"
-ZAKURA_LOCK_SHA256 = "922bd5ad39693bf499b913d2eca3d45b86a6c2ce656d782bb189267127bca413"
+# Zakura v1.9.3 (2026-12-11), which uses the crates.io Common 7.0.0-alpha.8 release.
+ZAKURA_COMMIT = "99d73e90c2566bc3f414b837f81979f76605966b"
+ZAKURA_LOCK_SHA256 = "23ab129181a40db628aa2c131dc96d4f3804841430a02c4faccd21ac676a8bda"
 ZAKURA_LOCK_URL = "https://raw.githubusercontent.com/zakura-core/zakura/{}/Cargo.lock"
 
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 COMMON_SOURCE_RE = re.compile(
     r"^git\+https://github\.com/zakura-core/common(?:\.git)?(?:\?[^#]*)?#.+"
 )
@@ -44,18 +47,29 @@ def load(text):
 
 
 def is_common(package):
-    return bool(COMMON_SOURCE_RE.match(package.get("source") or ""))
+    """Whether a package comes from Common's git repository or is a published zakura-* crate."""
+    source = package.get("source") or ""
+    return bool(COMMON_SOURCE_RE.match(source)) or (
+        source == CRATES_IO and package.get("name", "").startswith("zakura-"))
 
 
 def common_commit(package):
-    """The commit of a git source, which Cargo.lock writes after '#'."""
+    """The commit of a git source, which Cargo.lock writes after '#', or "crates.io"."""
+    if package["source"] == CRATES_IO:
+        return "crates.io"
     return package["source"].rsplit("#", 1)[1]
 
 
 def common_entry(package):
-    """Normalized (version, origin) for a package expected to come from Common."""
+    """Normalized (version, origin) for a package expected to come from Common.
+
+    A crates.io release is identified by its checksum, as a git source is by its commit.
+    """
     if is_common(package):
-        return (package["version"], "common:" + common_commit(package))
+        origin = common_commit(package)
+        if origin == "crates.io":
+            origin += ":" + (package.get("checksum") or "")
+        return (package["version"], "common:" + origin)
     return (package["version"], package.get("source") or "<path>")
 
 

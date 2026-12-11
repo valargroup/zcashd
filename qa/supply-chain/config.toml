@@ -792,6 +792,156 @@ notes = "Introduced by the move to the Common rev Zakura pins (38ce631413); reta
 version = "3.0.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.zakura-address]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-bellman]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-bento]]
+version = "0.1.0"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-bento-core]]
+version = "0.1.0"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-bento-macros]]
+version = "0.1.0"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-bls12-381]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-equihash]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-halo2-gadgets]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-halo2-poseidon]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-halo2-proofs]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-jubjub]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-note-encryption]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-orchard]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-orchard-legacy]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-pairing]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-pasta-curves]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-primitives]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-proofs]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-protocol]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-reddsa]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-redjubjub]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-sapling-crypto]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-sensei]]
+version = "0.2.0-rc.1"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-sensei-artifacts]]
+version = "0.3.0-rc.1"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-sensei-macros]]
+version = "0.1.2-rc.1"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-sensei-shared]]
+version = "0.3.0-rc.1"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-sinsemilla]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-transparent]]
+version = "7.0.0-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-udon]]
+version = "0.4.0-rc.1"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
+[[exemptions.zakura-zcash-script]]
+version = "0.0.4-alpha.8"
+criteria = "safe-to-deploy"
+notes = "Common 7.0.0-alpha.8 from crates.io, the release Zakura v1.9.3 links; retain this exact-version exemption pending dedicated review."
+
 [[exemptions.zcash_history]]
 version = "0.5.0"
 criteria = "safe-to-deploy"
