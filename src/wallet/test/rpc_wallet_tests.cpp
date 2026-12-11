@@ -1856,4 +1856,63 @@ BOOST_AUTO_TEST_CASE(fundrawtransaction_refuses_v7)
     }
 }
 
+BOOST_AUTO_TEST_CASE(rpc_walletpassphrase_relocks_on_error)
+{
+    SecureString strWalletPass;
+    strWalletPass.reserve(100);
+    strWalletPass = "pq-timer-pass";
+
+    PushCurrentDirectory push_dir(GetArg("-datadir", "/tmp/thisshouldnothappen"));
+    BOOST_REQUIRE(pwalletMain->EncryptWallet(strWalletPass));
+    BOOST_REQUIRE(pwalletMain->IsLocked());
+
+    // 1. Without a timer interface registered, RPCRunLater throws and walletpassphrase must
+    //    re-lock the wallet rather than leaving it unlocked with no auto-lock timer.
+    BOOST_CHECK_THROW(CallRPC("walletpassphrase pq-timer-pass 60"), std::runtime_error);
+    BOOST_CHECK(pwalletMain->IsLocked());
+    BOOST_CHECK_EQUAL(nWalletUnlockTime, 0);
+
+    // 2. With a timer interface registered, arming the timer happens before
+    //    RescanForPqWatchKeys(); if the rescan throws (e.g. unreadable block on disk),
+    //    walletpassphrase still re-locks the wallet and resets nWalletUnlockTime.
+    struct DummyTimer : public RPCTimerBase {};
+    struct RecordingTimerInterface : public RPCTimerInterface {
+        int armedCount = 0;
+        const char* Name() override { return "test-recording-timer"; }
+        RPCTimerBase* NewTimer(std::function<void(void)>&, int64_t) override
+        {
+            armedCount++;
+            return new DummyTimer();
+        }
+    } timerInterface;
+    struct ScopedTimerInterface {
+        RPCTimerInterface* iface;
+        explicit ScopedTimerInterface(RPCTimerInterface* i) : iface(i) { RPCRegisterTimerInterface(iface); }
+        ~ScopedTimerInterface() { RPCUnregisterTimerInterface(iface); }
+    } scopedTimer(&timerInterface);
+
+    CBlock fakeBlock;
+    fakeBlock.nTime = GetTime();
+    uint256 fakeHash = fakeBlock.GetHash();
+    CBlockIndex fakeIndex(fakeBlock);
+    fakeIndex.phashBlock = &fakeHash;
+    fakeIndex.nHeight = 0;
+    fakeIndex.nStatus = BLOCK_HAVE_DATA; // triggers ReadBlockFromDisk failure (invalid disk pos)
+    CBlockIndex* prevTip = chainActive.Tip();
+    chainActive.SetTip(&fakeIndex);
+    struct RestoreTip {
+        CBlockIndex* prev;
+        ~RestoreTip() { chainActive.SetTip(prev); }
+    } restoreTip{prevTip};
+
+    {
+        LOCK(pwalletMain->cs_wallet);
+        pwalletMain->nPqRescanHeight = 0;
+    }
+    BOOST_CHECK_THROW(CallRPC("walletpassphrase pq-timer-pass 60"), std::runtime_error);
+    BOOST_CHECK_EQUAL(timerInterface.armedCount, 1);
+    BOOST_CHECK(pwalletMain->IsLocked());
+    BOOST_CHECK_EQUAL(nWalletUnlockTime, 0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

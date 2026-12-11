@@ -2172,26 +2172,34 @@ UniValue walletpassphrase(const UniValue& params, bool fHelp)
     // Alternately, find a way to make params[0] mlock()'d to begin with.
     strWalletPass = params[0].get_str().c_str();
 
-    if (strWalletPass.length() > 0)
-    {
-        if (!pwalletMain->Unlock(strWalletPass))
-            throw JSONRPCError(RPC_WALLET_PASSPHRASE_INCORRECT, "Error: The wallet passphrase entered was incorrect.");
-    }
-    else
+    if (strWalletPass.length() == 0)
         throw runtime_error(
             "walletpassphrase <passphrase> <timeout>\n"
             "Stores the wallet decryption key in memory for <timeout> seconds.");
 
-    // No need to check return values, because the wallet was unlocked above
-    pwalletMain->UpdateNullifierNoteMap();
-    pwalletMain->TopUpKeyPool();
-    // Find the payments to PQ keys that the unlock derived (ZIP 333 "Window").
-    pwalletMain->RescanForPqWatchKeys();
-
     int64_t nSleepTime = params[1].get_int64();
-    LOCK(cs_nWalletUnlockTime);
-    nWalletUnlockTime = GetTime() + nSleepTime;
-    RPCRunLater("lockwallet", boost::bind(LockWallet, pwalletMain), nSleepTime);
+
+    if (!pwalletMain->Unlock(strWalletPass))
+        throw JSONRPCError(RPC_WALLET_PASSPHRASE_INCORRECT, "Error: The wallet passphrase entered was incorrect.");
+
+    try {
+        // Arm the auto-lock timer before post-unlock work so a rescan failure
+        // cannot leave the wallet unlocked without a lock timer.
+        {
+            LOCK(cs_nWalletUnlockTime);
+            nWalletUnlockTime = GetTime() + nSleepTime;
+            RPCRunLater("lockwallet", boost::bind(LockWallet, pwalletMain), nSleepTime);
+        }
+
+        // No need to check return values, because the wallet was unlocked above
+        pwalletMain->UpdateNullifierNoteMap();
+        pwalletMain->TopUpKeyPool();
+        // Find the payments to PQ keys that the unlock derived (ZIP 333 "Window").
+        pwalletMain->RescanForPqWatchKeys();
+    } catch (...) {
+        LockWallet(pwalletMain);
+        throw;
+    }
 
     return NullUniValue;
 }
