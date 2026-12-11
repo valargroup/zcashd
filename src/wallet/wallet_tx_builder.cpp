@@ -72,6 +72,7 @@ CalcZIP317Fee(
         const std::optional<SpendableInputs>& inputs,
         const std::vector<ResolvedPayment>& payments,
         const std::optional<ChangeAddress>& changeAddr,
+        bool nu8Active,
         uint32_t consensusBranchId)
 {
     std::vector<CTxOut> vout{};
@@ -142,7 +143,9 @@ CalcZIP317Fee(
         saplingOutputs = std::max<size_t>(saplingOutputs, 2);
     }
     // ZIP 317 counts PQ inputs and outputs at their encoded sizes, with the legacy ones
-    // (ZIP 273 "Fees").
+    // (ZIP 273 "Fees"). From NU8 the count follows Common's wallet: 160 input bytes per
+    // action, and a sighash record for each legacy input whichever version is built
+    // (`FeeRule::fee_required`, `InputSize::for_legacy_spend_at`).
     size_t logicalActionCount = CalculateLogicalActionCount(
             vin,
             vout,
@@ -151,7 +154,9 @@ CalcZIP317Fee(
             saplingOutputs,
             PadCount(std::max(orchardInputCount, orchardOutputCount)),
             pqInputScriptSizes,
-            pqOutputCount);
+            pqOutputCount,
+            nu8Active ? V7_SIGHASH_INFO_SIZE : 0,
+            nu8Active ? TRANSPARENT_INPUT_BYTES_PER_ACTION : P2PKH_STANDARD_INPUT_SIZE);
 
     return CalculateConventionalFee(logicalActionCount);
 }
@@ -417,7 +422,7 @@ ResolveNetPayment(
                     pqActive,
                     v7Spendable)
                 .and_then([&](const auto& rpayment) {
-                    auto finalFee = fee.value_or(CalcZIP317Fee(wallet, spendable, {rpayment}, std::nullopt, consensusBranchId));
+                    auto finalFee = fee.value_or(CalcZIP317Fee(wallet, spendable, {rpayment}, std::nullopt, nu8Active, consensusBranchId));
                     return ValidateAmount(spendable, finalFee)
                         .and_then([&](void) {
                             return ResolvePayment(
@@ -988,6 +993,7 @@ CAmount GetConstrainedFee(
         const std::optional<SpendableInputs>& inputs,
         const std::vector<ResolvedPayment>& payments,
         const std::optional<ChangeAddress>& changeAddr,
+        bool nu8Active,
         uint32_t consensusBranchId)
 {
     // We know that minRelayFee <= MINIMUM_FEE <= conventional_fee, so we can use an arbitrary
@@ -996,7 +1002,7 @@ CAmount GetConstrainedFee(
     constexpr unsigned int DUMMY_TX_SIZE = 1;
 
     return CWallet::ConstrainFee(
-            CalcZIP317Fee(wallet, inputs, payments, changeAddr, consensusBranchId),
+            CalcZIP317Fee(wallet, inputs, payments, changeAddr, nu8Active, consensusBranchId),
             DUMMY_TX_SIZE);
 }
 
@@ -1054,6 +1060,7 @@ SelectWithinUnpaidActionLimit(
         CAmount sendAmount,
         CAmount dustThreshold,
         bool allowOrchard,
+        bool nu8Active,
         uint32_t consensusBranchId)
 {
     if (nTxUnpaidActionLimit <= 0) {
@@ -1071,7 +1078,7 @@ SelectWithinUnpaidActionLimit(
     // with at least GRACE_ACTIONS). Because MARGINAL_FEE >= MEMPOOL_MARGINAL_FEE (400),
     // staying within nTxUnpaidActionLimit here also satisfies CTxMemPoolEntry::GetUnpaidActionCount.
     CAmount conventionalFee =
-        GetConstrainedFee(wallet, selected, resolved.GetResolvedPayments(), std::nullopt, consensusBranchId);
+        GetConstrainedFee(wallet, selected, resolved.GetResolvedPayments(), std::nullopt, nu8Active, consensusBranchId);
     if (fee >= conventionalFee) {
         return std::nullopt;
     }
@@ -1110,7 +1117,7 @@ WalletTxBuilder::IterateLimit(
     SpendableInputs spendableMut;
 
     auto previousFee = MINIMUM_FEE;
-    auto updatedFee = GetConstrainedFee(wallet, std::nullopt, resolved.GetResolvedPayments(), std::nullopt, consensusBranchId);
+    auto updatedFee = GetConstrainedFee(wallet, std::nullopt, resolved.GetResolvedPayments(), std::nullopt, nu8Active, consensusBranchId);
     // This is used to increase the target amount just enough (generally by 0 or 1) to force
     // selection of additional notes.
     CAmount bumpTargetAmount{0};
@@ -1175,10 +1182,11 @@ WalletTxBuilder::IterateLimit(
                         spendableMut,
                         resolved.GetResolvedPayments(),
                         changeAmount > 0 ? changeAddr : std::nullopt,
+                        nu8Active,
                         consensusBranchId);
             } else {
                 if (auto underpaid = SelectWithinUnpaidActionLimit(
-                        wallet, spendable, resolved, sendAmount, dustThreshold, allowOrchard, consensusBranchId)) {
+                        wallet, spendable, resolved, sendAmount, dustThreshold, allowOrchard, nu8Active, consensusBranchId)) {
                     return underpaid;
                 }
                 return tl::make_unexpected(
@@ -1226,7 +1234,7 @@ WalletTxBuilder::IterateLimit(
         if (otherChange.has_value() && !isSaplingChange(otherChange.value())) {
             auto otherFee = GetConstrainedFee(
                     wallet, spendableMut, resolved.GetResolvedPayments(), otherChange.value(),
-                    consensusBranchId);
+                    nu8Active, consensusBranchId);
             auto otherChangeAmount = spendableMut.Total() - sendAmount - otherFee;
             if (otherChangeAmount > dustThreshold) {
                 changeAddr = otherChange.value();
@@ -1383,7 +1391,7 @@ WalletTxBuilder::ResolveInputsAndPayments(
                 //       adding the change payment. We can remove this check and make the later one
                 //       unconditional once that’s fixed.
                 auto conventionalFee =
-                    CalcZIP317Fee(wallet, spendableMut, resolved.GetResolvedPayments(), changeAddr, consensusBranchId);
+                    CalcZIP317Fee(wallet, spendableMut, resolved.GetResolvedPayments(), changeAddr, nu8Active, consensusBranchId);
                 if (finalFee > EXPLICIT_FEE_RATIO_CAP * conventionalFee) {
                     return tl::make_unexpected(AbsurdFeeError(conventionalFee, finalFee));
                 }
@@ -1400,7 +1408,7 @@ WalletTxBuilder::ResolveInputsAndPayments(
                 }
             } else {
                 auto conventionalFee =
-                    CalcZIP317Fee(wallet, spendableMut, resolved.GetResolvedPayments(), std::nullopt, consensusBranchId);
+                    CalcZIP317Fee(wallet, spendableMut, resolved.GetResolvedPayments(), std::nullopt, nu8Active, consensusBranchId);
                 if (finalFee > EXPLICIT_FEE_RATIO_CAP * conventionalFee) {
                     return tl::make_unexpected(AbsurdFeeError(conventionalFee, finalFee));
                 }
