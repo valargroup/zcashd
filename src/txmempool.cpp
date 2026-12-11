@@ -229,6 +229,57 @@ bool CTxMemPool::CalculateMemPoolAncestors(const CTxMemPoolEntry &entry, setEntr
     return true;
 }
 
+size_t CTxMemPool::CountPackage(const setEntries& starts, size_t limit) const
+{
+    AssertLockHeld(cs);
+    setEntries group;
+    std::vector<txiter> pending(starts.begin(), starts.end());
+    while (!pending.empty() && group.size() < limit) {
+        const txiter it = pending.back();
+        pending.pop_back();
+        if (!group.insert(it).second) {
+            continue;
+        }
+        for (const txiter& parent : GetMemPoolParents(it)) {
+            pending.push_back(parent);
+        }
+        for (const txiter& child : GetMemPoolChildren(it)) {
+            pending.push_back(child);
+        }
+    }
+    return group.size();
+}
+
+void CTxMemPool::RemoveOverfullPackages(const std::vector<uint256>& resurrected, size_t limit,
+                                        std::list<CTransaction>& removed)
+{
+    LOCK(cs);
+    const std::set<uint256> fromBlock(resurrected.begin(), resurrected.end());
+    for (const uint256& hash : resurrected) {
+        const txiter it = mapTx.find(hash);
+        if (it == mapTx.end() || CountPackage({it}, limit + 1) <= limit) {
+            continue;
+        }
+        std::vector<uint256> children;
+        for (const txiter& child : GetMemPoolChildren(it)) {
+            const uint256& childHash = child->GetTx().GetHash();
+            if (!fromBlock.count(childHash)) {
+                children.push_back(childHash);
+            }
+        }
+        for (const uint256& childHash : children) {
+            const txiter childIt = mapTx.find(childHash);
+            if (childIt == mapTx.end()) {
+                continue;
+            }
+            const CTransaction childTx = childIt->GetTx();
+            std::list<CTransaction> childRemoved;
+            remove(childTx, childRemoved, true);
+            removed.splice(removed.end(), childRemoved);
+        }
+    }
+}
+
 void CTxMemPool::UpdateAncestorsOf(bool add, txiter it, setEntries &setAncestors)
 {
     setEntries parentIters = GetMemPoolParents(it);
@@ -306,9 +357,7 @@ size_t CTxMemPoolEntry::GetUnpaidActionCount() const
     if (tx->IsCoinBase()) {
         return 0;
     } else {
-        return std::max(
-            int64_t {0},
-            (int64_t) std::max(GRACE_ACTIONS, tx->GetLogicalActionCount()) - (GetModifiedFee() / MARGINAL_FEE));
+        return CalculateMempoolUnpaidActionCount(tx->GetLogicalActionCount(), GetModifiedFee());
     }
 }
 
@@ -318,7 +367,7 @@ int128_t CTxMemPoolEntry::GetWeightRatio() const
     // ensure that the result will always be nonzero
     static_assert(WEIGHT_RATIO_SCALE > MAX_MONEY);
     return std::min(
-        (int128_t {WEIGHT_RATIO_SCALE} * std::max(CAmount {1}, GetModifiedFee())) / tx->GetConventionalFee(),
+        (int128_t {WEIGHT_RATIO_SCALE} * std::max(CAmount {1}, GetModifiedFee())) / tx->GetMempoolConventionalFee(),
         int128_t {WEIGHT_RATIO_SCALE} * WEIGHT_RATIO_CAP);
 }
 
@@ -654,11 +703,9 @@ void CTxMemPool::remove(const CTransaction &origTx, std::list<CTransaction>& rem
         }
         for (txiter it : setAllRemoves) {
             removed.push_back(it->GetTx());
+            limitSet->remove(it->GetTx().GetHash());
         }
         RemoveStaged(setAllRemoves);
-        for (CTransaction tx : removed) {
-            limitSet->remove(tx.GetHash());
-        }
     }
 }
 

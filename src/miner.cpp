@@ -700,7 +700,7 @@ void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
                   __func__,
                   iter->GetTx().GetHash().ToString(),
                   FormatMoney(iter->GetModifiedFee()),
-                  FormatMoney(iter->GetTx().GetConventionalFee()),
+                  FormatMoney(iter->GetTx().GetMempoolConventionalFee()),
                   iter->GetTxSize(),
                   iter->GetTx().GetLogicalActionCount(),
                   iter->GetUnpaidActionCount());

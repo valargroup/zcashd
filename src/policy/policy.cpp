@@ -102,6 +102,9 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const CChainParam
         }
     }
 
+    // `vin` holds only the legacy inputs, so the scriptSig rules below apply to them
+    // alone. A PQ input carries a signature larger than their size limit, and consensus
+    // already requires it to be push-only (ZIP 273 "Relay policy").
     for (const CTxIn& txin : tx.vin)
     {
         // Biggest 'standard' txin is a 15-of-15 P2SH multisig with compressed
@@ -118,6 +121,14 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const CChainParam
         if (!txin.scriptSig.IsPushOnly()) {
             reason = "scriptsig-not-pushonly";
             return false;
+        }
+    }
+    if (tx.IsV7()) {
+        for (const auto& input : tx.GetV7().GetShape().pq_inputs) {
+            if (input.script_size > MAX_STANDARD_PQ_SCRIPTSIG_SIZE) {
+                reason = "pq-scriptsig-size";
+                return false;
+            }
         }
     }
 
@@ -137,6 +148,15 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const CChainParam
         } else if (txout.IsDust()) {
             reason = "dust";
             return false;
+        }
+    }
+    if (tx.IsV7()) {
+        const CAmount pqDustThreshold = CTxOut::GetPqDustThreshold();
+        for (const auto& pqOut : tx.GetV7().GetShape().pq_outputs) {
+            if (pqOut.value < pqDustThreshold) {
+                reason = "dust";
+                return false;
+            }
         }
     }
 

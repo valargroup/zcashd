@@ -794,8 +794,9 @@ SelectWithinUnpaidActionLimit(
     if (fee <= 0) {
         return std::nullopt;
     }
-    // The same count as CTxMemPoolEntry::GetUnpaidActionCount: the conventional fee is
-    // MARGINAL_FEE per logical action, with at least GRACE_ACTIONS.
+    // Unpaid actions at the wallet's MARGINAL_FEE (1,000 zatoshis per logical action,
+    // with at least GRACE_ACTIONS). Because MARGINAL_FEE >= MEMPOOL_MARGINAL_FEE (400),
+    // staying within nTxUnpaidActionLimit here also satisfies CTxMemPoolEntry::GetUnpaidActionCount.
     CAmount conventionalFee =
         GetConstrainedFee(wallet, selected, resolved.GetResolvedPayments(), std::nullopt, consensusBranchId);
     if (fee >= conventionalFee) {
