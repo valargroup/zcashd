@@ -106,6 +106,9 @@ R0_HRP = 'uregtest'
 R2_HRP = 'zuregtest'
 R2_TI_HRP = 'turegtest'
 
+# Fixed WalletFeature::FEATURE_PQ constant from src/wallet/wallet.h.
+FEATURE_PQ = 6200250
+
 P2PKH = item(0x00, bytes(range(20)))
 PQ = item(0x04, bytes([1]) + bytes([0x11] * 32))
 EXPIRY_HEIGHT = item(0xe0, struct.pack('<I', 1000000))
@@ -153,131 +156,130 @@ def exercise(args, root):
     def validate(address):
         return node("z_validateaddress", address)
 
-    stack = ExitStack()
     if args.previous_zcashd:
         # case-209: a wallet that an older binary made opens in this one.
         with ExitStack() as old:
             start(old, args.previous_zcashd)
             node("z_getnewaccount")
-    start(stack, args.zcashd)
-    client_version = node("getnetworkinfo")["version"]
-
-    account = node("z_getnewaccount")["account"]
-    regular = node("z_getaddressforaccount", account, ["orchard"])
-    assert_equal(regular["diversifier_index"], 0)
-
-    # case-209: a wallet without PQ keys keeps its version.
-    version_before = node("getwalletinfo")["walletversion"]
-    assert version_before < client_version, (version_before, client_version)
-    if args.previous_zcashd:
-        stack.close()
-        with ExitStack() as old:
-            start(old, args.previous_zcashd)
-            assert_equal(node("getwalletinfo")["walletversion"], version_before)
+    with ExitStack() as stack:
         start(stack, args.zcashd)
+        client_version = node("getnetworkinfo")["version"]
 
-    # case-214: index 0 already showed Orchard 0, so the PQ address leaves it out.
-    assert_raises_message(
-        "pq_key_mode must be",
-        node, "z_getaddressforaccount", account, ["pq", "orchard"], None, "custody")
-    pq = node("z_getaddressforaccount", account, ["pq", "orchard"], None, "high-volume")
-    assert_equal(pq["diversifier_index"], 0)
-    assert_equal(pq["receiver_types"], ["pq"])
-    assert pq["address"].startswith(R2_TI_HRP + "1"), pq["address"]
-    assert_equal(set(node("z_listunifiedreceivers", pq["address"])), {"pq"})
+        account = node("z_getnewaccount")["account"]
+        regular = node("z_getaddressforaccount", account, ["orchard"])
+        assert_equal(regular["diversifier_index"], 0)
 
-    # case-209: the first PQ key raises the wallet version.
-    assert_equal(node("getwalletinfo")["walletversion"], client_version)
+        # case-209: a wallet without PQ keys keeps its version.
+        version_before = node("getwalletinfo")["walletversion"]
+        assert version_before < FEATURE_PQ <= client_version, (version_before, FEATURE_PQ, client_version)
+        if args.previous_zcashd:
+            stack.close()
+            with ExitStack() as old:
+                start(old, args.previous_zcashd)
+                assert_equal(node("getwalletinfo")["walletversion"], version_before)
+            start(stack, args.zcashd)
 
-    # A new account's PQ address holds Orchard at the same index.
-    account2 = node("z_getnewaccount")["account"]
-    pq2 = node("z_getaddressforaccount", account2, ["pq", "orchard"])
-    assert_equal(pq2["diversifier_index"], 0)
-    assert_equal(pq2["receiver_types"], ["orchard", "pq"])
-    assert_equal(set(node("z_listunifiedreceivers", pq2["address"])), {"orchard", "pq"})
-    # The default path then skips index 0.
-    assert_equal(node("z_getaddressforaccount", account2, ["orchard"])["diversifier_index"], 1)
+        # case-214: index 0 already showed Orchard 0, so the PQ address leaves it out.
+        assert_raises_message(
+            "pq_key_mode must be",
+            node, "z_getaddressforaccount", account, ["pq", "orchard"], None, "custody")
+        pq = node("z_getaddressforaccount", account, ["pq", "orchard"], None, "high-volume")
+        assert_equal(pq["diversifier_index"], 0)
+        assert_equal(pq["receiver_types"], ["pq"])
+        assert pq["address"].startswith(R2_TI_HRP + "1"), pq["address"]
+        assert_equal(set(node("z_listunifiedreceivers", pq["address"])), {"pq"})
 
-    # No new PQ receiver before a payment to the last one settles; an explicit index
-    # shows the issued address again.
-    assert_raises_message("no new PQ receiver", node, "z_getaddressforaccount", account, ["pq"])
-    assert_raises_message(
-        "is not an issued PQ index", node, "z_getaddressforaccount", account, ["pq"], 1)
-    assert_equal(node("z_getaddressforaccount", account, ["pq"], 0)["address"], pq["address"])
-    assert_raises_message(
-        'already uses PQ key mode "high-volume"',
-        node, "z_getaddressforaccount", account, ["pq"], 0, "regular")
-    assert_raises_message(
-        'can hold only the "pq" and "orchard"',
-        node, "z_getaddressforaccount", account2, ["pq", "sapling"])
-    assert_raises_message(
-        'pq_key_mode applies only to a "pq" address',
-        node, "z_getaddressforaccount", account2, ["orchard"], None, "regular")
+        # case-209: the first PQ key raises the wallet version to FEATURE_PQ.
+        assert_equal(node("getwalletinfo")["walletversion"], FEATURE_PQ)
 
-    # The wallet lists and recognises its PQ addresses.
-    listed = [
-        a["address"]
-        for source in node("listaddresses") if source["source"] == "mnemonic_seed"
-        for group in source.get("unified", [])
-        for a in group["addresses"]
-    ]
-    assert pq["address"] in listed and pq2["address"] in listed, listed
-    accounts = {a["account"]: [x["ua"] for x in a["addresses"]] for a in node("z_listaccounts")}
-    assert pq["address"] in accounts[account]
-    assert pq2["address"] in accounts[account2]
-    info = validate(pq2["address"])
-    assert_equal((info["isvalid"], info["address_type"], info["ismine"]), (True, "unified", True))
+        # A new account's PQ address holds Orchard at the same index.
+        account2 = node("z_getnewaccount")["account"]
+        pq2 = node("z_getaddressforaccount", account2, ["pq", "orchard"])
+        assert_equal(pq2["diversifier_index"], 0)
+        assert_equal(pq2["receiver_types"], ["orchard", "pq"])
+        assert_equal(set(node("z_listunifiedreceivers", pq2["address"])), {"orchard", "pq"})
+        # The default path then skips index 0.
+        assert_equal(node("z_getaddressforaccount", account2, ["orchard"])["diversifier_index"], 1)
 
-    # case-213: the lookup string of a PQ receiver is valid, is mine, and lists itself.
-    lookup = node("z_listunifiedreceivers", pq2["address"])["pq"]
-    assert lookup.startswith(R2_TI_HRP + "1"), lookup
-    info = validate(lookup)
-    assert_equal((info["isvalid"], info["ismine"]), (True, True))
-    assert_equal(node("z_listunifiedreceivers", lookup), {"pq": lookup})
+        # No new PQ receiver before a payment to the last one settles; an explicit index
+        # shows the issued address again.
+        assert_raises_message("no new PQ receiver", node, "z_getaddressforaccount", account, ["pq"])
+        assert_raises_message(
+            "is not an issued PQ index", node, "z_getaddressforaccount", account, ["pq"], 1)
+        assert_equal(node("z_getaddressforaccount", account, ["pq"], 0)["address"], pq["address"])
+        assert_raises_message(
+            'already uses PQ key mode "high-volume"',
+            node, "z_getaddressforaccount", account, ["pq"], 0, "regular")
+        assert_raises_message(
+            'can hold only the "pq" and "orchard"',
+            node, "z_getaddressforaccount", account2, ["pq", "sapling"])
+        assert_raises_message(
+            'pq_key_mode applies only to a "pq" address',
+            node, "z_getaddressforaccount", account2, ["orchard"], None, "regular")
 
-    # case-212: Revision 2 inputs. A P2PKH-only `tu` of exactly 38 bytes decodes, so the
-    # encoder above is right and the refusals below are Common's.
-    p2pkh_only = encode_ua(R2_TI_HRP, [P2PKH])
-    assert_equal(validate(p2pkh_only)["isvalid"], True)
-    assert_equal(set(node("z_listunifiedreceivers", p2pkh_only)), {"p2pkh"})
-    info = validate(encode_ua(R2_TI_HRP, [PQ]))
-    assert_equal((info["isvalid"], info["ismine"]), (True, False))
-    # A payload of 37 bytes is refused under every prefix.
-    short = item(0x00, bytes(19))
-    assert_equal(len(short) + 16, 37)
-    for hrp in [R0_HRP, R2_HRP, R2_TI_HRP]:
-        assert_equal(validate(encode_ua(hrp, [short]))["isvalid"], False)
-    # P2PKH-only under Revision 0 is refused, and so is a PQ receiver.
-    assert_equal(validate(encode_ua(R0_HRP, [P2PKH]))["isvalid"], False)
-    assert_equal(validate(encode_ua(R0_HRP, [P2PKH, PQ]))["isvalid"], False)
-    # Metadata-only addresses are refused under both revisions.
-    for hrp in [R0_HRP, R2_HRP, R2_TI_HRP]:
-        metadata_only = encode_ua(hrp, [FEATURE_METADATA, EXPIRY_HEIGHT, EXPIRY_TIME])
-        assert_equal(validate(metadata_only)["isvalid"], False)
+        # The wallet lists and recognises its PQ addresses.
+        listed = [
+            a["address"]
+            for source in node("listaddresses") if source["source"] == "mnemonic_seed"
+            for group in source.get("unified", [])
+            for a in group["addresses"]
+        ]
+        assert pq["address"] in listed and pq2["address"] in listed, listed
+        accounts = {a["account"]: [x["ua"] for x in a["addresses"]] for a in node("z_listaccounts")}
+        assert pq["address"] in accounts[account]
+        assert pq2["address"] in accounts[account2]
+        info = validate(pq2["address"])
+        assert_equal((info["isvalid"], info["address_type"], info["ismine"]), (True, "unified", True))
 
-    # Expiry metadata: the address is valid, and z_listunifiedreceivers refuses it like
-    # Zakura.
-    expiring = encode_ua(R2_TI_HRP, [PQ, EXPIRY_HEIGHT])
-    assert_equal(validate(expiring)["isvalid"], True)
-    assert_raises_message(
-        "Unified Address must not carry an expiry", node, "z_listunifiedreceivers", expiring)
+        # case-213: the lookup string of a PQ receiver is valid, is mine, and lists itself.
+        lookup = node("z_listunifiedreceivers", pq2["address"])["pq"]
+        assert lookup.startswith(R2_TI_HRP + "1"), lookup
+        info = validate(lookup)
+        assert_equal((info["isvalid"], info["ismine"]), (True, True))
+        assert_equal(node("z_listunifiedreceivers", lookup), {"pq": lookup})
 
-    # case-164: a raw single-key body is no recipient.
-    raw_body = "28" + "00" * 40 + "ba"
-    assert_equal(validate(raw_body)["isvalid"], False)
-    assert_equal(node("validateaddress", raw_body)["isvalid"], False)
+        # case-212: Revision 2 inputs. A P2PKH-only `tu` of exactly 38 bytes decodes, so the
+        # encoder above is right and the refusals below are Common's.
+        p2pkh_only = encode_ua(R2_TI_HRP, [P2PKH])
+        assert_equal(validate(p2pkh_only)["isvalid"], True)
+        assert_equal(set(node("z_listunifiedreceivers", p2pkh_only)), {"p2pkh"})
+        info = validate(encode_ua(R2_TI_HRP, [PQ]))
+        assert_equal((info["isvalid"], info["ismine"]), (True, False))
+        # A payload of 37 bytes is refused under every prefix.
+        short = item(0x00, bytes(19))
+        assert_equal(len(short) + 16, 37)
+        for hrp in [R0_HRP, R2_HRP, R2_TI_HRP]:
+            assert_equal(validate(encode_ua(hrp, [short]))["isvalid"], False)
+        # P2PKH-only under Revision 0 is refused, and so is a PQ receiver.
+        assert_equal(validate(encode_ua(R0_HRP, [P2PKH]))["isvalid"], False)
+        assert_equal(validate(encode_ua(R0_HRP, [P2PKH, PQ]))["isvalid"], False)
+        # Metadata-only addresses are refused under both revisions.
+        for hrp in [R0_HRP, R2_HRP, R2_TI_HRP]:
+            metadata_only = encode_ua(hrp, [FEATURE_METADATA, EXPIRY_HEIGHT, EXPIRY_TIME])
+            assert_equal(validate(metadata_only)["isvalid"], False)
 
-    # case-209: the wallet reopens with its PQ addresses and version.
-    stack.close()
-    start(stack, args.zcashd)
-    assert_equal(node("getwalletinfo")["walletversion"], client_version)
-    assert_equal(node("z_getaddressforaccount", account, ["pq"], 0)["address"], pq["address"])
-    assert_equal(node("z_getaddressforaccount", account2, ["pq"], 0)["address"], pq2["address"])
-    assert_equal(validate(pq2["address"])["ismine"], True)
-    assert_raises_message("no new PQ receiver", node, "z_getaddressforaccount", account, ["pq"])
-    stack.close()
+        # Expiry metadata: the address is valid, and z_listunifiedreceivers refuses it like
+        # Zakura.
+        expiring = encode_ua(R2_TI_HRP, [PQ, EXPIRY_HEIGHT])
+        assert_equal(validate(expiring)["isvalid"], True)
+        assert_raises_message(
+            "Unified Address must not carry an expiry", node, "z_listunifiedreceivers", expiring)
 
-    # case-209: an older binary refuses the PQ wallet, if its version is lower.
+        # case-164: a raw single-key body is no recipient.
+        raw_body = "28" + "00" * 40 + "ba"
+        assert_equal(validate(raw_body)["isvalid"], False)
+        assert_equal(node("validateaddress", raw_body)["isvalid"], False)
+
+        # case-209: the wallet reopens with its PQ addresses and version.
+        stack.close()
+        start(stack, args.zcashd)
+        assert_equal(node("getwalletinfo")["walletversion"], FEATURE_PQ)
+        assert_equal(node("z_getaddressforaccount", account, ["pq"], 0)["address"], pq["address"])
+        assert_equal(node("z_getaddressforaccount", account2, ["pq"], 0)["address"], pq2["address"])
+        assert_equal(validate(pq2["address"])["ismine"], True)
+        assert_raises_message("no new PQ receiver", node, "z_getaddressforaccount", account, ["pq"])
+
+    # case-209: an older binary refuses the PQ wallet.
     if args.previous_zcashd:
         old_log = root / "previous.log"
         cmd = [str(args.previous_zcashd), "-regtest", f"-datadir={datadir}", f"-rpcport={wallet_port}",
@@ -287,13 +289,12 @@ def exercise(args, root):
             proc = old.enter_context(node_process(cmd, old_log))
             try:
                 ready(proc, node, old_log)
-                previous_version = node("getnetworkinfo")["version"]
-                assert previous_version >= client_version, (
-                    f"version {previous_version} opened a wallet that needs {client_version}")
-                print(f"previous binary has version {previous_version}; DB_TOO_NEW needs a lower one")
             except RuntimeError:
                 text = old_log.read_text(errors="replace")
                 assert "requires newer version" in text, text[-2000:]
+            else:
+                raise AssertionError(
+                    f"previous binary opened a PQ wallet requiring version {FEATURE_PQ}")
 
 
 def main(argv=None):

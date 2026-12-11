@@ -101,12 +101,24 @@ CTransaction BuildV7(
     return tx;
 }
 
-/** A v7 coinbase transaction for the block at `height` whose one PQ output pays `commitment`. */
-CTransaction BuildV7Coinbase(int height, CAmount value, const uint256& commitment)
+/** A v7 coinbase transaction for the block at `height` paying optional legacy outputs and one PQ output. */
+CTransaction BuildV7Coinbase(
+    int height,
+    CAmount value,
+    const uint256& commitment,
+    const std::vector<std::pair<CAmount, CScript>>& legacyOutputs = {})
 {
+    CAmount total = value;
+    for (const auto& [legacyValue, script] : legacyOutputs) {
+        total += legacyValue;
+    }
     auto builder = v7_test::new_builder();
     builder->set_header(NetworkUpgradeInfo[Consensus::UPGRADE_NU8].nBranchId, 0);
-    builder->set_coinbase(height, value, {}, {}, 0, {});
+    builder->set_coinbase(height, total, {}, {}, 0, {});
+    for (const auto& [legacyValue, script] : legacyOutputs) {
+        std::vector<uint8_t> bytes(script.begin(), script.end());
+        builder->add_legacy_output(legacyValue, {bytes.data(), bytes.size()});
+    }
     builder->add_pq_output(value, RawBytes(commitment));
     auto tx = Parse(builder->build());
     EXPECT_TRUE(tx.IsCoinBase());
@@ -699,4 +711,291 @@ TEST(WalletPq, ConflictReturnsCoin)
     ASSERT_EQ(coins.size(), 1);
     EXPECT_EQ(coins[0].outpoint, coin);
     EXPECT_EQ(coins[0].value, 70000);
+}
+
+// Mixed legacy+PQ v7 coinbase: GetImmatureCredit counts only the legacy coinbase output
+// and leaves the PQ output out (wd-8).
+TEST(WalletPq, MixedCoinbaseImmatureCredit)
+{
+    RegtestNU8 regtest;
+    ScopedFileWallet fileWallet;
+    CWallet& wallet = *fileWallet.wallet;
+    LOCK2(cs_main, wallet.cs_wallet);
+    FakeChain chain;
+
+    auto account = wallet.GenerateNewUnifiedSpendingKey().second;
+    uint256 commitment = IssuePq(wallet, account).first.GetPqReceiver().value().commitment;
+    CKey legacyKey = AddTestCKeyToKeyStore(wallet);
+    CScript legacyScript = GetScriptForDestination(legacyKey.GetPubKey().GetID());
+
+    const CAmount legacyVal = 100000;
+    const CAmount pqVal = 312400000;
+    auto coinbase = BuildV7Coinbase(
+        chainActive.Height() + 1, pqVal, commitment, {{legacyVal, legacyScript}});
+    const auto& block = chain.Mine({coinbase});
+    ASSERT_TRUE(Sync(wallet, coinbase, &block));
+
+    const auto& wtx = wallet.mapWallet.at(coinbase.GetHash());
+    EXPECT_EQ(wallet.GetCredit(coinbase, ISMINE_SPENDABLE), legacyVal + pqVal);
+    EXPECT_EQ(wallet.GetPqCredit(coinbase), pqVal);
+    EXPECT_EQ(wtx.GetImmatureCredit(std::nullopt, false), legacyVal);
+    EXPECT_EQ(wtx.GetImmatureCredit(std::nullopt, true), legacyVal);
+    EXPECT_EQ(wallet.GetLegacyBalance(ISMINE_SPENDABLE, 0), 0);
+
+    // At depth 100, PQ coinbase is mature for FindSpendableInputs while legacy stays immature.
+    chain.Extend(99);
+    EXPECT_EQ(wtx.GetDepthInMainChain(std::nullopt), 100);
+    EXPECT_EQ(PqCoins(wallet, account, TransparentCoinbasePolicy::Allow).size(), 1);
+    EXPECT_EQ(wtx.GetImmatureCredit(std::nullopt, false), legacyVal);
+    EXPECT_EQ(wallet.GetLegacyBalance(ISMINE_SPENDABLE, 0), 0);
+
+    // At depth 101, legacy coinbase matures and still excludes the PQ coin.
+    chain.Extend(1);
+    EXPECT_EQ(wtx.GetImmatureCredit(std::nullopt, false), 0);
+    EXPECT_EQ(wallet.GetLegacyBalance(ISMINE_SPENDABLE, 0), legacyVal);
+}
+
+// ZTXOSelectorForAddress + FindSpendableInputs privacy policies for PQ-only and
+// PQ+Orchard Unified Addresses: ShieldedOnly excludes PQ, ShieldedWithSingleTransparentAddress
+// and std::nullopt select only that UA's PQ receiver (never another PQ address in the same
+// account), and AnyAddresses selects all PQ addresses of the account.
+TEST(WalletPq, SelectorPoliciesForPqUnifiedAddresses)
+{
+    RegtestNU8 regtest;
+    ScopedFileWallet fileWallet;
+    CWallet& wallet = *fileWallet.wallet;
+    LOCK2(cs_main, wallet.cs_wallet);
+    FakeChain chain;
+
+    // Account 0: issue Orchard index 0 first so its PQ UAs are PQ-only ({PQ}).
+    auto accountOnly = wallet.GenerateNewUnifiedSpendingKey().second;
+    (void) wallet.GenerateUnifiedAddress(accountOnly, {ReceiverType::Orchard});
+    auto uaOnly0 = IssuePq(wallet, accountOnly, {ReceiverType::PQ, ReceiverType::Orchard}).first;
+    ASSERT_FALSE(uaOnly0.GetOrchardReceiver().has_value());
+    ASSERT_TRUE(uaOnly0.GetPqReceiver().has_value());
+
+    // Account 1: fresh account so its PQ UAs are PQ+Orchard ({PQ, Orchard}).
+    auto accountPaired = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto uaPaired0 = IssuePq(wallet, accountPaired, {ReceiverType::PQ, ReceiverType::Orchard}).first;
+    ASSERT_TRUE(uaPaired0.GetOrchardReceiver().has_value());
+    ASSERT_TRUE(uaPaired0.GetPqReceiver().has_value());
+
+    // Pay index 0 of both accounts and reach issue settlement depth (1,000) so index 1 can be issued.
+    auto pay0 = BuildV7({}, {
+        {50000, uaOnly0.GetPqReceiver().value().commitment},
+        {60000, uaPaired0.GetPqReceiver().value().commitment},
+    });
+    const auto& block0 = chain.Mine({pay0});
+    ASSERT_TRUE(Sync(wallet, pay0, &block0));
+    chain.Extend(PQ_ISSUE_SETTLEMENT_DEPTH - 1);
+
+    // Issue index 1 in both accounts (for accountOnly, also show Orchard 1 first so uaOnly1 is PQ-only).
+    (void) wallet.GenerateUnifiedAddress(accountOnly, {ReceiverType::Orchard}, diversifier_index_t(1));
+    auto uaOnly1 = IssuePq(wallet, accountOnly, {ReceiverType::PQ, ReceiverType::Orchard}).first;
+    ASSERT_FALSE(uaOnly1.GetOrchardReceiver().has_value());
+    ASSERT_TRUE(uaOnly1.GetPqReceiver().has_value());
+
+    auto uaPaired1 = IssuePq(wallet, accountPaired, {ReceiverType::PQ, ReceiverType::Orchard}).first;
+    ASSERT_TRUE(uaPaired1.GetOrchardReceiver().has_value());
+    ASSERT_TRUE(uaPaired1.GetPqReceiver().has_value());
+
+    // Pay index 1 of both accounts.
+    auto pay1 = BuildV7({}, {
+        {30000, uaOnly1.GetPqReceiver().value().commitment},
+        {40000, uaPaired1.GetPqReceiver().value().commitment},
+    });
+    const auto& block1 = chain.Mine({pay1});
+    ASSERT_TRUE(Sync(wallet, pay1, &block1));
+
+    const COutPoint coinOnly0(pay0.GetHash(), pay0.vout.size() + 0);
+    const COutPoint coinPaired0(pay0.GetHash(), pay0.vout.size() + 1);
+    const COutPoint coinOnly1(pay1.GetHash(), pay1.vout.size() + 0);
+    const COutPoint coinPaired1(pay1.GetHash(), pay1.vout.size() + 1);
+
+    // 1. ShieldedOnly: PQ-only UA returns std::nullopt; PQ+Orchard selects Orchard only (no PQ coins).
+    EXPECT_FALSE(wallet.ZTXOSelectorForAddress(
+        uaOnly0, true, TransparentCoinbasePolicy::Allow,
+        UnifiedAccountSpendingPolicy::ShieldedOnly).has_value());
+
+    auto pairedShielded = wallet.ZTXOSelectorForAddress(
+        uaPaired0, true, TransparentCoinbasePolicy::Allow,
+        UnifiedAccountSpendingPolicy::ShieldedOnly);
+    ASSERT_TRUE(pairedShielded.has_value());
+    ASSERT_TRUE(std::holds_alternative<AccountZTXOPattern>(pairedShielded->GetPattern()));
+    EXPECT_EQ(std::get<AccountZTXOPattern>(pairedShielded->GetPattern()).GetReceiverTypes(),
+              std::set<ReceiverType>({ReceiverType::Orchard}));
+    EXPECT_FALSE(pairedShielded->SelectsPq());
+    EXPECT_TRUE(pairedShielded->SelectsOrchard());
+    EXPECT_TRUE(wallet.FindSpendableInputs(pairedShielded.value(), 0, std::nullopt).pqCoins.empty());
+
+    // 2. ShieldedWithSingleTransparentAddress and std::nullopt: keep UA directly and select
+    //    ONLY the coin paying that UA's PQ receiver (never another PQ address of the account).
+    for (auto policy : std::vector<std::optional<UnifiedAccountSpendingPolicy>>{
+             UnifiedAccountSpendingPolicy::ShieldedWithSingleTransparentAddress,
+             std::nullopt}) {
+        auto selOnly0 = wallet.ZTXOSelectorForAddress(uaOnly0, true, TransparentCoinbasePolicy::Allow, policy);
+        ASSERT_TRUE(selOnly0.has_value());
+        ASSERT_TRUE(std::holds_alternative<UnifiedAddress>(selOnly0->GetPattern()));
+        EXPECT_TRUE(selOnly0->SelectsPq());
+        EXPECT_FALSE(selOnly0->SelectsOrchard());
+        auto inputsOnly0 = wallet.FindSpendableInputs(selOnly0.value(), 0, std::nullopt);
+        ASSERT_EQ(inputsOnly0.pqCoins.size(), 1);
+        EXPECT_EQ(inputsOnly0.pqCoins[0].outpoint, coinOnly0);
+        EXPECT_EQ(inputsOnly0.GetPqTotal(), 50000);
+
+        auto selOnly1 = wallet.ZTXOSelectorForAddress(uaOnly1, true, TransparentCoinbasePolicy::Allow, policy);
+        ASSERT_TRUE(selOnly1.has_value());
+        auto inputsOnly1 = wallet.FindSpendableInputs(selOnly1.value(), 0, std::nullopt);
+        ASSERT_EQ(inputsOnly1.pqCoins.size(), 1);
+        EXPECT_EQ(inputsOnly1.pqCoins[0].outpoint, coinOnly1);
+        EXPECT_EQ(inputsOnly1.GetPqTotal(), 30000);
+
+        auto selPaired0 = wallet.ZTXOSelectorForAddress(uaPaired0, true, TransparentCoinbasePolicy::Allow, policy);
+        ASSERT_TRUE(selPaired0.has_value());
+        ASSERT_TRUE(std::holds_alternative<UnifiedAddress>(selPaired0->GetPattern()));
+        EXPECT_TRUE(selPaired0->SelectsPq());
+        EXPECT_TRUE(selPaired0->SelectsOrchard());
+        auto inputsPaired0 = wallet.FindSpendableInputs(selPaired0.value(), 0, std::nullopt);
+        ASSERT_EQ(inputsPaired0.pqCoins.size(), 1);
+        EXPECT_EQ(inputsPaired0.pqCoins[0].outpoint, coinPaired0);
+        EXPECT_EQ(inputsPaired0.GetPqTotal(), 60000);
+
+        auto selPaired1 = wallet.ZTXOSelectorForAddress(uaPaired1, true, TransparentCoinbasePolicy::Allow, policy);
+        ASSERT_TRUE(selPaired1.has_value());
+        auto inputsPaired1 = wallet.FindSpendableInputs(selPaired1.value(), 0, std::nullopt);
+        ASSERT_EQ(inputsPaired1.pqCoins.size(), 1);
+        EXPECT_EQ(inputsPaired1.pqCoins[0].outpoint, coinPaired1);
+        EXPECT_EQ(inputsPaired1.GetPqTotal(), 40000);
+    }
+
+    // TransparentCoinbasePolicy::Require is allowed for a PQ UA selector since SelectsPq() is true.
+    auto reqCoinbase = wallet.ZTXOSelectorForAddress(
+        uaOnly0, true, TransparentCoinbasePolicy::Require,
+        UnifiedAccountSpendingPolicy::ShieldedWithSingleTransparentAddress);
+    ASSERT_TRUE(reqCoinbase.has_value());
+    EXPECT_TRUE(reqCoinbase->SelectsPq());
+    EXPECT_TRUE(wallet.FindSpendableInputs(reqCoinbase.value(), 0, std::nullopt).pqCoins.empty());
+
+    // 3. AnyAddresses: AccountZTXOPattern selects BOTH PQ addresses of the account.
+    auto selOnlyAny = wallet.ZTXOSelectorForAddress(
+        uaOnly0, true, TransparentCoinbasePolicy::Allow,
+        UnifiedAccountSpendingPolicy::AnyAddresses);
+    ASSERT_TRUE(selOnlyAny.has_value());
+    ASSERT_TRUE(std::holds_alternative<AccountZTXOPattern>(selOnlyAny->GetPattern()));
+    EXPECT_TRUE(selOnlyAny->SelectsPq());
+    EXPECT_FALSE(selOnlyAny->SelectsOrchard());
+    auto inputsOnlyAny = wallet.FindSpendableInputs(selOnlyAny.value(), 0, std::nullopt);
+    EXPECT_EQ(inputsOnlyAny.pqCoins.size(), 2);
+    EXPECT_EQ(inputsOnlyAny.GetPqTotal(), 80000);
+
+    auto selPairedAny = wallet.ZTXOSelectorForAddress(
+        uaPaired0, true, TransparentCoinbasePolicy::Allow,
+        UnifiedAccountSpendingPolicy::AnyAddresses);
+    ASSERT_TRUE(selPairedAny.has_value());
+    ASSERT_TRUE(std::holds_alternative<AccountZTXOPattern>(selPairedAny->GetPattern()));
+    EXPECT_TRUE(selPairedAny->SelectsPq());
+    EXPECT_TRUE(selPairedAny->SelectsOrchard());
+    auto inputsPairedAny = wallet.FindSpendableInputs(selPairedAny.value(), 0, std::nullopt);
+    EXPECT_EQ(inputsPairedAny.pqCoins.size(), 2);
+    EXPECT_EQ(inputsPairedAny.GetPqTotal(), 100000);
+}
+
+// Watch-window edge cases:
+// - maxDepth == 0 (missing index 0) sets rescanHeight = 0 instead of chainActive.Height() + 1;
+// - queued rescanHeight is lowered even when windowEnd is unchanged;
+// - DerivePqWatchKeys returns false on derivation error (does not set nPqRescanHeight);
+// - RescanForPqWatchKeys handles an empty chain and pruned blocks without asserting or throwing.
+TEST(WalletPq, WatchWindowEdgeCases)
+{
+    RegtestNU8 regtest;
+    const std::string file = "wallet_pq_edge_cases.dat";
+    struct RemoveFile {
+        std::string name;
+        ~RemoveFile() { fs::remove(name); fs::remove(name + ".rewrite"); }
+    } removeFile{file};
+    ScopedFileWallet fileWallet(file);
+    CWallet& wallet = *fileWallet.wallet;
+    LOCK2(cs_main, wallet.cs_wallet);
+    FakeChain chain;
+
+    auto seedFp = wallet.GetMnemonicHDChain().value().GetSeedFingerprint();
+    // Account 0: simulate a missing index 0 (e.g. salvaged pqaccount without pqkey 0).
+    auto accountMissing0 = wallet.GenerateNewUnifiedSpendingKey().second;
+    wallet.mapPqAccounts[std::make_pair(seedFp, accountMissing0)] = PqAccount(PqKeyMode::Regular);
+
+    // Account 1: normal account with index 0 issued.
+    auto account1 = wallet.GenerateNewUnifiedSpendingKey().second;
+    auto ua1 = IssuePq(wallet, account1);
+    uint256 c0 = ua1.first.GetPqReceiver().value().commitment;
+
+    // Mine an earlier payment block (which we will sync later) and a later payment block,
+    // then advance until the later payment reaches depth 100.
+    chain.Extend(9);
+    auto earlierPay = BuildV7({}, {{15000, c0}});
+    const auto& earlierBlock = chain.Mine({earlierPay});
+    const int earlierHeight = chainActive.Height();
+    chain.Extend(38);
+    auto laterPay = BuildV7({}, {{70000, c0}});
+    const auto& laterBlock = chain.Mine({laterPay});
+    const int laterHeight = chainActive.Height();
+    ASSERT_TRUE(Sync(wallet, laterPay, &laterBlock));
+    chain.Extend(99); // laterPay has depth 100
+
+    SecureString passphrase;
+    passphrase.reserve(100);
+    passphrase = "pq-edge";
+    ASSERT_TRUE(wallet.EncryptWallet(passphrase));
+    ASSERT_TRUE(wallet.IsLocked());
+
+    // 1. maxDepth == 0 produces rescanHeight == 0 (not chainActive.Height() + 1).
+    //    Account 1 queues (windowEnd = 2, rescanHeight = laterHeight).
+    wallet.UpdatePqWatchWindow();
+    auto pending0 = wallet.mapPqPendingWatch.at(std::make_pair(seedFp, accountMissing0));
+    EXPECT_EQ(pending0.first, 1);
+    EXPECT_EQ(pending0.second, 0);
+    auto pending1 = wallet.mapPqPendingWatch.at(std::make_pair(seedFp, account1));
+    EXPECT_EQ(pending1.first, 2);
+    EXPECT_EQ(pending1.second, laterHeight);
+
+    // 2. Discovering a deeper payment for the same windowEnd = 2 lowers pending rescanHeight.
+    ASSERT_TRUE(Sync(wallet, earlierPay, &earlierBlock));
+    wallet.UpdatePqWatchWindow();
+    pending1 = wallet.mapPqPendingWatch.at(std::make_pair(seedFp, account1));
+    EXPECT_EQ(pending1.first, 2);
+    EXPECT_EQ(pending1.second, earlierHeight);
+
+    // 3. If derivation fails (Mainnet is refused by PqDeriveKey), DerivePqWatchKeys returns
+    //    false, keeps mapPqPendingWatch intact, and Unlock does not set nPqRescanHeight.
+    {
+        struct RestoreRegtest {
+            ~RestoreRegtest() { SelectParams(CBaseChainParams::REGTEST); }
+        } restoreRegtest;
+        SelectParams(CBaseChainParams::MAIN);
+        ASSERT_TRUE(wallet.Unlock(passphrase));
+    }
+    EXPECT_FALSE(wallet.nPqRescanHeight.has_value());
+    EXPECT_EQ(wallet.mapPqKeys.count(PqKeyOrigin(seedFp, accountMissing0, 0)), 0);
+    EXPECT_EQ(wallet.mapPqKeys.count(PqKeyOrigin(seedFp, account1, 1)), 0);
+    EXPECT_EQ(wallet.mapPqPendingWatch.size(), 2);
+
+    // 4. Re-lock and unlock on regtest: now derivation succeeds and sets nPqRescanHeight = 0.
+    ASSERT_TRUE(wallet.Lock());
+    ASSERT_TRUE(wallet.Unlock(passphrase));
+    EXPECT_EQ(wallet.mapPqKeys.count(PqKeyOrigin(seedFp, accountMissing0, 0)), 1);
+    EXPECT_EQ(wallet.mapPqKeys.count(PqKeyOrigin(seedFp, account1, 1)), 1);
+    EXPECT_TRUE(wallet.mapPqPendingWatch.empty());
+    ASSERT_TRUE(wallet.nPqRescanHeight.has_value());
+    EXPECT_EQ(wallet.nPqRescanHeight.value(), 0);
+
+    // 5. RescanForPqWatchKeys on an empty chain must return without asserting and keep nPqRescanHeight.
+    CBlockIndex* savedTip = chainActive.Tip();
+    chainActive.SetTip(nullptr);
+    wallet.RescanForPqWatchKeys();
+    EXPECT_EQ(wallet.nPqRescanHeight, 0);
+    chainActive.SetTip(savedTip);
+
+    // 6. RescanForPqWatchKeys when blocks lack BLOCK_HAVE_DATA (pruned) must warn and return
+    //    without throwing, preserving nPqRescanHeight.
+    EXPECT_NO_THROW(wallet.RescanForPqWatchKeys());
+    EXPECT_EQ(wallet.nPqRescanHeight, 0);
 }

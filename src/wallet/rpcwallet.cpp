@@ -2172,26 +2172,34 @@ UniValue walletpassphrase(const UniValue& params, bool fHelp)
     // Alternately, find a way to make params[0] mlock()'d to begin with.
     strWalletPass = params[0].get_str().c_str();
 
-    if (strWalletPass.length() > 0)
-    {
-        if (!pwalletMain->Unlock(strWalletPass))
-            throw JSONRPCError(RPC_WALLET_PASSPHRASE_INCORRECT, "Error: The wallet passphrase entered was incorrect.");
-    }
-    else
+    if (strWalletPass.length() == 0)
         throw runtime_error(
             "walletpassphrase <passphrase> <timeout>\n"
             "Stores the wallet decryption key in memory for <timeout> seconds.");
 
-    // No need to check return values, because the wallet was unlocked above
-    pwalletMain->UpdateNullifierNoteMap();
-    pwalletMain->TopUpKeyPool();
-    // Find the payments to PQ keys that the unlock derived (ZIP 333 "Window").
-    pwalletMain->RescanForPqWatchKeys();
-
     int64_t nSleepTime = params[1].get_int64();
-    LOCK(cs_nWalletUnlockTime);
-    nWalletUnlockTime = GetTime() + nSleepTime;
-    RPCRunLater("lockwallet", boost::bind(LockWallet, pwalletMain), nSleepTime);
+
+    if (!pwalletMain->Unlock(strWalletPass))
+        throw JSONRPCError(RPC_WALLET_PASSPHRASE_INCORRECT, "Error: The wallet passphrase entered was incorrect.");
+
+    try {
+        // Arm the auto-lock timer before post-unlock work so a rescan failure
+        // cannot leave the wallet unlocked without a lock timer.
+        {
+            LOCK(cs_nWalletUnlockTime);
+            nWalletUnlockTime = GetTime() + nSleepTime;
+            RPCRunLater("lockwallet", boost::bind(LockWallet, pwalletMain), nSleepTime);
+        }
+
+        // No need to check return values, because the wallet was unlocked above
+        pwalletMain->UpdateNullifierNoteMap();
+        pwalletMain->TopUpKeyPool();
+        // Find the payments to PQ keys that the unlock derived (ZIP 333 "Window").
+        pwalletMain->RescanForPqWatchKeys();
+    } catch (...) {
+        LockWallet(pwalletMain);
+        throw;
+    }
 
     return NullUniValue;
 }
@@ -3350,9 +3358,10 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
             "\nof receiver types. An error will be returned if a different list of receiver"
             "\ntypes is requested.\n"
             "\nThe \"pq\" receiver type derives a ZIP 333 post-quantum (PQ) transparent key and"
-            "\nreturns a Revision 2 Unified Address that holds its receiver. A PQ address may"
-            "\nalso hold \"orchard\", and never \"p2pkh\" or \"sapling\". The Orchard receiver at the"
-            "\nsame diversifier index joins only if no other address has shown it, so check"
+            "\nreturns a Revision 2 Unified Address that holds its receiver. A PQ address never"
+            "\nholds \"p2pkh\" or \"sapling\", and always pairs with the account's \"orchard\""
+            "\nreceiver at the same diversifier index unless another address at that index has"
+            "\nalready shown Orchard (even if only [\"pq\"] was requested), so check"
             "\n\"receiver_types\" in the result. The wallet issues a new PQ receiver only after a"
             "\npayment to the previous one settles; until then this returns an error. Passing the"
             "\ndiversifier_index of an issued PQ address shows that address again. Reusing one"
@@ -3476,7 +3485,9 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
             UniValue j;
             j.setNumStr(ArbitraryIntStr(std::vector(addr.second.begin(), addr.second.end())));
             result.pushKV("diversifier_index", j);
-            // A PQ address may leave out a requested Orchard receiver.
+            // A PQ address always pairs with the account's Orchard receiver at the same
+            // diversifier index unless another address at that index has already shown
+            // Orchard, so report the actual receiver types of the returned address.
             receiverTypes = addr.first.GetKnownReceiverTypes();
         },
         [&](WalletUAGenerationError err) {
@@ -3526,14 +3537,18 @@ UniValue z_getaddressforaccount(const UniValue& params, bool fHelp)
             std::string strErr;
             switch (err) {
                 case UnifiedAddressGenerationError::NoAddressForDiversifier:
-                    strErr = tfm::format(
-                        "Error: no address at diversifier index %s.",
-                        ArbitraryIntStr(std::vector(j.value().begin(), j.value().end())));
+                    strErr = j.has_value()
+                        ? tfm::format(
+                            "Error: no address at diversifier index %s.",
+                            ArbitraryIntStr(std::vector(j.value().begin(), j.value().end())))
+                        : "Error: no address at the selected diversifier index.";
                     break;
                 case UnifiedAddressGenerationError::InvalidTransparentChildIndex:
-                    strErr = tfm::format(
-                        "Error: diversifier index %s cannot generate an address with a transparent receiver.",
-                        ArbitraryIntStr(std::vector(j.value().begin(), j.value().end())));
+                    strErr = j.has_value()
+                        ? tfm::format(
+                            "Error: diversifier index %s cannot generate an address with a transparent receiver.",
+                            ArbitraryIntStr(std::vector(j.value().begin(), j.value().end())))
+                        : "Error: the selected diversifier index cannot generate an address with a transparent receiver.";
                     break;
                 case UnifiedAddressGenerationError::ShieldedReceiverNotFound:
                     strErr = tfm::format(

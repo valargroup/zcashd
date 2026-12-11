@@ -93,10 +93,10 @@ uint32_t PqWindowEnd(
 {
     assert(windowSize > 0);
     uint64_t start = 0;
-    while (true) {
+    while (start < (1u << 31)) {
         // The highest settled index in [start, start + W), if any.
         std::optional<uint32_t> settled;
-        for (auto it = paymentDepths.lower_bound(start);
+        for (auto it = paymentDepths.lower_bound(static_cast<uint32_t>(start));
              it != paymentDepths.end() && it->first < start + windowSize;
              ++it) {
             if (it->second >= settlementDepth) {
