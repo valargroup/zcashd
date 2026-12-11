@@ -106,13 +106,16 @@ public:
 
     void FromTx(const CTransaction &tx, int nHeightIn) {
         fCoinBase = tx.IsCoinBase();
-        vout = tx.vout;
+        std::vector<CTxOut> pqOutputs = tx.GetPqOutputs();
+        vout.clear();
+        vout.reserve(tx.vout.size() + pqOutputs.size());
+        vout.insert(vout.end(), tx.vout.begin(), tx.vout.end());
+        for (CTxOut& out : pqOutputs) {
+            vout.push_back(std::move(out));
+        }
         nHeight = nHeightIn;
         nVersion = tx.nVersion;
         nLegacyOutputs = nVersion >= V7_TX_VERSION ? tx.vout.size() : 0;
-        for (CTxOut& out : tx.GetPqOutputs()) {
-            vout.push_back(std::move(out));
-        }
         ClearUnspendable();
     }
 

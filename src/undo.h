@@ -29,7 +29,7 @@ public:
     unsigned int nLegacyOutputs; // if the outpoint was the last unspent and nVersion >= 7: CCoins::nLegacyOutputs
 
     CTxInUndo() : txout(), fCoinBase(false), nHeight(0), nVersion(0), nLegacyOutputs(0) {}
-    CTxInUndo(const CTxOut &txoutIn, bool fCoinBaseIn = false, unsigned int nHeightIn = 0, int nVersionIn = 0) : txout(txoutIn), fCoinBase(fCoinBaseIn), nHeight(nHeightIn), nVersion(nVersionIn), nLegacyOutputs(0) { }
+    CTxInUndo(const CTxOut &txoutIn, bool fCoinBaseIn = false, unsigned int nHeightIn = 0, int nVersionIn = 0, unsigned int nLegacyOutputsIn = 0) : txout(txoutIn), fCoinBase(fCoinBaseIn), nHeight(nHeightIn), nVersion(nVersionIn), nLegacyOutputs(nLegacyOutputsIn) { }
 
     template<typename Stream>
     void Serialize(Stream &s) const {

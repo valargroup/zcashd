@@ -195,7 +195,7 @@ pub(crate) mod ffi {
         fn finish_bundle_assembly(
             assembler: Box<SaplingBundleAssembler>,
             binding_sig: [u8; 64],
-        ) -> Box<SaplingBundle>;
+        ) -> Result<Box<SaplingBundle>>;
 
         #[cxx_name = "Builder"]
         type SaplingBuilder;
@@ -323,8 +323,8 @@ pub(crate) mod ffi {
         fn anchor(self: &Bundle) -> [u8; 32];
         fn proof(self: &Bundle) -> Vec<u8>;
         fn binding_sig(self: &Bundle) -> [u8; 64];
-        fn validate_action_encodings(self: &Bundle) -> bool;
-        fn coinbase_outputs_are_valid(self: &Bundle) -> bool;
+        fn validate_action_encodings(self: &Bundle) -> Result<bool>;
+        fn coinbase_outputs_are_valid(self: &Bundle) -> Result<bool>;
     }
 
     #[namespace = "orchard"]
@@ -419,7 +419,7 @@ pub(crate) mod ffi {
         fn orchard_batch_validation_init(
             cache_store: bool,
             circuit_version: OrchardCircuitVersion,
-        ) -> Box<OrchardBatchValidator>;
+        ) -> Result<Box<OrchardBatchValidator>>;
         fn add_bundle(
             self: &mut OrchardBatchValidator,
             bundle: Box<Bundle>,
@@ -496,6 +496,7 @@ pub(crate) mod ffi {
         fn v7_parse(header: u32, stream: &mut CppStream<'_>) -> Result<Box<Tx>>;
         fn write(self: &Tx, stream: &mut CppStream<'_>) -> Result<()>;
         fn box_clone(self: &Tx) -> Result<Box<Tx>>;
+        fn recursive_dynamic_usage(self: &Tx) -> usize;
         fn shape(self: &Tx) -> Result<V7Shape>;
         fn legacy_transparent(self: &Tx) -> Result<Vec<u8>>;
         fn sapling_bundle(self: &Tx) -> Result<Box<SaplingBundle>>;
@@ -599,6 +600,29 @@ pub(crate) mod ffi {
         fn set_orchard(self: &mut V7TestBuilder, actions: usize, value_balance: i64);
         fn set_ironwood(self: &mut V7TestBuilder, actions: usize, value_balance: i64);
         fn set_signed_sapling_outputs(
+            self: &mut V7TestBuilder,
+            outputs: usize,
+            value: u64,
+            legacy_spent: &[u8],
+            pq_spent: &[u8],
+        );
+        fn set_signed_sapling(
+            self: &mut V7TestBuilder,
+            spends: usize,
+            spend_value: u64,
+            outputs: usize,
+            output_value: u64,
+            legacy_spent: &[u8],
+            pq_spent: &[u8],
+        );
+        fn set_signed_orchard(
+            self: &mut V7TestBuilder,
+            outputs: usize,
+            value: u64,
+            legacy_spent: &[u8],
+            pq_spent: &[u8],
+        );
+        fn set_signed_ironwood(
             self: &mut V7TestBuilder,
             outputs: usize,
             value: u64,
