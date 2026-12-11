@@ -28,7 +28,7 @@ use zcash_encoding::Vector;
 use zcash_primitives::transaction::{
     pq::{PqInputError, PreparedPqInputs},
     sighash::{SignableInput, V7ShieldedSighashes, V7SignatureHashes},
-    v7::{BundleId, PqTxOut, ShieldedBundleType, PQ_FORMAT_0},
+    v7::{BundleId, PqTxOut, ShieldedBundleType},
     Transaction, TransactionData, TxVersion,
 };
 use zcash_protocol::{
@@ -397,11 +397,12 @@ pub(crate) fn read_outputs(bytes: &[u8], what: &str) -> Result<Vec<TxOut>, Strin
 /// The PQ coin that zcashd stores as `out`, or `None` if `out` is not a PQ coin.
 pub(crate) fn pq_coin(out: &TxOut) -> Option<PqTxOut> {
     let script = &out.script_pubkey().0 .0;
-    if script.len() + 8 != PqTxOut::SERIALIZED_SIZE {
+    if script.len() != PqTxOut::SERIALIZED_SIZE - 8 {
         return None;
     }
-    let mut encoded = out.value().to_i64_le_bytes().to_vec();
-    encoded.extend_from_slice(script);
+    let mut encoded = [0u8; PqTxOut::SERIALIZED_SIZE];
+    encoded[..8].copy_from_slice(&out.value().to_i64_le_bytes());
+    encoded[8..].copy_from_slice(script);
     PqTxOut::read(&encoded[..]).ok()
 }
 
@@ -435,6 +436,23 @@ impl Precomputed {
 
 impl V7Digests {
     fn new(tx: &Transaction, legacy_spent: Vec<TxOut>, pq_spent: &[TxOut]) -> Result<Self, String> {
+        let legacy_inputs = tx.transparent_bundle().map_or(0, |b| b.vin.len());
+        if legacy_spent.len() != legacy_inputs {
+            return Err(format!(
+                "No v7 signature digests: expected {} legacy coins, got {}",
+                legacy_inputs,
+                legacy_spent.len(),
+            ));
+        }
+        let pq_input_count = tx.pq_parts().map_or(0, |p| p.inputs().len());
+        if pq_spent.len() != pq_input_count {
+            return Err(format!(
+                "No v7 signature digests: expected {} PQ coins, got {}",
+                pq_input_count,
+                pq_spent.len(),
+            ));
+        }
+
         let pq_spent = pq_spent
             .iter()
             .enumerate()
@@ -660,7 +678,10 @@ mod tests {
         address::Script,
         bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut},
     };
-    use zcash_primitives::transaction::{v7::V7Fields, TransactionData};
+    use zcash_primitives::transaction::{
+        v7::{V7Fields, PQ_FORMAT_0},
+        TransactionData,
+    };
     use zcash_protocol::{
         consensus::{BlockHeight, BranchId},
         value::{ZatBalance, Zatoshis},
@@ -670,7 +691,7 @@ mod tests {
 
     use zcash_encoding::Vector;
 
-    use super::{parse_after_header, stub, v7_precompute, Tx, PQ_FORMAT_0, V7_HEADER};
+    use super::{parse_after_header, stub, v7_precompute, Tx, V7_HEADER};
     use crate::{
         ffi_guard::{ArmedPanicGuard, PANIC_PREFIX},
         test_harness_ffi::test_only_v7_builder,
@@ -832,6 +853,59 @@ mod tests {
             Zatoshis::from_u64(1000).unwrap(),
             script(&undefined)
         )));
+    }
+
+    /// When a v7 transaction omits `transparent_bundle` (no legacy inputs or outputs),
+    /// passing a non-empty `legacy_spent` still leaves the digests unavailable rather than
+    /// being silently ignored.
+    #[test]
+    fn non_empty_legacy_spent_rejected_without_transparent_bundle() {
+        // PQ-only v7 transaction: 1 PQ input, 1 PQ output, no legacy transparent bundle.
+        let mut pq_only = test_only_v7_builder();
+        pq_only.add_pq_input([7; 32], 0, &[0x51], u32::MAX, 1000);
+        pq_only.add_pq_output(1000, [0x44; 32]);
+        let bytes = pq_only.build().unwrap();
+        let tx = parse_after_header(V7_HEADER, &bytes[8..]).unwrap();
+        assert!(tx.inner().transparent_bundle().is_none());
+
+        assert!(
+            v7_precompute(&tx, &encode(&[]), &encode(&[pq_coin(1000, 0x33)]))
+                .unwrap()
+                .digests()
+                .is_ok()
+        );
+        assert!(
+            v7_precompute(&tx, &encode(&[coin(1000)]), &encode(&[pq_coin(1000, 0x33)]))
+                .unwrap()
+                .digests()
+                .is_err()
+        );
+        assert!(v7_precompute(&tx, &encode(&[]), &encode(&[]))
+            .unwrap()
+            .digests()
+            .is_err());
+
+        // Shielded-only v7 transaction: no legacy bundle and no PQ inputs.
+        let mut shielded_only = test_only_v7_builder();
+        shielded_only.set_sapling(1, 1, 0);
+        let bytes = shielded_only.build().unwrap();
+        let tx = parse_after_header(V7_HEADER, &bytes[8..]).unwrap();
+        assert!(tx.inner().transparent_bundle().is_none());
+
+        assert!(v7_precompute(&tx, &encode(&[]), &encode(&[]))
+            .unwrap()
+            .digests()
+            .is_ok());
+        assert!(v7_precompute(&tx, &encode(&[coin(1000)]), &encode(&[]))
+            .unwrap()
+            .digests()
+            .is_err());
+        assert!(
+            v7_precompute(&tx, &encode(&[]), &encode(&[pq_coin(1000, 0x33)]))
+                .unwrap()
+                .digests()
+                .is_err()
+        );
     }
 
     /// case-79: the position of a PQ input in its digest takes two bytes, so input 65,535

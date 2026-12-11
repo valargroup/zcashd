@@ -1148,6 +1148,9 @@ PrecomputedTransactionData::PrecomputedTransactionData(
     const std::vector<CTxOut>& allPrevOutputs) :
     preTx(nullptr, zcash_transaction_precomputed_free)
 {
+    if (txTo.IsV7()) {
+        return;
+    }
     CDataStream sAllPrevOutputs(SER_NETWORK, PROTOCOL_VERSION);
     sAllPrevOutputs << allPrevOutputs;
     SetPrecomputed(
@@ -1160,17 +1163,22 @@ PrecomputedTransactionData::PrecomputedTransactionData(
     const CTransaction& txTo,
     const std::vector<CTxOut>& allPrevOutputs,
     const std::vector<CTxOut>& pqPrevOutputs) :
-    PrecomputedTransactionData(txTo, allPrevOutputs)
+    preTx(nullptr, zcash_transaction_precomputed_free)
 {
+    CDataStream sAllPrevOutputs(SER_NETWORK, PROTOCOL_VERSION);
+    sAllPrevOutputs << allPrevOutputs;
     if (txTo.IsV7()) {
-        CDataStream sAllPrevOutputs(SER_NETWORK, PROTOCOL_VERSION);
-        sAllPrevOutputs << allPrevOutputs;
         CDataStream sPqPrevOutputs(SER_NETWORK, PROTOCOL_VERSION);
         sPqPrevOutputs << pqPrevOutputs;
         v7Precomputed = v7::precompute(
             txTo.GetV7().GetTx(),
             {reinterpret_cast<const uint8_t*>(sAllPrevOutputs.data()), sAllPrevOutputs.size()},
             {reinterpret_cast<const uint8_t*>(sPqPrevOutputs.data()), sPqPrevOutputs.size()});
+    } else {
+        SetPrecomputed(
+            txTo,
+            reinterpret_cast<const unsigned char*>(sAllPrevOutputs.data()),
+            sAllPrevOutputs.size());
     }
 }
 

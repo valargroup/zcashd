@@ -105,6 +105,9 @@ impl BatchValidator {
                 let (entry_digests, digests) = digests()?;
                 let cache = orchard_bundle_validity_cache();
 
+                // Intentionally use V5/V6 (not V7) even for v7 bundles: `Bundle::commitment(TxVersion::V7)`
+                // omits `value_balance` (relying on v7's value-pool delta map instead), whereas V5/V6
+                // commit directly to actions, flags, `value_balance`, anchor, proof, and signatures.
                 let tx_version = match bundle.bundle_version().note_version() {
                     orchard::NoteVersion::V2 => orchard::bundle::TxVersion::V5,
                     orchard::NoteVersion::V3 => orchard::bundle::TxVersion::V6,
@@ -156,8 +159,8 @@ impl BatchValidator {
                     // The bundle has been added to `inner.queued_entries` because it was not
                     // in the cache. We now add its authorization to the validation batch.
                     // Digests of another pool or action count make the bundle invalid.
-                    if batch.validator.add_bundle(bundle, digests).is_err() {
-                        batch.poison("invalid bundle");
+                    if let Err(e) = batch.validator.add_bundle(bundle, digests) {
+                        batch.poison(&format!("invalid bundle: {}", e));
                     }
                 }
             }

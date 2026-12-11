@@ -573,6 +573,29 @@ pub(crate) mod ffi {
             legacy_spent: &[u8],
             pq_spent: &[u8],
         );
+        fn set_signed_sapling(
+            self: &mut V7TestBuilder,
+            spends: usize,
+            spend_value: u64,
+            outputs: usize,
+            output_value: u64,
+            legacy_spent: &[u8],
+            pq_spent: &[u8],
+        );
+        fn set_signed_orchard(
+            self: &mut V7TestBuilder,
+            outputs: usize,
+            value: u64,
+            legacy_spent: &[u8],
+            pq_spent: &[u8],
+        );
+        fn set_signed_ironwood(
+            self: &mut V7TestBuilder,
+            outputs: usize,
+            value: u64,
+            legacy_spent: &[u8],
+            pq_spent: &[u8],
+        );
         fn set_coinbase(
             self: &mut V7TestBuilder,
             block_height: u32,
