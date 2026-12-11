@@ -259,7 +259,58 @@ BOOST_AUTO_TEST_CASE(v7_rejects_at_h_minus_1)
     BOOST_CHECK(!HaveCoin(COutPoint(funding->GetHash(), 0)));
 }
 
+// coinbase-1 lifted the temporary bad-cb-v7-unsupported guard, so a valid v7 coinbase
+// passes CheckTransaction and ContextualCheckBlock at NU8, while a wrong blockHeight is
+// rejected with bad-cb-v7-height-mismatch (DoS 100).
+BOOST_AUTO_TEST_CASE(v7_coinbase_accepted_from_h)
+{
+    MineTo(nu8Height - 1);
 
+    const uint64_t subsidy = Params().GetConsensus().GetBlockSubsidy(nu8Height);
+    const std::vector<uint32_t> ids{};
+    const std::vector<uint64_t> deposits{};
+    const std::vector<uint8_t> cbData{0x01};
+    const auto spk = ToBytes(P2shOpTrue());
+
+    auto makeCoinbase = [&](uint32_t height) {
+        auto builder = v7_test::new_builder();
+        builder->set_header(BranchId(Consensus::UPGRADE_NU8), height);
+        builder->set_coinbase(
+            height, subsidy, {ids.data(), ids.size()}, {deposits.data(), deposits.size()}, 0,
+            {cbData.data(), cbData.size()});
+        builder->add_legacy_output(subsidy, {spk.data(), spk.size()});
+        const CTransaction coinbaseTx(Build(builder));
+        BOOST_REQUIRE(coinbaseTx.IsV7());
+        BOOST_REQUIRE(coinbaseTx.IsCoinBase());
+        return coinbaseTx;
+    };
+
+    const CTransaction coinbaseTx = makeCoinbase(nu8Height);
+    {
+        CValidationState state;
+        auto verifier = ProofVerifier::Disabled();
+        BOOST_CHECK(CheckTransaction(coinbaseTx, state, verifier));
+    }
+    {
+        CBlock block;
+        block.nVersion = MIN_BLOCK_VERSION;
+        block.vtx.push_back(coinbaseTx);
+        CValidationState state;
+        BOOST_CHECK(ContextualCheckBlock(block, state, Params(), chainActive.Tip(), /*fCheckTransactions=*/false));
+        BOOST_CHECK(ContextualCheckBlock(block, state, Params(), chainActive.Tip(), /*fCheckTransactions=*/true));
+    }
+    {
+        CBlock block;
+        block.nVersion = MIN_BLOCK_VERSION;
+        block.vtx.push_back(makeCoinbase(nu8Height + 1));
+        CValidationState state;
+        BOOST_CHECK(!ContextualCheckBlock(block, state, Params(), chainActive.Tip(), /*fCheckTransactions=*/false));
+        int nDoS = 0;
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 100);
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-cb-v7-height-mismatch");
+    }
+}
 // signrawtransaction cannot write signatures into a v7 transaction, so it refuses one
 // instead of returning it unchanged.
 BOOST_AUTO_TEST_CASE(signrawtransaction_refuses_v7)

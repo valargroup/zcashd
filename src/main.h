@@ -701,7 +701,8 @@ struct V7CoinbaseIssuance {
 
 /**
  * Returns what a v7 coinbase transaction states for the block at `nHeight`, whose block
- * subsidy is `blockSubsidy` and whose other transactions pay `fees` (0 to MAX_MONEY).
+ * subsidy is `blockSubsidy` (0 to MAX_MONEY) and whose other transactions pay `fees`
+ * (0 to MAX_MONEY).
  */
 V7CoinbaseIssuance GetV7CoinbaseIssuance(
     const Consensus::Params& params, int nHeight, CAmount blockSubsidy, CAmount fees);

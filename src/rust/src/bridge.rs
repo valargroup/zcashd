@@ -664,6 +664,7 @@ pub(crate) mod ffi {
             legacy_spent: &[u8],
             pq_spent: &[u8],
         );
+        fn set_bundle_flags(self: &mut V7TestBuilder, bundle_type: u32, flags: u8);
         fn set_coinbase(
             self: &mut V7TestBuilder,
             block_height: u32,
