@@ -59,6 +59,7 @@ R2_UIVK_TESTNET_HRP = 'uvitest'
 P2PKH_KEY = item(0x00, bytes([7] * 65))
 P2SH_GARBAGE = item(0x01, bytes([7] * 40))
 SAPLING_IVK = item(0x02, bytes([3] * 64))
+ORCHARD_IVK = item(0x03, bytes([3] * 64))
 PQ_ITEM = item(0x04, bytes([1]) + bytes([0x11] * 32))
 SEED_FINGERPRINT = item(0xc1, bytes([5] * 32))
 DERIVATION_PATHS = item(0xc2, bytes([1, 0x00, 1]) + struct.pack('<I', 0x80000000))
@@ -185,17 +186,20 @@ def exercise(args, root):
         refused("full", 0, exported)
         for items in (
             [P2PKH_KEY],
-            [P2PKH_KEY, PQ_ITEM],
+            [ORCHARD_IVK, PQ_ITEM],
             [P2PKH_KEY, EXPIRY_HEIGHT, EXPIRY_TIME],
-            [P2PKH_KEY, PQ_ITEM, EXPIRY_HEIGHT, EXPIRY_TIME],
+            [ORCHARD_IVK, PQ_ITEM, EXPIRY_HEIGHT, EXPIRY_TIME],
         ):
             refused("incoming", 2, encode_ua(R2_UIVK_HRP, items))
+        # Common rejects P2PKH alongside PQ before the wallet checks import support.
+        assert_raises_message("Invalid viewing key", node, "z_importviewingkey",
+                              encode_ua(R2_UIVK_HRP, [P2PKH_KEY, PQ_ITEM]), "no")
         refused("incoming", 0, encode_ua(R0_UIVK_HRP, [SAPLING_IVK]))
         refused("full", 2, encode_ua(R2_UFVK_HRP, [P2PKH_KEY]))
         # nu8-245: Common ignores the derivation metadata of a Revision 2 UFVK.
         refused("full", 2, encode_ua(R2_UFVK_HRP, [P2PKH_KEY, SEED_FINGERPRINT, DERIVATION_PATHS]))
         # nu8-246 and nu8-192: Common refuses a malformed P2SH item and a PQ item in a UFVK.
-        for items in ([P2SH_GARBAGE], [P2PKH_KEY, PQ_ITEM]):
+        for items in ([P2SH_GARBAGE], [PQ_ITEM]):
             assert_raises_message("Invalid viewing key", node, "z_importviewingkey",
                                   encode_ua(R2_UFVK_HRP, items), "no")
         # A key for another network is no key here.

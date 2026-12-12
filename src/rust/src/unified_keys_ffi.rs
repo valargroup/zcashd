@@ -332,7 +332,11 @@ mod tests {
     const P2PKH_KEY: [u8; 65] = [7; 65];
 
     fn uivk(revision: Revision, pq: bool, expiry: bool) -> String {
-        let mut items = vec![Uitem::Data(Ivk::P2pkh(P2PKH_KEY))];
+        let mut items = vec![Uitem::Data(if pq {
+            Ivk::Orchard([3; 64])
+        } else {
+            Ivk::P2pkh(P2PKH_KEY)
+        })];
         if revision == Revision::R0 {
             // Revision 0 needs a shielded item; Common checks only its length.
             items.push(Uitem::Data(Ivk::Sapling([3; 64])));
