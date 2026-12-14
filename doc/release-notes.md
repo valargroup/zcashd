@@ -98,7 +98,8 @@ Wallet changes from NU8:
   ZIP 219 forbids new Sapling deposits. Pools that shield coinbase to Sapling
   must switch to Ironwood using a Unified Address with an Orchard receiver.
 - **PQ addresses (ZIP 333, ZIP 316 Revision 2).** `z_getaddressforaccount`
-  accepts the receiver type `"pq"`. It derives a post-quantum (PQ) transparent
+  accepts the receiver type `"pq"` on Mainnet, Testnet and Regtest.
+  It derives a post-quantum (PQ) transparent
   key and returns a Revision 2 Unified Address that holds its PQ receiver, and
   optionally an Orchard receiver. The optional fourth argument `pq_key_mode`
   chooses `"regular"` (the default) or `"high-volume"` keys; an account's first
