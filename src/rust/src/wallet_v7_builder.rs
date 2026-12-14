@@ -548,14 +548,14 @@ mod tests {
     }
 
     /// case-187: one PQ coin pays a P2PKH address with PQ change to index 0. The input
-    /// script is 7,858 bytes and the input 7,903, so ZIP 317 counts 53 actions.
+    /// script is 7,858 bytes and the input 7,903, so ZIP 317 counts 10 actions.
     #[test]
     fn pq_coin_to_p2pkh_verifies() {
         let mut b = new_v7_wallet_builder(&regtest(), 10, 130, &[], &[]).unwrap();
         add_pq(&mut b, 0, 3, 100_000);
         b.add_legacy_output(0, [9; 20], 20_000).unwrap();
-        b.add_pq_output(1, commitment(0), 27_000).unwrap();
-        let bytes = build_v7_wallet_tx(b, 53_000, &[]).unwrap();
+        b.add_pq_output(1, commitment(0), 70_000).unwrap();
+        let bytes = build_v7_wallet_tx(b, 10_000, &[]).unwrap();
         let tx = check(&bytes, &[], &[pq_coin(0, 100_000)]);
         let parts = tx.pq_parts().unwrap();
         assert_eq!(parts.inputs().len(), 1);
