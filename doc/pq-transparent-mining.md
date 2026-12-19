@@ -46,6 +46,29 @@ fixes the mode. Reusing index 0 publicly links the rewards.
 4. Wait for the shielding transaction to confirm. Check `z_getbalanceforaccount`
    with `[5, 1]` for the credit after fees in `pools.ironwood.valueZat`.
 
+## Automate shielding and payout wallet refills
+
+If your pool software pays workers from a transparent wallet, you can use
+[coinbase-sweeper](https://github.com/valargroup/coinbase-sweeper/releases)
+v0.2.0 or later with zcashd-compat v1.4.1. Check the release version first.
+v0.1.0 only handles legacy transparent rewards.
+
+1. Set `shielded_address` to the Orchard-only `<payout>` above. Put the
+   PQ-only `<reward>` in `sweep.coinbase_addresses`. Keep any old legacy
+   address in the list until its last reward matures and clears. The
+   `z_shieldcoinbase` wildcard selects legacy rewards only.
+2. Set `refill.destination` to the legacy or PQ-only address your payout
+   software spends from. Use `top_up` for a wallet-owned address. For a
+   separate wallet, use `drain_above` and repeat the destination in
+   `external_destination`.
+3. Follow the [pool guide](https://github.com/valargroup/coinbase-sweeper/blob/main/docs/POOL_GUIDE.md)
+   to check and dry-run both commands. Disable competing sweep and refill
+   jobs before the first live cycle. Check both transaction IDs and wait
+   for confirmation before enabling the services.
+
+Your pool software still pays workers. If it pays directly from Ironwood,
+run only `sweep` and use the batch example below.
+
 ## Pay a batch of workers
 
 Pass this parameter array to `z_sendmany`. Replace the placeholders with
