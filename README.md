@@ -17,14 +17,16 @@ To support the Zcashd wallet, it downloads and stores the entire history of Zcas
 transactions. Depending on the speed of your computer and network
 connection, the synchronization process could take several days. This
 implementation performs blockchain consensus validation, but does not expose
-APIs for mining. Mining users should use
-[Zakura](https://github.com/zakura-core/zakura/).
+APIs for mining. Use [Zakura](https://github.com/zakura-core/zakura/) for
+block templates and submission. The [mining pool wallet guide](doc/pq-transparent-mining.md)
+shows how to receive PQ transparent rewards, shield them into Ironwood and
+pay workers with this wallet.
 
 Get started quickly with our installer:
 `curl -fsSL https://raw.githubusercontent.com/zakura-core/zakura/main/scripts/install-zakura.sh | bash`
 
-Or see the full docs here:
-https://github.com/zakura-core/zakura/blob/main/book/src/user/zcashd-compat.md
+See the [Zakura setup guide](https://github.com/zakura-core/zakura/blob/main/docs/zcashd-compat.md)
+for wallet and node configuration.
 
 > ## Compatibility support policy
 >
