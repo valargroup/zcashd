@@ -1,0 +1,94 @@
+# Receive PQ transparent mining rewards and pay workers
+
+Follow the [Zakura mining guide][mining] to build and submit blocks.
+Use **zcashd-compat** to receive the PQ transparent reward, shield it into
+Ironwood at 100 confirmations and pay workers from Ironwood.
+Mainnet and public Testnet require shielding before transparent payouts.
+
+These examples use wallet RPCs from zcashd-compat v1.4.1. Start on Testnet
+with a [synced wallet and node][setup]. Check that `getbestblockhash`
+returns the same block hash on both.
+
+## Create the pool addresses
+
+Confirm the recovery phrase backup with `zcashd-wallet-tool` on a new wallet.
+Back up `wallet.dat` before creating the first PQ key, which raises the
+minimum wallet version. Unlock an encrypted wallet for key creation and signing.
+
+Call `z_getnewaccount` twice with `[]`. This example uses account 4 for
+rewards and 5 for payouts. Substitute the returned account numbers.
+Call `z_getaddressforaccount` in this order with each JSON parameter array.
+
+| Parameters | Use of the returned `address` |
+| --- | --- |
+| `[4, ["orchard"]]` | Issue Orchard first so the next address omits it. |
+| `[4, ["pq"], 0, "high-volume"]` | Save as `<reward>`. Require `receiver_types` to equal `["pq"]`. |
+| `[5, ["orchard"]]` | Save as `<payout>` for shielding into Ironwood and paying workers. |
+
+Give Zakura only the public `<reward>` address for `mining.miner_address`.
+Zakura normally pays a mixed Orchard and PQ address through Ironwood.
+Record the account numbers and key mode for recovery. The first PQ key
+fixes the mode. Reusing index 0 publicly links the rewards.
+
+## Check and shield one reward
+
+1. Call `gettransaction` with `["<coinbase txid>"]`. In `pqdetails` the
+   reward's `category` changes from `immature` to `generate` at 100
+   confirmations. Until then it stays out of the spendable balance.
+2. At 100 confirmations call `z_listunspent` with
+   `[1, 9999999, false, ["<reward>"]]`. Find the entry with `pool` equal to
+   `pq`. Match its `txid` to the coinbase and its `outindex` and `amount`
+   to the reward's `vout` and `amount` in `pqdetails`.
+   Legacy `listunspent` omits PQ coins.
+3. Call `z_shieldcoinbase` with `["<reward>", "<payout>", null, 1]`.
+   The wallet calculates the fee and selects at most one mature reward.
+   Save the returned `opid` and track it as described below.
+4. Wait for the shielding transaction to confirm. Check `z_getbalanceforaccount`
+   with `[5, 1]` for the credit after fees in `pools.ironwood.valueZat`.
+
+## Pay a batch of workers
+
+Pass this parameter array to `z_sendmany`. Replace the placeholders with
+addresses on the same network. Amounts are in ZEC. The example pays one
+PQ-only address and one legacy transparent address.
+
+```json
+[
+  "<payout>",
+  [
+    {"address": "<worker PQ-only address>", "amount": 0.001},
+    {"address": "<worker legacy address>", "amount": 0.002}
+  ],
+  1,
+  null,
+  "AllowRevealedRecipients"
+]
+```
+
+This policy allows public recipient addresses and amounts. The wallet
+returns the operation ID directly. Save it with the batch.
+
+## Track both wallet operations
+
+Call `z_getoperationstatus` with `[["<operation ID>"]]`. When the matching
+entry reports `success`, save `result.txid`. Call `gettransaction` with
+`["<txid>"]` and check confirmations before marking the payment complete.
+For the example batch, check both payments using that response.
+
+- Match the PQ worker's address in `pqdetails`. The wallet reports the
+  outgoing `amount` as `-0.001` ZEC.
+- Pass the wallet's `hex` field to `decoderawtransaction` as `["<hex>"]`.
+  Find the legacy worker in `vout[].scriptPubKey.addresses` and check that
+  output's `value` is `0.002` ZEC. This works without a transaction index.
+
+If a call times out or the wallet restarts, check wallet history and Zakura's
+mempool before retrying. A missing operation ID alone cannot tell you
+whether the wallet sent the payment.
+
+The [Regtest pool simulation](../qa/rpc-tests/README.md#nu8-mining-pool-simulation)
+exercises maturity, shielding and payouts with two disposable wallets.
+It replaces the miner output itself. Test the pool's actual block builder
+separately using the Zakura guide.
+
+[mining]: https://github.com/zakura-core/zakura/blob/main/docs/pq-transparent-mining.md
+[setup]: https://github.com/zakura-core/zakura/blob/main/docs/zcashd-compat.md
