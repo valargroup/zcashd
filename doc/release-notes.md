@@ -4,6 +4,14 @@ release-notes at release time)
 Notable changes
 ===============
 
+Optional lower wallet fees
+--------------------------
+
+Use `-marginalfee=<n>` to set the automatic wallet fee in whole zatoshis per
+logical action, from 400 to 1,000 (default). At 400 the minimum is 800
+zatoshis for two actions. Explicit RPC fees, the legacy `-paytxfee` override,
+and the mempool's fee policy are unchanged.
+
 Linux binary platform requirements
 ----------------------------------
 

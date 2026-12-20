@@ -66,8 +66,8 @@ size_t PqSingleKeyInputSize()
     return PQ_INPUT_FIXED_SIZE + GetSizeOfCompactSize(script) + script;
 }
 
-static CAmount
-CalcZIP317Fee(
+static size_t
+CountZIP317Actions(
         const CWallet& wallet,
         const std::optional<SpendableInputs>& inputs,
         const std::vector<ResolvedPayment>& payments,
@@ -145,7 +145,7 @@ CalcZIP317Fee(
     // From NU8, ZIP 317 counts 800 PQ input bytes or 160 legacy input bytes per
     // action. Like Common, we budget a sighash record for every legacy input
     // (`FeeRule::fee_required`, `InputSize::for_legacy_spend_at`).
-    size_t logicalActionCount = CalculateLogicalActionCount(
+    return CalculateLogicalActionCount(
             vin,
             vout,
             std::max(sproutInputCount, sproutOutputCount),
@@ -156,8 +156,6 @@ CalcZIP317Fee(
             pqOutputCount,
             nu8Active ? V7_SIGHASH_INFO_SIZE : 0,
             nu8Active ? TRANSPARENT_INPUT_BYTES_PER_ACTION : P2PKH_STANDARD_INPUT_SIZE);
-
-    return CalculateConventionalFee(logicalActionCount);
 }
 
 /**
@@ -400,9 +398,9 @@ ResolveNetPayment(
     // A send from PQ coins pays an Orchard receiver into Ironwood through the v7 builder.
     const bool allowOrchardRecipient = allowOrchard || PaysIronwoodFromPq(spendable, afterNU5, nu8Active);
 
-    // We initially resolve the payment with `MINIMUM_FEE` so that we can use the payment to
+    // We initially resolve the payment with the two-action minimum so that we can use the payment to
     // calculate the actual fee.
-    auto initialFee = fee.value_or(MINIMUM_FEE);
+    auto initialFee = fee.value_or(CalculateConventionalFee(0, walletMarginalFee));
     return ValidateAmount(spendable, initialFee)
         .and_then([&](void) {
             // Needed so that the initial call to `ResolvePayment` (which is just a placeholder used
@@ -421,7 +419,9 @@ ResolveNetPayment(
                     pqActive,
                     v7Spendable)
                 .and_then([&](const auto& rpayment) {
-                    auto finalFee = fee.value_or(CalcZIP317Fee(wallet, spendable, {rpayment}, std::nullopt, nu8Active, consensusBranchId));
+                    auto finalFee = fee.value_or(CalculateConventionalFee(
+                            CountZIP317Actions(wallet, spendable, {rpayment}, std::nullopt, nu8Active, consensusBranchId),
+                            walletMarginalFee));
                     return ValidateAmount(spendable, finalFee)
                         .and_then([&](void) {
                             return ResolvePayment(
@@ -1000,14 +1000,13 @@ CAmount GetConstrainedFee(
         bool nu8Active,
         uint32_t consensusBranchId)
 {
-    // We know that minRelayFee <= MINIMUM_FEE <= conventional_fee, so we can use an arbitrary
+    // The size-based relay fee cannot exceed the two-action minimum, so we can use an arbitrary
     // transaction size when constraining the fee, because we are guaranteed to already satisfy the
     // lower bound.
     constexpr unsigned int DUMMY_TX_SIZE = 1;
 
-    return CWallet::ConstrainFee(
-            CalcZIP317Fee(wallet, inputs, payments, changeAddr, nu8Active, consensusBranchId),
-            DUMMY_TX_SIZE);
+    const auto actions = CountZIP317Actions(wallet, inputs, payments, changeAddr, nu8Active, consensusBranchId);
+    return CWallet::ConstrainFee(CalculateConventionalFee(actions, walletMarginalFee), DUMMY_TX_SIZE);
 }
 
 static bool IsPqChange(const std::optional<ChangeAddress>& changeAddr)
@@ -1078,15 +1077,13 @@ SelectWithinUnpaidActionLimit(
     if (fee <= 0) {
         return std::nullopt;
     }
-    // Unpaid actions at the wallet's MARGINAL_FEE (1,000 zatoshis per logical action,
-    // with at least GRACE_ACTIONS). Because MARGINAL_FEE >= MEMPOOL_MARGINAL_FEE (400),
-    // staying within nTxUnpaidActionLimit here also satisfies CTxMemPoolEntry::GetUnpaidActionCount.
+    // Count the shortfall at the selected wallet rate, which is at least the mempool rate.
     CAmount conventionalFee =
         GetConstrainedFee(wallet, selected, resolved.GetResolvedPayments(), std::nullopt, nu8Active, consensusBranchId);
     if (fee >= conventionalFee) {
         return std::nullopt;
     }
-    CAmount unpaidActions = conventionalFee / MARGINAL_FEE - fee / MARGINAL_FEE;
+    CAmount unpaidActions = conventionalFee / walletMarginalFee - fee / walletMarginalFee;
     if (unpaidActions > nTxUnpaidActionLimit) {
         return std::nullopt;
     }
@@ -1120,7 +1117,7 @@ WalletTxBuilder::IterateLimit(
     SpendableInputs spendablePool = spendable;
     SpendableInputs spendableMut;
 
-    auto previousFee = MINIMUM_FEE;
+    auto previousFee = CalculateConventionalFee(0, walletMarginalFee);
     auto updatedFee = GetConstrainedFee(wallet, std::nullopt, resolved.GetResolvedPayments(), std::nullopt, nu8Active, consensusBranchId);
     // This is used to increase the target amount just enough (generally by 0 or 1) to force
     // selection of additional notes.
@@ -1202,7 +1199,7 @@ WalletTxBuilder::IterateLimit(
                                 targetAmount,
                                 changeAmount));
             }
-            // This happens when we have exactly `MARGINAL_FEE` change, then add a change output that
+            // This happens when we have one action of change, then add a change output that
             // causes the conventional fee to consume that change, leaving us with no change, which then
             // lowers the fee.
             if (updatedFee < previousFee) {
@@ -1394,8 +1391,8 @@ WalletTxBuilder::ResolveInputsAndPayments(
                 //       can add Sprout change to `Payments` (#5660), we need to check this before
                 //       adding the change payment. We can remove this check and make the later one
                 //       unconditional once that’s fixed.
-                auto conventionalFee =
-                    CalcZIP317Fee(wallet, spendableMut, resolved.GetResolvedPayments(), changeAddr, nu8Active, consensusBranchId);
+                auto conventionalFee = CalculateConventionalFee(
+                    CountZIP317Actions(wallet, spendableMut, resolved.GetResolvedPayments(), changeAddr, nu8Active, consensusBranchId));
                 if (finalFee > EXPLICIT_FEE_RATIO_CAP * conventionalFee) {
                     return tl::make_unexpected(AbsurdFeeError(conventionalFee, finalFee));
                 }
@@ -1411,8 +1408,8 @@ WalletTxBuilder::ResolveInputsAndPayments(
                     }
                 }
             } else {
-                auto conventionalFee =
-                    CalcZIP317Fee(wallet, spendableMut, resolved.GetResolvedPayments(), std::nullopt, nu8Active, consensusBranchId);
+                auto conventionalFee = CalculateConventionalFee(
+                    CountZIP317Actions(wallet, spendableMut, resolved.GetResolvedPayments(), std::nullopt, nu8Active, consensusBranchId));
                 if (finalFee > EXPLICIT_FEE_RATIO_CAP * conventionalFee) {
                     return tl::make_unexpected(AbsurdFeeError(conventionalFee, finalFee));
                 }
@@ -1923,8 +1920,7 @@ TransactionBuilderResult TransactionEffects::ApproveAndBuild(
                 "The transaction is %d bytes, more than the %d bytes that the mempool admits.",
                 txSize, PQ_WALLET_MAX_TX_BYTES));
         }
-        auto minRelayFee =
-            ::minRelayTxFee.GetFeeForRelay(txSize);
+        auto minRelayFee = CWallet::GetMinimumRelayFee(txSize);
         // This should only be possible if a user has provided an explicit fee.
         if (fee < minRelayFee) {
             return TransactionBuilderResult(
@@ -2240,7 +2236,7 @@ TransactionBuilderResult TransactionEffects::BuildV7(
                 "The transaction is %d bytes, more than the %d bytes that the mempool admits.",
                 txSize, PQ_WALLET_MAX_TX_BYTES));
         }
-        auto minRelayFee = ::minRelayTxFee.GetFeeForRelay(txSize);
+        auto minRelayFee = CWallet::GetMinimumRelayFee(txSize);
         if (fee < minRelayFee) {
             return TransactionBuilderResult(strprintf(
                 "Fee (%s) is below the minimum relay fee for this transaction (%s)",

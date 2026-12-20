@@ -10,8 +10,8 @@ static size_t ceil_div(size_t num, size_t den) {
     return (num + den - 1)/den;
 }
 
-CAmount CalculateConventionalFee(size_t logicalActionCount) {
-    return MARGINAL_FEE * std::max(GRACE_ACTIONS, logicalActionCount);
+CAmount CalculateConventionalFee(size_t logicalActionCount, CAmount marginalFee) {
+    return marginalFee * std::max(GRACE_ACTIONS, logicalActionCount);
 }
 
 CAmount CalculateMempoolConventionalFee(size_t logicalActionCount) {
