@@ -394,13 +394,14 @@ debug_enable_at_height = 0
         remaining = received - tx["ironwood"]["valueBalanceZat"]
         assert balance() == remaining
         # A transparent send to one UA funds Ironwood, as pool sweepers do instead of z_shieldcoinbase.
-        # The whole 1 ZEC input pays the conventional fee for one transparent input and two
-        # padded Ironwood actions.
-        swept_in = confirm(wallet("z_sendmany", first, [{"address": sweep, "amount": 0.99997}],
-                                  1, 0.00003, "AllowRevealedSenders"))
+        # The explicit fee takes precedence over the lower automatic wallet fee.
+        sweep_fee = 3_000
+        sweep_amount = COIN - sweep_fee
+        swept_in = confirm(wallet("z_sendmany", first, [{"address": sweep, "amount": sweep_amount / COIN}],
+                                  1, sweep_fee / COIN, "AllowRevealedSenders"))
         assert len(swept_in["vin"]) == 1 and not swept_in["vout"] and len(swept_in["ironwood"]["actions"]) == 2
-        assert -swept_in["ironwood"]["valueBalanceZat"] == COIN - 3 * MARGINAL_FEE
-        remaining += COIN - 3 * MARGINAL_FEE
+        assert -swept_in["ironwood"]["valueBalanceZat"] == sweep_amount
+        remaining += sweep_amount
         wait_for(lambda: balance() == remaining, "transparent funds credited to Ironwood")
         sapling_op = wallet("z_shieldcoinbase", mining, sapling, None, 1)
         sapling_result = result(sapling_op["opid"])
