@@ -8,10 +8,9 @@
 Covers case-195 and case-196 with oracle W: zcashd-compat's wallet builds each send, and
 zakurad accepts it into its mempool and mines it.
 
-- case-196: on case-187's shape (one PQ input, a P2PKH output and PQ change), the default
-  fee is 1,000 per ZIP 317 action. Explicit fees of 400 per action (the mempool minimum)
-  and 4 × 5,000 per action (the wallet's ratio cap) accept. The wallet refuses one
-  zatoshi above the cap.
+- A send with one PQ input, a P2PKH output and PQ change pays 400 per action
+  by default and 1,000 with the old rate configured. The wallet accepts explicit
+  fees up to 4 × 5,000 per action and refuses one zatoshi above that cap.
 - case-195: four PQ sends in a row, each spending the previous send's unconfirmed PQ
   change. zakurad admits a mempool group of at most 3 transactions, so sends 1 to 3
   accept and the wallet refuses the fourth.
@@ -37,10 +36,8 @@ from wallet_pq_spend import (
     zats,
 )
 
-# The mempool's fee per ZIP 317 action (MEMPOOL_MARGINAL_FEE, mp-3).
-MEMPOOL_MARGINAL_FEE = 400
-# The wallet's ratio cap on explicit fees (EXPLICIT_FEE_RATIO_CAP in src/zip317.h).
-EXPLICIT_FEE_RATIO_CAP = 4 * 5_000 // MARGINAL_FEE
+PREVIOUS_RATE = 1_000
+EXPLICIT_FEE_CAP = 4 * 5_000 * PQ_INPUT_ACTIONS
 
 
 def zec(zats):
@@ -71,15 +68,14 @@ def exercise(args, root):
         # PQ change.
         pair.send(keys["taddr2"], [{"address": a_pq, "amount": 1}])
         to = [{"address": keys["taddr3"], "amount": Decimal("0.01")}]
-        conventional = PQ_INPUT_ACTIONS * MARGINAL_FEE
 
-        # case-196: the default fee, and explicit fees at the mempool minimum and at the cap.
+        # With no flag, pay the relay floor. Explicit fees still use the original ceiling.
         txid = pair.send(a_pq, to)
-        assert_equal(pair.fee(txid), conventional)
-        for fee in (PQ_INPUT_ACTIONS * MEMPOOL_MARGINAL_FEE, EXPLICIT_FEE_RATIO_CAP * conventional):
+        assert_equal(pair.fee(txid), PQ_INPUT_ACTIONS * MARGINAL_FEE)
+        for fee in (PQ_INPUT_ACTIONS * PREVIOUS_RATE, EXPLICIT_FEE_CAP):
             txid = pair.send(a_pq, to, fee=zec(fee))
             assert_equal(pair.fee(txid), fee)
-        pair.refused(a_pq, to, "times the conventional fee", fee=zec(EXPLICIT_FEE_RATIO_CAP * conventional + 1))
+        pair.refused(a_pq, to, "times the conventional fee", fee=zec(EXPLICIT_FEE_CAP + 1))
 
         # case-195: three chained sends of unconfirmed PQ change enter the mempool together.
         chain = []
@@ -99,21 +95,24 @@ def exercise(args, root):
 
         # Restart only the wallet. The same peer must relay and mine payments at either rate.
         check_invalid_rates(pair)
-        pair.follow(stack, ["-marginalfee=400"])
+        higher_rate_wallet = stack.enter_context(ExitStack())
+        pair.follow(higher_rate_wallet, [f"-marginalfee={PREVIOUS_RATE}"])
         txid = pair.send(a_pq, to)
-        assert_equal(pair.fee(txid), PQ_INPUT_ACTIONS * MEMPOOL_MARGINAL_FEE)
+        assert_equal(pair.fee(txid), PQ_INPUT_ACTIONS * PREVIOUS_RATE)
 
         # A fee supplied by the caller still wins, up to the original absolute ceiling.
-        cap = EXPLICIT_FEE_RATIO_CAP * conventional
-        txid = pair.send(a_pq, to, fee=zec(cap))
-        assert_equal(pair.fee(txid), cap)
-        pair.refused(a_pq, to, "times the conventional fee", fee=zec(cap + 1))
+        for fee in (PQ_INPUT_ACTIONS * MARGINAL_FEE, EXPLICIT_FEE_CAP):
+            txid = pair.send(a_pq, to, fee=zec(fee))
+            assert_equal(pair.fee(txid), fee)
+        pair.refused(a_pq, to, "times the conventional fee", fee=zec(EXPLICIT_FEE_CAP + 1))
 
-        # A net payment spends the whole reward minus one input and two Ironwood actions.
+        # An explicit 400 remains valid and applies to shielding as well.
+        higher_rate_wallet.close()
+        pair.follow(stack, ["-marginalfee=400"])
         shield = pair.wallet("z_shieldcoinbase", keys["miner"], keys["a_orchard"], None, 1)
         txid = pair.confirm(shield["opid"])
         credited = -pair.tx(txid)["ironwood"]["valueBalanceZat"]
-        assert_equal(zats(shield["shieldingValue"]) - credited, 3 * MEMPOOL_MARGINAL_FEE)
+        assert_equal(zats(shield["shieldingValue"]) - credited, 3 * MARGINAL_FEE)
 
 
 def main(argv=None):

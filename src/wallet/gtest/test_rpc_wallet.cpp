@@ -135,7 +135,7 @@ public:
 
 /// Expects that the fee calculated during transaction construction matches the conventional fee of
 /// the built transaction, counted before NU8 as the wallet counts it. It allows the fee included in
-/// the transaction to be `MARGINAL_FEE` higher than that.
+/// the transaction to be one wallet action higher than that.
 ///
 /// Before NU8 the wallet counts 150 transparent input bytes per action, as Common's wallet does,
 /// while block construction counts Zakura's 160 at every height.
@@ -159,9 +159,9 @@ void ExpectConsistentFee(const TransactionStrategy& strategy, const TransactionE
             {},
             0,
             0,
-            P2PKH_STANDARD_INPUT_SIZE));
+            P2PKH_STANDARD_INPUT_SIZE), DEFAULT_WALLET_MARGINAL_FEE);
     // Allow one incremental fee tick of buffer above the conventional fee.
-    EXPECT_TRUE(effects.GetFee() == expectedFee || effects.GetFee() == expectedFee + MARGINAL_FEE)
+    EXPECT_TRUE(effects.GetFee() == expectedFee || effects.GetFee() == expectedFee + DEFAULT_WALLET_MARGINAL_FEE)
         << "effects.GetFee() = " << effects.GetFee() << std::endl
         << "conventional fee = " << expectedFee;
 }

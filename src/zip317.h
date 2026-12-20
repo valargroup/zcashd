@@ -13,8 +13,8 @@
 #include <vector>
 
 // Constants for fee calculation.
-// The default wallet rate also anchors the safety check on explicit fees.
-// Changing -marginalfee must not change that check.
+// The maximum wallet rate also anchors the safety check on explicit fees.
+// It stays fixed when the automatic wallet rate changes.
 static const CAmount MARGINAL_FEE = 1000;
 static const size_t GRACE_ACTIONS = 2;
 static const size_t P2PKH_STANDARD_INPUT_SIZE = 150;
@@ -51,6 +51,9 @@ static const CAmount MINIMUM_FEE = MARGINAL_FEE * GRACE_ACTIONS;
 /// The fee per logical action that the mempool requires: Zakura's `zip317::MARGINAL_FEE`,
 /// which its mempool and block templates use.
 static const CAmount MEMPOOL_MARGINAL_FEE = 400;
+
+/// Automatic wallet fees default to Zakura's relay floor.
+static const CAmount DEFAULT_WALLET_MARGINAL_FEE = MEMPOOL_MARGINAL_FEE;
 
 /// The fee that the mempool requires for the two grace actions. It also caps the
 /// size-based minimum relay fee, as Zakura's `MEMPOOL_TX_FEE_REQUIREMENT_CAP` does.

@@ -48,7 +48,7 @@ using namespace libzcash;
 CWallet* pwalletMain = NULL;
 /** Transaction fee set by the user */
 CFeeRate payTxFee(DEFAULT_TRANSACTION_FEE);
-CAmount walletMarginalFee = MARGINAL_FEE;
+CAmount walletMarginalFee = DEFAULT_WALLET_MARGINAL_FEE;
 bool bSpendZeroConfChange = DEFAULT_SPEND_ZEROCONF_CHANGE;
 bool fPayAtLeastCustomFee = true;
 unsigned int nAnchorConfirmations = DEFAULT_ANCHOR_CONFIRMATIONS;
@@ -7877,7 +7877,7 @@ std::string CWallet::GetWalletHelpString(bool showDebug)
     strUsage += HelpMessageOpt("-migrationdestaddress=<zaddr>", _("Set the Sapling migration address"));
     strUsage += HelpMessageOpt("-orchardactionlimit=<n>", strprintf(_("Set the maximum number of Orchard actions permitted in a transaction (default %u)"), DEFAULT_ORCHARD_ACTION_LIMIT));
     strUsage += HelpMessageOpt("-marginalfee=<n>", strprintf(_("Wallet fee in zatoshis per ZIP 317 logical action (%d to %d, default: %d). Explicit RPC fees and legacy -paytxfee take precedence."),
-                                                           MEMPOOL_MARGINAL_FEE, MARGINAL_FEE, MARGINAL_FEE));
+                                                           MEMPOOL_MARGINAL_FEE, MARGINAL_FEE, DEFAULT_WALLET_MARGINAL_FEE));
     strUsage += HelpMessageOpt("-paytxfee=<amt>", strprintf(_("The preferred fee rate (in %s per 1000 bytes) used for transactions created by legacy APIs (sendtoaddress, sendmany, and fundrawtransaction). "
                                                               "If the transaction is less than 1000 bytes then the fee rate is applied as though it were 1000 bytes. When this option is not set, "
                                                               "the ZIP 317 fee calculation is used."),

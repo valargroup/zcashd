@@ -26,6 +26,7 @@ import tempfile
 
 from wallet_ironwood_payouts import (
     LOCKBOX,
+    MARGINAL_FEE,
     RpcError,
     free_ports,
     node_process,
@@ -46,7 +47,6 @@ NU8_HEIGHT = 120
 # Zakura Regtest blocks start in 2011. Wallet keys need an earlier birthday.
 WALLET_BIRTH = 1296688000
 COIN = 100_000_000
-MARGINAL_FEE = 1_000
 # ZIP 317 logical actions of one single-key PQ input: ceil(7,903 / 800).
 PQ_INPUT_ACTIONS = 10
 POLICY = "NoPrivacy"

@@ -70,8 +70,7 @@ class MempoolLimit(BitcoinTestFramework):
         zaddr3 = self.nodes[0].z_getnewaddress('sapling')
 
         print("Filling mempool...")
-        # The wallet pays MARGINAL_FEE per action, above the MEMPOOL_MARGINAL_FEE below which
-        # the mempool adds the low-fee eviction penalty, so no transaction here has it.
+        # The wallet pays the relay floor, so these transactions avoid the low-fee penalty.
         fee = conventional_fee(3)
         assert fee * COIN >= MEMPOOL_MARGINAL_FEE * 3
         recipients = [{"address": zaddr1, "amount": Decimal('10.0') - fee}]

@@ -495,7 +495,7 @@ BOOST_AUTO_TEST_CASE(fee_one_zatoshi_short_rejects)
 
 // case-89 (nu8-335, nu8-345): the mempool accepts 400, 999 and 1,000 zatoshis per
 // conventional action, for a PQ spend (B1), a spend to a PQ output (B2) and a v5 P2PKH
-// spend, as Zakura's does. The wallet's 1,000 covers it.
+// spend, as Zakura's does. The default wallet rate meets this floor.
 BOOST_AUTO_TEST_CASE(marginal_fee_of_400_accepts)
 {
     Fund(3);
