@@ -1145,7 +1145,8 @@ WalletTxBuilder::IterateLimit(
                         dustThreshold,
                         resolved.GetRecipientPools(),
                         allowOrchard);
-            changeAmount = spendableMut.Total() - targetAmount;
+            const CAmount selectedAmount = spendableMut.Total();
+            changeAmount = selectedAmount - targetAmount;
             if (foundSufficientFunds) {
                 if (spendableMut.HasPqInputs()) {
                     // Once notes could not cover the required amount and PQ coins were selected,
@@ -1187,6 +1188,19 @@ WalletTxBuilder::IterateLimit(
                         changeAmount > 0 ? changeAddr : std::nullopt,
                         nu8Active,
                         consensusBranchId);
+
+                // Adding PQ change can reduce the consolidation discount enough to
+                // consume all the change. Before selecting another input, check if
+                // the remainder covers the fee without that output.
+                const CAmount remainder = selectedAmount - sendAmount;
+                if (changeAmount > 0 && IsPqChange(changeAddr) && remainder <= updatedFee) {
+                    const auto feeWithoutChange = GetConstrainedFee(
+                            wallet, spendableMut, resolved.GetResolvedPayments(), std::nullopt,
+                            nu8Active, consensusBranchId);
+                    if (remainder >= feeWithoutChange) {
+                        return std::make_optional<LimitResult>(std::move(spendableMut), remainder, std::nullopt);
+                    }
+                }
             } else {
                 if (auto underpaid = SelectWithinUnpaidActionLimit(
                         wallet, spendable, resolved, sendAmount, dustThreshold, allowOrchard, nu8Active, consensusBranchId)) {
