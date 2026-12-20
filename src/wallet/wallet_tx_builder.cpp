@@ -73,7 +73,8 @@ CountZIP317Actions(
         const std::vector<ResolvedPayment>& payments,
         const std::optional<ChangeAddress>& changeAddr,
         bool nu8Active,
-        uint32_t consensusBranchId)
+        uint32_t consensusBranchId,
+        FeePurpose purpose = FeePurpose::Transaction)
 {
     std::vector<CTxOut> vout{};
     size_t sproutOutputCount{}, saplingOutputCount{}, orchardOutputCount{}, pqOutputCount{};
@@ -155,7 +156,8 @@ CountZIP317Actions(
             pqInputScriptSizes,
             pqOutputCount,
             nu8Active ? V7_SIGHASH_INFO_SIZE : 0,
-            nu8Active ? TRANSPARENT_INPUT_BYTES_PER_ACTION : P2PKH_STANDARD_INPUT_SIZE);
+            nu8Active ? TRANSPARENT_INPUT_BYTES_PER_ACTION : P2PKH_STANDARD_INPUT_SIZE,
+            purpose);
 }
 
 /**
@@ -1392,7 +1394,8 @@ WalletTxBuilder::ResolveInputsAndPayments(
                 //       adding the change payment. We can remove this check and make the later one
                 //       unconditional once that’s fixed.
                 auto conventionalFee = CalculateConventionalFee(
-                    CountZIP317Actions(wallet, spendableMut, resolved.GetResolvedPayments(), changeAddr, nu8Active, consensusBranchId));
+                    CountZIP317Actions(wallet, spendableMut, resolved.GetResolvedPayments(),
+                        changeAddr, nu8Active, consensusBranchId, FeePurpose::ExplicitFeeLimit));
                 if (finalFee > EXPLICIT_FEE_RATIO_CAP * conventionalFee) {
                     return tl::make_unexpected(AbsurdFeeError(conventionalFee, finalFee));
                 }
@@ -1409,7 +1412,8 @@ WalletTxBuilder::ResolveInputsAndPayments(
                 }
             } else {
                 auto conventionalFee = CalculateConventionalFee(
-                    CountZIP317Actions(wallet, spendableMut, resolved.GetResolvedPayments(), std::nullopt, nu8Active, consensusBranchId));
+                    CountZIP317Actions(wallet, spendableMut, resolved.GetResolvedPayments(),
+                        std::nullopt, nu8Active, consensusBranchId, FeePurpose::ExplicitFeeLimit));
                 if (finalFee > EXPLICIT_FEE_RATIO_CAP * conventionalFee) {
                     return tl::make_unexpected(AbsurdFeeError(conventionalFee, finalFee));
                 }

@@ -82,13 +82,16 @@ static const size_t PQ_INPUT_FIXED_SIZE = 36 + 4 + V7_SIGHASH_INFO_SIZE;
 /// 32-byte commitment (ZIP 273 "Fees"; Zakura `PQ_OUTPUT_BYTES`).
 static const size_t PQ_OUTPUT_SIZE = 8 + 1 + 1 + 32;
 
-/// Return the number of logical actions calculated according to
+/// Keep the wallet's explicit fee ceiling independent of consolidation discounts.
+enum class FeePurpose { Transaction, ExplicitFeeLimit };
+
+/// Return the number of logical actions using Zakura's fee policy based on
 /// <https://zips.z.cash/zip-0317#fee-calculation>.
 ///
 /// `pqInputScriptSizes` holds the script length of each PQ input of a v7 transaction, and
 /// `pqOutputCount` its number of PQ outputs. Count each PQ input's fixed fields,
-/// CompactSize prefix and script, then divide the aggregate PQ byte count by five
-/// before combining it with the legacy inputs. Each PQ output contributes 42 bytes.
+/// CompactSize prefix and script. Apply the consolidation discount before scaling
+/// PQ bytes and combining them with legacy inputs. Each PQ output contributes 42 bytes.
 ///
 /// `legacySighashSize` adds the v7 sighash record to each legacy input when applicable.
 /// `inputBytesPerAction` is 160 for NU8 and the mempool, 150 for earlier wallet estimates.
@@ -102,6 +105,7 @@ size_t CalculateLogicalActionCount(
         const std::vector<size_t>& pqInputScriptSizes,
         size_t pqOutputCount,
         size_t legacySighashSize,
-        size_t inputBytesPerAction);
+        size_t inputBytesPerAction,
+        FeePurpose purpose = FeePurpose::Transaction);
 
 #endif // ZCASH_ZIP317_H
