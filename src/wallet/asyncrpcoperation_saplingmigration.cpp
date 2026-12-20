@@ -166,7 +166,7 @@ bool AsyncRPCOperation_saplingmigration::main_impl() {
         // each subsequent JoinSplit will consume one real input, usually (it is possible
         // for the builder to use fewer JoinSplits but this only results in overestimating
         // the fee). The number of Sapling outputs will be padded to 2.
-        auto fee = CalculateConventionalFee(2 * fromNotes.size() + 2);
+        auto fee = CalculateConventionalFee(2 * fromNotes.size() + 2, walletMarginalFee);
         builder.SetFee(fee);
 
         builder.AddSaplingOutput(

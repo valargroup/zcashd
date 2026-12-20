@@ -48,6 +48,7 @@ using namespace libzcash;
 CWallet* pwalletMain = NULL;
 /** Transaction fee set by the user */
 CFeeRate payTxFee(DEFAULT_TRANSACTION_FEE);
+CAmount walletMarginalFee = MARGINAL_FEE;
 bool bSpendZeroConfChange = DEFAULT_SPEND_ZEROCONF_CHANGE;
 bool fPayAtLeastCustomFee = true;
 unsigned int nAnchorConfirmations = DEFAULT_ANCHOR_CONFIRMATIONS;
@@ -7074,7 +7075,7 @@ bool CWallet::CreateTransaction(const vector<CRecipient>& vecSend, CWalletTx& wt
 
                 // If we made it here and we aren't even able to meet the relay fee on the next pass, give up
                 // because we must be at the maximum allowed fee.
-                if (nFeeNeeded < ::minRelayTxFee.GetFeeForRelay(nBytes))
+                if (nFeeNeeded < GetMinimumRelayFee(nBytes))
                 {
                     strFailReason = _("Transaction too large for fee policy");
                     return false;
@@ -7178,9 +7179,16 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, std::optional<std::reference_
     return true;
 }
 
+CAmount CWallet::GetMinimumRelayFee(unsigned int nTxBytes)
+{
+    // A large shielded transaction can still have just two actions. The mempool
+    // caps its size-based check at 800 zatoshis, so the wallet can pay that rate.
+    return std::min(::minRelayTxFee.GetFeeForRelay(nTxBytes), CalculateConventionalFee(0, walletMarginalFee));
+}
+
 CAmount CWallet::ConstrainFee(CAmount requestedFee, unsigned int nTxBytes)
 {
-    return std::min(std::max(::minRelayTxFee.GetFeeForRelay(nTxBytes), requestedFee), maxTxFee);
+    return std::min(std::max(GetMinimumRelayFee(nTxBytes), requestedFee), maxTxFee);
 }
 
 CAmount CWallet::GetMinimumFee(const CTransaction& tx, unsigned int nTxBytes)
@@ -7189,7 +7197,7 @@ CAmount CWallet::GetMinimumFee(const CTransaction& tx, unsigned int nTxBytes)
     CAmount nFeeNeeded = payTxFee.GetFee(std::max((unsigned int)1000, nTxBytes));
     // User didn't set: use conventional fee
     if (nFeeNeeded == 0)
-        nFeeNeeded = tx.GetConventionalFee();
+        nFeeNeeded = CalculateConventionalFee(tx.GetLogicalActionCount(), walletMarginalFee);
     return ConstrainFee(nFeeNeeded, nTxBytes);
 }
 
@@ -7868,6 +7876,8 @@ std::string CWallet::GetWalletHelpString(bool showDebug)
     strUsage += HelpMessageOpt("-migration", _("Enable the Sprout to Sapling migration"));
     strUsage += HelpMessageOpt("-migrationdestaddress=<zaddr>", _("Set the Sapling migration address"));
     strUsage += HelpMessageOpt("-orchardactionlimit=<n>", strprintf(_("Set the maximum number of Orchard actions permitted in a transaction (default %u)"), DEFAULT_ORCHARD_ACTION_LIMIT));
+    strUsage += HelpMessageOpt("-marginalfee=<n>", strprintf(_("Wallet fee in zatoshis per ZIP 317 logical action (%d to %d, default: %d). Explicit RPC fees and legacy -paytxfee take precedence."),
+                                                           MEMPOOL_MARGINAL_FEE, MARGINAL_FEE, MARGINAL_FEE));
     strUsage += HelpMessageOpt("-paytxfee=<amt>", strprintf(_("The preferred fee rate (in %s per 1000 bytes) used for transactions created by legacy APIs (sendtoaddress, sendmany, and fundrawtransaction). "
                                                               "If the transaction is less than 1000 bytes then the fee rate is applied as though it were 1000 bytes. When this option is not set, "
                                                               "the ZIP 317 fee calculation is used."),
@@ -8142,6 +8152,15 @@ bool CWallet::ParameterInteraction(const CChainParams& params)
     {
         UIWarning(_("The argument -mintxfee is no longer supported."));
     }
+    if (mapArgs.count("-marginalfee")) {
+        CAmount rate;
+        if (!ParseInt64(mapArgs["-marginalfee"], &rate) ||
+            rate < MEMPOOL_MARGINAL_FEE || rate > MARGINAL_FEE) {
+            return UIError(strprintf(_("Invalid -marginalfee: expected an integer from %d to %d zatoshis per logical action."),
+                                     MEMPOOL_MARGINAL_FEE, MARGINAL_FEE));
+        }
+        walletMarginalFee = rate;
+    }
     if (mapArgs.count("-paytxfee"))
     {
         CAmount nFeePerK = 0;
@@ -8159,7 +8178,7 @@ bool CWallet::ParameterInteraction(const CChainParams& params)
     if (mapArgs.count("-maxtxfee"))
     {
         CAmount nMaxFee = 0;
-        CAmount lowMaxTxFee = CalculateConventionalFee(LOW_LOGICAL_ACTIONS);
+        CAmount lowMaxTxFee = CalculateConventionalFee(LOW_LOGICAL_ACTIONS, walletMarginalFee);
         if (!ParseMoney(mapArgs["-maxtxfee"], nMaxFee))
             return UIError(AmountErrMsg("maxtxfee", mapArgs["-maxtxfee"]));
         if (nMaxFee > HIGH_MAX_TX_FEE)

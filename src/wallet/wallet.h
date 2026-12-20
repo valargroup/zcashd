@@ -54,6 +54,8 @@ extern CWallet* pwalletMain;
  * Settings
  */
 extern CFeeRate payTxFee;
+//! Zatoshis per logical action for automatic wallet fees.
+extern CAmount walletMarginalFee;
 extern bool bSpendZeroConfChange;
 extern bool fPayAtLeastCustomFee;
 extern unsigned int nAnchorConfirmations;
@@ -2238,6 +2240,9 @@ public:
     }
 
     bool CommitTransaction(CWalletTx& wtxNew, std::optional<std::reference_wrapper<CReserveKey>> reservekey, CValidationState& state);
+
+    /** Size-based relay requirement, capped at the wallet's two-action fee. */
+    static CAmount GetMinimumRelayFee(unsigned int nTxBytes);
 
     /** Adjust the requested fee by bounding it below to the minimum relay fee required
      * for a transaction of the given size and bounding it above to the maximum fee

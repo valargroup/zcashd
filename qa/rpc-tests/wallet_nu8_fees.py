@@ -22,6 +22,7 @@ import argparse
 from contextlib import ExitStack
 from decimal import Decimal
 from pathlib import Path
+import subprocess
 import tempfile
 
 from wallet_pq_spend import (
@@ -33,6 +34,7 @@ from wallet_pq_spend import (
     fund,
     pq_address,
     setup,
+    zats,
 )
 
 # The mempool's fee per ZIP 317 action (MEMPOOL_MARGINAL_FEE, mp-3).
@@ -45,12 +47,23 @@ def zec(zats):
     return Decimal(zats) / COIN
 
 
+def check_invalid_rates(pair):
+    for rate in ("399", "1001", "400.5", "400zats"):
+        result = subprocess.run(
+            [str(pair.args.zcashd), "-regtest", f"-datadir={pair.datadir}", "-listen=0",
+             f"-connect=127.0.0.1:{pair.peer}", "-printtoconsole", f"-marginalfee={rate}"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        assert result.returncode != 0 and "Invalid -marginalfee" in result.stdout, rate
+
+
 def exercise(args, root):
     with ExitStack() as stack:
         pair = Pair(args, root, stack)
         with ExitStack() as initial:
             keys = setup(pair, initial)
-        pair.start(keys["miner"])
+        pair.start_zakura(keys["miner"])
+        default_wallet = stack.enter_context(ExitStack())
+        pair.follow(default_wallet)
         fund(pair, keys)
         a_pq, _, types = pq_address(pair, keys["a"])
         assert_equal(types, {"pq"})
@@ -82,6 +95,25 @@ def exercise(args, root):
             assert mined.get("confirmations", 0) >= 1, mined
         # After the block, the coin's change is confirmed and spends again.
         pair.send(a_pq, to)
+        default_wallet.close()
+
+        # Restart only the wallet. The same peer must relay and mine payments at either rate.
+        check_invalid_rates(pair)
+        pair.follow(stack, ["-marginalfee=400"])
+        txid = pair.send(a_pq, to)
+        assert_equal(pair.fee(txid), PQ_INPUT_ACTIONS * MEMPOOL_MARGINAL_FEE)
+
+        # A fee supplied by the caller still wins, up to the original absolute ceiling.
+        cap = EXPLICIT_FEE_RATIO_CAP * conventional
+        txid = pair.send(a_pq, to, fee=zec(cap))
+        assert_equal(pair.fee(txid), cap)
+        pair.refused(a_pq, to, "times the conventional fee", fee=zec(cap + 1))
+
+        # A net payment spends the whole reward minus one input and two Ironwood actions.
+        shield = pair.wallet("z_shieldcoinbase", keys["miner"], keys["a_orchard"], None, 1)
+        txid = pair.confirm(shield["opid"])
+        credited = -pair.tx(txid)["ironwood"]["valueBalanceZat"]
+        assert_equal(zats(shield["shieldingValue"]) - credited, 3 * MEMPOOL_MARGINAL_FEE)
 
 
 def main(argv=None):

@@ -9,6 +9,21 @@ These examples use wallet RPCs from zcashd-compat v1.4.1. Start on Testnet
 with a [synced wallet and node][setup]. Check that `getbestblockhash`
 returns the same block hash on both.
 
+## Choose the automatic wallet fee
+
+The wallet pays 1,000 zatoshis per logical action by default. Check that
+`zcashd -help` lists `-marginalfee` before using this option. It was added
+after v1.4.1. To use Zakura's minimum, start the wallet with
+`-marginalfee=400` or put `marginalfee=400` in
+`zcash.conf` and restart the wallet. Use an integer from 400 to 1,000. This
+setting affects all automatic wallet fees, including legacy sends. An explicit
+RPC fee or a legacy `-paytxfee` rate still takes precedence.
+
+Leave the fee argument at `null` in the examples below. Shielding one single-key
+PQ reward into Ironwood takes 12 actions, so the wallet pays 4,800 zatoshis
+at the lower rate. Check that the transaction confirms before spending the
+proceeds. Lower fees can take longer to confirm when blocks are full.
+
 ## Create the pool addresses
 
 Confirm the recovery phrase backup with `zcashd-wallet-tool` on a new wallet.

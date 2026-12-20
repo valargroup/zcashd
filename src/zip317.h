@@ -13,8 +13,8 @@
 #include <vector>
 
 // Constants for fee calculation.
-// ZIP 317 specifies 5000 zatoshis per logical action. This wallet charges 1000, which still
-// covers the 400 that Zakura, the node it runs behind, requires for mempool acceptance.
+// The default wallet rate also anchors the safety check on explicit fees.
+// Changing -marginalfee must not change that check.
 static const CAmount MARGINAL_FEE = 1000;
 static const size_t GRACE_ACTIONS = 2;
 static const size_t P2PKH_STANDARD_INPUT_SIZE = 150;
@@ -49,8 +49,7 @@ static const int64_t EXPLICIT_FEE_RATIO_CAP = WEIGHT_RATIO_CAP * ZIP317_MARGINAL
 static const CAmount MINIMUM_FEE = MARGINAL_FEE * GRACE_ACTIONS;
 
 /// The fee per logical action that the mempool requires: Zakura's `zip317::MARGINAL_FEE`,
-/// which its mempool and block templates use (decision D-14). The wallet and
-/// `getstandardfee` keep paying MARGINAL_FEE, which covers it.
+/// which its mempool and block templates use.
 static const CAmount MEMPOOL_MARGINAL_FEE = 400;
 
 /// The fee that the mempool requires for the two grace actions. It also caps the
@@ -59,7 +58,7 @@ static const CAmount MEMPOOL_MINIMUM_FEE = MEMPOOL_MARGINAL_FEE * GRACE_ACTIONS;
 
 /// Return the conventional fee for the given `logicalActionCount` calculated according to
 /// <https://zips.z.cash/zip-0317#fee-calculation>.
-CAmount CalculateConventionalFee(size_t logicalActionCount);
+CAmount CalculateConventionalFee(size_t logicalActionCount, CAmount marginalFee = MARGINAL_FEE);
 
 /// Return the conventional fee at the mempool's MEMPOOL_MARGINAL_FEE.
 CAmount CalculateMempoolConventionalFee(size_t logicalActionCount);
