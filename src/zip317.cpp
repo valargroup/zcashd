@@ -41,11 +41,20 @@ size_t CalculateLogicalActionCount(
         const std::vector<size_t>& pqInputScriptSizes,
         size_t pqOutputCount,
         size_t legacySighashSize,
-        size_t inputBytesPerAction) {
+        size_t inputBytesPerAction,
+        FeePurpose purpose) {
     const size_t legacyInputBytes = GetTxIOFieldSize(vin) + legacySighashSize * vin.size();
     size_t pqInputBytes = 0;
     for (size_t scriptSize : pqInputScriptSizes) {
         pqInputBytes += PQ_INPUT_FIXED_SIZE + GetSizeOfCompactSize(scriptSize) + scriptSize;
+    }
+    // Every transparent output offsets one PQ removal. Only PQ input bytes earn credit.
+    const size_t inputs = pqInputScriptSizes.size();
+    const size_t outputs = vout.size() + pqOutputCount;
+    if (purpose == FeePurpose::Transaction && inputs >= 2 && inputs > outputs) {
+        // Transaction size bounds both factors. Widen before multiplying and round the credit down.
+        const uint64_t credit = uint64_t{pqInputBytes} * (inputs - outputs) / (2 * inputs);
+        pqInputBytes -= credit;
     }
     // Scale once so legacy and PQ inputs can share a partial action (ZIP 317 revision 3).
     const size_t tx_in_total_size = legacyInputBytes + ceil_div(pqInputBytes, PQ_INPUT_DISCOUNT);

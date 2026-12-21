@@ -684,8 +684,8 @@ TEST(WalletPqSpend, Case191MostPqInputs)
     std::vector<CAmount> values(45, 100000);
     s.FundPq(0, values);
     CKeyID to = CKeyID(uint160(ParseHex("2122232425262728292a2b2c2d2e2f3031323334")));
-    // 40 coins pay 4,000,000 less the fee of ⌈40 × 7,903 / 800⌉ actions.
-    const CAmount fee40 = ((40 * 7903 + 799) / 800) * DEFAULT_WALLET_MARGINAL_FEE;
+    // With one transparent output, 39 of the 40 inputs earn half credit.
+    const CAmount fee40 = 203 * DEFAULT_WALLET_MARGINAL_FEE;
     auto sent = s.Send(s.PqSelector(), Pay(to, 40 * 100000 - fee40), PrivacyPolicy::NoPrivacy, fee40);
     ASSERT_TRUE(sent.tx.has_value()) << sent.error;
     EXPECT_EQ(sent.tx->GetPqPrevouts().size(), 40);
@@ -730,6 +730,7 @@ TEST(WalletPqSpend, Case192MergePqCoins)
     ASSERT_TRUE(merged.tx.has_value()) << merged.error;
     s.Verify(merged.tx.value());
     EXPECT_EQ(merged.tx->GetPqPrevouts().size(), 3);
+    EXPECT_EQ(merged.fee, 20 * DEFAULT_WALLET_MARGINAL_FEE);
     ASSERT_EQ(merged.tx->GetPqOutputs().size(), 1);
     EXPECT_EQ(merged.tx->GetPqOutputs()[0].nValue, 400000 - fee + 200000 - merged.fee);
 }
@@ -867,6 +868,32 @@ TEST(WalletPqSpend, Case194ShieldPqCoinbase)
     EXPECT_EQ(regtest.tx->GetIronwoodBundle().GetValueBalance(), -(312500000 - 100000000 - regtest.fee));
 }
 
+TEST(WalletPqSpend, ShieldBatchAtDefaultWalletFee)
+{
+    PqSpend s;
+    for (int i = 0; i < 20; ++i) {
+        s.MinePqCoinbase(0, 1000000, i == 19 ? COINBASE_MATURITY : 1);
+    }
+    UnifiedAddress own;
+    {
+        LOCK2(cs_main, s.wallet.cs_wallet);
+        auto address = s.wallet.GenerateUnifiedAddress(s.account, {ReceiverType::Orchard}, diversifier_index_t(5));
+        own = std::get<AddressAndIndex>(address).first;
+    }
+    CoinbaseMustBeShielded shielded;
+    auto shield = s.Send(
+        s.PqSelector(0, TransparentCoinbasePolicy::Require), NetAmountRecipient(own, std::nullopt),
+        PrivacyPolicy::AllowRevealedSenders, std::nullopt, COINBASE_MATURITY, std::nullopt, true);
+    ASSERT_TRUE(shield.tx.has_value()) << shield.error;
+    const auto& tx = shield.tx.value();
+    s.Verify(tx);
+    EXPECT_EQ(tx.GetPqPrevouts().size(), 20u);
+    EXPECT_EQ(shield.fee, 40400);
+    EXPECT_EQ(tx.GetConventionalFee(), 101000);
+    EXPECT_EQ(tx.GetMempoolConventionalFee(), 40400);
+    EXPECT_EQ(tx.GetIronwoodBundle().GetValueBalance(), -(20000000 - shield.fee));
+}
+
 // IterateLimit must re-resolve change when a later fee iteration pulls in a PQ coinbase
 // coin (switching change to Ironwood and updating the fee if an Ironwood bundle is added)
 // or a lower-index PQ coin (keeping change at index zero).
@@ -885,7 +912,6 @@ TEST(WalletPqSpend, IterateLimitReResolvesChangeForPqCoinbaseAndLowerIndex)
             auto result = s.wallet.GenerateUnifiedAddress(s.account, {ReceiverType::Orchard}, diversifier_index_t(5));
             own = std::get<AddressAndIndex>(result).first;
         }
-        const CAmount expectedFee = (((2 * 7903 + 799) / 800) + 2) * walletMarginalFee;
         {
             CoinbaseMustBeShielded shielded;
             auto sent = s.Send(s.PqSelector(), Pay(own, 200000000));
@@ -894,7 +920,7 @@ TEST(WalletPqSpend, IterateLimitReResolvesChangeForPqCoinbaseAndLowerIndex)
             EXPECT_EQ(sent.tx->GetPqPrevouts().size(), 2);
             EXPECT_EQ(sent.tx->GetPqOutputs().size(), 0);
             EXPECT_EQ(sent.tx->vout.size(), 0);
-            EXPECT_EQ(sent.fee, expectedFee);
+            EXPECT_EQ(sent.fee, 12 * walletMarginalFee);
             EXPECT_EQ(sent.tx->GetIronwoodBundle().GetValueBalance(), -(300005000 - sent.fee));
         }
 
@@ -907,7 +933,7 @@ TEST(WalletPqSpend, IterateLimitReResolvesChangeForPqCoinbaseAndLowerIndex)
         EXPECT_EQ(regtest.tx->GetPqPrevouts().size(), 2);
         ASSERT_EQ(regtest.tx->vout.size(), 1);
         EXPECT_EQ(regtest.tx->GetPqOutputs().size(), 0);
-        EXPECT_EQ(regtest.fee, expectedFee);
+        EXPECT_EQ(regtest.fee, 17 * walletMarginalFee);
         EXPECT_EQ(regtest.tx->GetIronwoodBundle().GetValueBalance(), -(300005000 - 200000000 - regtest.fee));
     }
 
@@ -1246,6 +1272,66 @@ TEST(WalletPqSpend, FeeCountsPqSizes)
     auto two = s.Send(s.PqSelector(), Pay(to, 1500000));
     ASSERT_TRUE(two.tx.has_value()) << two.error;
     EXPECT_EQ(two.fee, ((2 * 7903 + 799) / 800) * DEFAULT_WALLET_MARGINAL_FEE);
+
+    // With no change, only one transparent output offsets the two inputs.
+    // The explicit ceiling still uses the original 20 actions.
+    const CAmount cap = EXPLICIT_FEE_RATIO_CAP * 20 * MARGINAL_FEE;
+    auto capped = s.Send(s.PqSelector(), Pay(to, 2000000 - cap), PrivacyPolicy::NoPrivacy, cap);
+    ASSERT_TRUE(capped.tx.has_value()) << capped.error;
+    EXPECT_EQ(capped.fee, cap);
+    EXPECT_EQ(capped.tx->GetLogicalActionCount(), 15u);
+    auto above = s.Send(s.PqSelector(), Pay(to, 2000000 - cap - 1), PrivacyPolicy::NoPrivacy, cap + 1);
+    ASSERT_TRUE(above.refused.has_value());
+    EXPECT_NE(std::get_if<AbsurdFeeError>(&above.refused.value()), nullptr);
+}
+
+TEST(WalletPqSpend, AutomaticFeeWithoutPqChange)
+{
+    PqSpend s;
+    s.FundPq(0, {1000000, 1000000});
+    CKeyID to = CKeyID(uint160(ParseHex("8182838485868788898a8b8c8d8e8f9091929394")));
+
+    // Two inputs cost 15 actions with just the payment, or 20 with PQ change.
+    // Between those fees, returning the surplus would cost more than the surplus.
+    for (CAmount fee : {15 * DEFAULT_WALLET_MARGINAL_FEE, 17 * DEFAULT_WALLET_MARGINAL_FEE, 20 * DEFAULT_WALLET_MARGINAL_FEE}) {
+        SCOPED_TRACE(fee);
+        auto sent = s.Send(s.PqSelector(), Pay(to, 2000000 - fee));
+        ASSERT_TRUE(sent.tx.has_value()) << sent.error;
+        s.Verify(sent.tx.value());
+        EXPECT_EQ(sent.tx->GetPqPrevouts().size(), 2);
+        EXPECT_TRUE(sent.tx->GetPqOutputs().empty());
+        ASSERT_EQ(sent.tx->vout.size(), 1);
+        EXPECT_EQ(sent.tx->vout[0].nValue, 2000000 - fee);
+        EXPECT_EQ(sent.tx->GetLogicalActionCount(), 15u);
+        EXPECT_EQ(sent.fee, fee);
+    }
+
+    auto shortfall = s.Send(s.PqSelector(), Pay(to, 2000000 - 15 * DEFAULT_WALLET_MARGINAL_FEE + 1));
+    ASSERT_TRUE(shortfall.refused.has_value());
+    EXPECT_TRUE(std::holds_alternative<InvalidFundsError>(shortfall.refused.value()));
+}
+
+TEST(WalletPqSpend, AutomaticFeeKeepsSpendablePqChange)
+{
+    PqSpend s;
+    s.FundPq(0, {1000000, 1000000, 1000000});
+    CKeyID to = CKeyID(uint160(ParseHex("8182838485868788898a8b8c8d8e8f9091929394")));
+
+    // A third coin is available, but the first two cover the discounted fee.
+    auto exact = s.Send(s.PqSelector(), Pay(to, 2000000 - 15 * DEFAULT_WALLET_MARGINAL_FEE));
+    ASSERT_TRUE(exact.tx.has_value()) << exact.error;
+    s.Verify(exact.tx.value());
+    EXPECT_EQ(exact.tx->GetPqPrevouts().size(), 2);
+    EXPECT_TRUE(exact.tx->GetPqOutputs().empty());
+    EXPECT_EQ(exact.fee, 15 * DEFAULT_WALLET_MARGINAL_FEE);
+
+    auto change = s.Send(s.PqSelector(), Pay(to, 2000000 - 20 * DEFAULT_WALLET_MARGINAL_FEE - PQ_WALLET_DUST_LIMIT));
+    ASSERT_TRUE(change.tx.has_value()) << change.error;
+    s.Verify(change.tx.value());
+    EXPECT_EQ(change.tx->GetPqPrevouts().size(), 2);
+    ASSERT_EQ(change.tx->GetPqOutputs().size(), 1);
+    EXPECT_EQ(change.tx->GetPqOutputs()[0].nValue, PQ_WALLET_DUST_LIMIT);
+    EXPECT_EQ(change.fee, 20 * DEFAULT_WALLET_MARGINAL_FEE);
 }
 
 // wd-13: CommitTransaction writes the new signature count before the transaction can
