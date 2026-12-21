@@ -318,18 +318,18 @@ BOOST_AUTO_TEST_CASE(rpc_wallet)
         }
     };
 
-    auto check_lockbox_streams = [](UniValue obj, std::vector<std::string> recipients, std::vector<double> amounts) {
-        size_t n = recipients.size();
-        BOOST_REQUIRE_EQUAL(amounts.size(), n);
-        UniValue lockboxstreams = find_value(obj, "lockboxstreams");
-        BOOST_CHECK_EQUAL(lockboxstreams.size(), n);
-        if (lockboxstreams.size() != n) return;
-
-        for (int i = 0; i < n; i++) {
-            UniValue fsobj = lockboxstreams[i];
-            BOOST_CHECK_EQUAL(find_value(fsobj, "recipient").get_str(), recipients[i]);
-            BOOST_CHECK_EQUAL(find_value(fsobj, "specification").get_str(), "https://zips.z.cash/zip-0214");
-            BOOST_CHECK_EQUAL(find_value(fsobj, "value").get_real(), amounts[i]);
+    struct ExpectedLockboxStream {
+        std::string recipient;
+        double amount;
+        std::string specification = "https://zips.z.cash/zip-0214";
+    };
+    auto check_lockbox_streams = [](const UniValue& obj, const std::vector<ExpectedLockboxStream>& expected) {
+        const auto& streams = find_value(obj, "lockboxstreams");
+        BOOST_REQUIRE_EQUAL(streams.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            BOOST_CHECK_EQUAL(find_value(streams[i], "recipient").get_str(), expected[i].recipient);
+            BOOST_CHECK_EQUAL(find_value(streams[i], "specification").get_str(), expected[i].specification);
+            BOOST_CHECK_EQUAL(find_value(streams[i], "value").get_real(), expected[i].amount);
         }
     };
 
@@ -381,8 +381,7 @@ BOOST_AUTO_TEST_CASE(rpc_wallet)
                                    {
                                        "t3cFfPt1Bcvgez9ZbMBFWeZsskxTkPzGCow"
                                    });
-        check_lockbox_streams(obj, { "Lockbox NU6" },
-                                   { 0.1875,       });
+        check_lockbox_streams(obj, {{"Lockbox NU6", 0.1875}});
     } else {
         BOOST_CHECK(find_value(obj, "fundingstreams").empty());
         BOOST_CHECK(find_value(obj, "lockboxstreams").empty());
@@ -398,8 +397,7 @@ BOOST_AUTO_TEST_CASE(rpc_wallet)
                                    {
                                        "t3cFfPt1Bcvgez9ZbMBFWeZsskxTkPzGCow"
                                    });
-        check_lockbox_streams(obj, { "Coinholder-Controlled Fund to third halving" },
-                                   { 0.1875,       });
+        check_lockbox_streams(obj, {{"Coinholder-Controlled Fund to third halving", 0.1875}});
     } else {
         BOOST_CHECK(find_value(obj, "fundingstreams").empty());
         BOOST_CHECK(find_value(obj, "lockboxstreams").empty());
@@ -411,25 +409,32 @@ BOOST_AUTO_TEST_CASE(rpc_wallet)
     check_funding_streams(obj, { "Zcash Community Grants to third halving" },
                                { 0.125 },
                                { "t3cFfPt1Bcvgez9ZbMBFWeZsskxTkPzGCow" });
-    check_lockbox_streams(obj, { "Coinholder-Controlled Fund to third halving" },
-                               { 0.1875 });
+    check_lockbox_streams(obj, {{"Coinholder-Controlled Fund to third halving", 0.1875}});
 
     // NU7 reduces the per-block subsidy and moves the third halving. Funding
     // continues through the old halving height, with the ZIP 2008 recipient
     // starting at the first address period after activation.
-    for (int height : {3543405, 3543406, 3612389, 3612390, 4406400, 6132389}) {
+    for (int height : {3543405, 3543406, 3612389, 3612390, 3684999, 3685000, 4406400, 6132389}) {
         BOOST_TEST_CONTEXT("Mainnet subsidy at height " << height) {
             BOOST_CHECK_NO_THROW(retValue = CallRPC("getblocksubsidy " + std::to_string(height)));
             obj = retValue.get_obj();
             BOOST_CHECK_EQUAL(find_value(obj, "miner").get_real(), 0.41666668);
             BOOST_CHECK_EQUAL(find_value(obj, "founders").get_real(), 0.0);
+            // At NU8 the grants payment moves into a second lockbox under ZIP 1018.
+            if (height >= 3685000) {
+                BOOST_CHECK(find_value(obj, "fundingstreams").isNull());
+                check_lockbox_streams(obj, {
+                    {"Coinholder-Controlled Fund to third halving", 0.06249999},
+                    {"Future Dev and Legal Defense Fund Lockbox", 0.04166666, "https://zips.z.cash/zip-1018"},
+                });
+                continue;
+            }
             check_funding_streams(obj, { "Zcash Community Grants to third halving" },
                                        { 0.04166666 },
                                        { height < 3612390
                                            ? "t3cFfPt1Bcvgez9ZbMBFWeZsskxTkPzGCow"
                                            : "t1MkHnkxVjNpNbCrSs3AJ8J7ZSp6NTYiUcG" });
-            check_lockbox_streams(obj, { "Coinholder-Controlled Fund to third halving" },
-                                       { 0.06249999 });
+            check_lockbox_streams(obj, {{"Coinholder-Controlled Fund to third halving", 0.06249999}});
         }
     }
 
