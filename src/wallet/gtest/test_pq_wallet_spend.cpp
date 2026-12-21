@@ -1293,7 +1293,7 @@ TEST(WalletPqSpend, AutomaticFeeWithoutPqChange)
 
     // Two inputs cost 15 actions with just the payment, or 20 with PQ change.
     // Between those fees, returning the surplus would cost more than the surplus.
-    for (CAmount fee : {15 * MARGINAL_FEE, 17 * MARGINAL_FEE, 20 * MARGINAL_FEE}) {
+    for (CAmount fee : {15 * DEFAULT_WALLET_MARGINAL_FEE, 17 * DEFAULT_WALLET_MARGINAL_FEE, 20 * DEFAULT_WALLET_MARGINAL_FEE}) {
         SCOPED_TRACE(fee);
         auto sent = s.Send(s.PqSelector(), Pay(to, 2000000 - fee));
         ASSERT_TRUE(sent.tx.has_value()) << sent.error;
@@ -1306,7 +1306,7 @@ TEST(WalletPqSpend, AutomaticFeeWithoutPqChange)
         EXPECT_EQ(sent.fee, fee);
     }
 
-    auto shortfall = s.Send(s.PqSelector(), Pay(to, 2000000 - 15 * MARGINAL_FEE + 1));
+    auto shortfall = s.Send(s.PqSelector(), Pay(to, 2000000 - 15 * DEFAULT_WALLET_MARGINAL_FEE + 1));
     ASSERT_TRUE(shortfall.refused.has_value());
     EXPECT_TRUE(std::holds_alternative<InvalidFundsError>(shortfall.refused.value()));
 }
@@ -1318,20 +1318,20 @@ TEST(WalletPqSpend, AutomaticFeeKeepsSpendablePqChange)
     CKeyID to = CKeyID(uint160(ParseHex("8182838485868788898a8b8c8d8e8f9091929394")));
 
     // A third coin is available, but the first two cover the discounted fee.
-    auto exact = s.Send(s.PqSelector(), Pay(to, 2000000 - 15 * MARGINAL_FEE));
+    auto exact = s.Send(s.PqSelector(), Pay(to, 2000000 - 15 * DEFAULT_WALLET_MARGINAL_FEE));
     ASSERT_TRUE(exact.tx.has_value()) << exact.error;
     s.Verify(exact.tx.value());
     EXPECT_EQ(exact.tx->GetPqPrevouts().size(), 2);
     EXPECT_TRUE(exact.tx->GetPqOutputs().empty());
-    EXPECT_EQ(exact.fee, 15 * MARGINAL_FEE);
+    EXPECT_EQ(exact.fee, 15 * DEFAULT_WALLET_MARGINAL_FEE);
 
-    auto change = s.Send(s.PqSelector(), Pay(to, 2000000 - 20 * MARGINAL_FEE - PQ_WALLET_DUST_LIMIT));
+    auto change = s.Send(s.PqSelector(), Pay(to, 2000000 - 20 * DEFAULT_WALLET_MARGINAL_FEE - PQ_WALLET_DUST_LIMIT));
     ASSERT_TRUE(change.tx.has_value()) << change.error;
     s.Verify(change.tx.value());
     EXPECT_EQ(change.tx->GetPqPrevouts().size(), 2);
     ASSERT_EQ(change.tx->GetPqOutputs().size(), 1);
     EXPECT_EQ(change.tx->GetPqOutputs()[0].nValue, PQ_WALLET_DUST_LIMIT);
-    EXPECT_EQ(change.fee, 20 * MARGINAL_FEE);
+    EXPECT_EQ(change.fee, 20 * DEFAULT_WALLET_MARGINAL_FEE);
 }
 
 // wd-13: CommitTransaction writes the new signature count before the transaction can
