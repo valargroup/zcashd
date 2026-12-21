@@ -73,7 +73,8 @@ CountZIP317Actions(
         const std::vector<ResolvedPayment>& payments,
         const std::optional<ChangeAddress>& changeAddr,
         bool nu8Active,
-        uint32_t consensusBranchId)
+        uint32_t consensusBranchId,
+        FeePurpose purpose = FeePurpose::Transaction)
 {
     std::vector<CTxOut> vout{};
     size_t sproutOutputCount{}, saplingOutputCount{}, orchardOutputCount{}, pqOutputCount{};
@@ -155,7 +156,8 @@ CountZIP317Actions(
             pqInputScriptSizes,
             pqOutputCount,
             nu8Active ? V7_SIGHASH_INFO_SIZE : 0,
-            nu8Active ? TRANSPARENT_INPUT_BYTES_PER_ACTION : P2PKH_STANDARD_INPUT_SIZE);
+            nu8Active ? TRANSPARENT_INPUT_BYTES_PER_ACTION : P2PKH_STANDARD_INPUT_SIZE,
+            purpose);
 }
 
 /**
@@ -1143,7 +1145,8 @@ WalletTxBuilder::IterateLimit(
                         dustThreshold,
                         resolved.GetRecipientPools(),
                         allowOrchard);
-            changeAmount = spendableMut.Total() - targetAmount;
+            const CAmount selectedAmount = spendableMut.Total();
+            changeAmount = selectedAmount - targetAmount;
             if (foundSufficientFunds) {
                 if (spendableMut.HasPqInputs()) {
                     // Once notes could not cover the required amount and PQ coins were selected,
@@ -1185,6 +1188,19 @@ WalletTxBuilder::IterateLimit(
                         changeAmount > 0 ? changeAddr : std::nullopt,
                         nu8Active,
                         consensusBranchId);
+
+                // Adding PQ change can reduce the consolidation discount enough to
+                // consume all the change. Before selecting another input, check if
+                // the remainder covers the fee without that output.
+                const CAmount remainder = selectedAmount - sendAmount;
+                if (changeAmount > 0 && IsPqChange(changeAddr) && remainder <= updatedFee) {
+                    const auto feeWithoutChange = GetConstrainedFee(
+                            wallet, spendableMut, resolved.GetResolvedPayments(), std::nullopt,
+                            nu8Active, consensusBranchId);
+                    if (remainder >= feeWithoutChange) {
+                        return std::make_optional<LimitResult>(std::move(spendableMut), remainder, std::nullopt);
+                    }
+                }
             } else {
                 if (auto underpaid = SelectWithinUnpaidActionLimit(
                         wallet, spendable, resolved, sendAmount, dustThreshold, allowOrchard, nu8Active, consensusBranchId)) {
@@ -1392,7 +1408,8 @@ WalletTxBuilder::ResolveInputsAndPayments(
                 //       adding the change payment. We can remove this check and make the later one
                 //       unconditional once that’s fixed.
                 auto conventionalFee = CalculateConventionalFee(
-                    CountZIP317Actions(wallet, spendableMut, resolved.GetResolvedPayments(), changeAddr, nu8Active, consensusBranchId));
+                    CountZIP317Actions(wallet, spendableMut, resolved.GetResolvedPayments(),
+                        changeAddr, nu8Active, consensusBranchId, FeePurpose::ExplicitFeeLimit));
                 if (finalFee > EXPLICIT_FEE_RATIO_CAP * conventionalFee) {
                     return tl::make_unexpected(AbsurdFeeError(conventionalFee, finalFee));
                 }
@@ -1409,7 +1426,8 @@ WalletTxBuilder::ResolveInputsAndPayments(
                 }
             } else {
                 auto conventionalFee = CalculateConventionalFee(
-                    CountZIP317Actions(wallet, spendableMut, resolved.GetResolvedPayments(), std::nullopt, nu8Active, consensusBranchId));
+                    CountZIP317Actions(wallet, spendableMut, resolved.GetResolvedPayments(),
+                        std::nullopt, nu8Active, consensusBranchId, FeePurpose::ExplicitFeeLimit));
                 if (finalFee > EXPLICIT_FEE_RATIO_CAP * conventionalFee) {
                     return tl::make_unexpected(AbsurdFeeError(conventionalFee, finalFee));
                 }
