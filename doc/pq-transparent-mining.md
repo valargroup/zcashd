@@ -22,19 +22,6 @@ PQ reward into Ironwood takes 12 actions, so the wallet pays 4,800 zatoshis
 by default. Check that the transaction confirms before spending the
 proceeds. Lower fees can take longer to confirm when blocks are full.
 
-### Shield multiple rewards
-
-With the consolidation discount, shielding at least two PQ transparent
-rewards into Ironwood counts half of their input bytes toward the fee.
-For example, 20 single-key rewards with two Ironwood actions cost 40,400
-zatoshis by default or 101,000 with `-marginalfee=1000`. If a transaction
-also creates transparent outputs, each one offsets one input when calculating
-the discount. Legacy inputs and shielded actions stay at their usual price.
-
-Before using the default rate for batches, check that the wallet and the nodes
-relaying and mining its transactions support the discount. Older nodes
-require 80,000 zatoshis for the same batch and can refuse to relay it.
-
 ## Create the pool addresses
 
 Confirm the recovery phrase backup with `zcashd-wallet-tool` on a new wallet.
