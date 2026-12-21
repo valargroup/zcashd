@@ -89,19 +89,13 @@ TEST(NU8Mempool, Zip317CountsPqEntries)
         EXPECT_EQ(count({size}, 0), actions) << size;
     }
     // A 252-byte script uses a one-byte length. A 253-byte script needs three.
-    // Two inputs without transparent outputs get half their combined bytes credited.
-    EXPECT_EQ(count({252, 1260}, 0), 1u); // 295 + 1305
-    EXPECT_EQ(count({253, 1259}, 0), 2u); // 298 + 1304
-    EXPECT_EQ(count({251, 1261}, 0), 1u); // 294 + 1306
+    EXPECT_EQ(count({252, 460}, 0), 1u); // 295 + 505
+    EXPECT_EQ(count({253, 459}, 0), 2u); // 298 + 504
+    EXPECT_EQ(count({251, 461}, 0), 1u); // 294 + 506, scale only after adding
     EXPECT_EQ(count({7858}, 0), 10u);
-    EXPECT_EQ(count({7858, 7858}, 0), 10u);
-    EXPECT_EQ(count({7858, 7858}, 1), 15u);
-    EXPECT_EQ(count({7858, 7858}, 2), 20u);
-    EXPECT_EQ(count({7858, 7858}, 3), 20u);
-    EXPECT_EQ(count({756, 3954}, 0), 3u);
-    EXPECT_EQ(count({756, 3955}, 0), 4u);
-    EXPECT_EQ(count(std::vector<size_t>(10, 7858), 0), 50u);
-    EXPECT_EQ(count(std::vector<size_t>(32, 7858), 0), 159u);
+    EXPECT_EQ(count({7858, 7858}, 0), 20u);
+    EXPECT_EQ(count(std::vector<size_t>(10, 7858), 0), 99u);
+    EXPECT_EQ(count(std::vector<size_t>(32, 7858), 0), 317u);
 
     // With the v7 sighash record, 179 legacy bytes leave room for exactly
     // 1,505 PQ bytes in three actions. Neither input type rounds up separately.
@@ -141,26 +135,6 @@ TEST(NU8Mempool, Zip317CountsPqEntries)
     EXPECT_EQ(CalculateMempoolConventionalFee(1), 800);
     EXPECT_EQ(CalculateMempoolUnpaidActionCount(1, 799), 1u);
     EXPECT_EQ(CalculateMempoolUnpaidActionCount(1, 800), 0u);
-}
-
-TEST(NU8Mempool, PqConsolidationOnlyDiscountsPqInputBytes)
-{
-    const std::vector<size_t> scripts(20, 7858);
-    const auto shield = CalculateLogicalActionCount(
-        {}, {}, 0, 0, 0, 2, scripts, 0, V7_SIGHASH_INFO_SIZE, TRANSPARENT_INPUT_BYTES_PER_ACTION);
-    EXPECT_EQ(shield, 101u);
-    EXPECT_EQ(CalculateConventionalFee(shield), 101000);
-    EXPECT_EQ(CalculateMempoolConventionalFee(shield), 40400);
-    EXPECT_EQ(CalculateMempoolUnpaidActionCount(shield, 40400), 0u);
-    EXPECT_EQ(CalculateMempoolUnpaidActionCount(shield, 40399), 1u);
-
-    // One legacy output and one PQ output leave 18 removals. The 160 legacy input
-    // bytes still cost a full action alongside 55% of the PQ input bytes.
-    const Bytes ops(117, OP_1);
-    const std::vector<CTxIn> legacy{CTxIn(TestPrevout(0), CScript(ops.begin(), ops.end()))};
-    const std::vector<CTxOut> change{CTxOut(1000, CScript() << OP_1)};
-    EXPECT_EQ(CalculateLogicalActionCount(legacy, change, 0, 0, 0, 0, scripts, 1,
-        V7_SIGHASH_INFO_SIZE, TRANSPARENT_INPUT_BYTES_PER_ACTION), 110u);
 }
 
 // The mempool counts 160 aggregate legacy transparent input bytes per action at every height, in
