@@ -4,13 +4,15 @@ release-notes at release time)
 Notable changes
 ===============
 
-Optional lower wallet fees
---------------------------
+Lower default wallet fees
+-------------------------
 
-Use `-marginalfee=<n>` to set the automatic wallet fee in whole zatoshis per
-logical action, from 400 to 1,000 (default). At 400 the minimum is 800
-zatoshis for two actions. Explicit RPC fees, the legacy `-paytxfee` override,
-and the mempool's fee policy are unchanged.
+Starting in v1.4.3, automatic wallet fees default to 400 zatoshis per logical
+action, down from 1,000 in v1.4.2. The two-action minimum is now 800 zatoshis.
+To keep the previous rate, use `-marginalfee=1000` or set `marginalfee=1000`
+in `zcash.conf` and restart. Existing settings from 400 to 1,000 still apply.
+Explicit RPC fees, the legacy `-paytxfee` override and relay policy are unchanged.
+Lower fees can take longer to confirm when blocks are full.
 
 Linux binary platform requirements
 ----------------------------------
@@ -153,13 +155,13 @@ Wallet changes from NU8:
 - **400-zatoshi mempool floor.** The mempool now charges 400 zatoshis per ZIP
   317 logical action, as Zakura does, for `-txunpaidactionlimit`, low-fee
   eviction and block template selection, and caps the size-based minimum relay
-  fee at 800 zatoshis. The wallet still pays 1,000 zatoshis per action. Like
+  fee at 800 zatoshis. The wallet defaults to the same rate. Like
   Zakura, the mempool counts 160 legacy input bytes per action at every
   height, including two extra bytes per v7 legacy input. The wallet moves
   from 150 to 160 bytes at NU8. ZIP 317 revision 3 counts 800 PQ input bytes
   per action. Legacy and PQ inputs can share a partial action. A 7,903-byte
-  single-key PQ input counts as 10 actions, costing 10,000 zatoshis by default
-  with a relay minimum of 4,000. Each PQ output still counts as 42 bytes.
+  single-key PQ input counts as 10 actions, costing 4,000 zatoshis by default.
+  Each PQ output still counts as 42 bytes.
 
 Mempool changes from NU8:
 
@@ -441,18 +443,16 @@ witnesses from the blocks, then restart it normally from then on.
 Lower ZIP 317 fee
 -----------------
 
-The wallet now charges 1,000 zatoshis per logical action instead of ZIP 317's
-5,000, so the minimum fee for a transaction (two grace actions) is 2,000
-zatoshis instead of 10,000. The same rate sets the default fee of `z_sendmany`,
+The wallet defaults to 400 zatoshis per logical action, with a minimum of
+800 zatoshis for two grace actions. The same rate applies to `z_sendmany`,
 `z_shieldcoinbase`, `z_mergetoaddress` and the legacy sending RPCs. This
 node's mempool counts unpaid actions at 400 zatoshis per action, as Zakura
 does, so both accept the same fees.
 
 An explicit fee is refused as a likely mistake only above the limit stock
 zcashd applies: 4 times its 5,000 zatoshis per logical action, which is 20,000
-per action or 20 times this wallet's fee. Every explicit fee that stock zcashd
-accepted, including fees that pool software computes at ZIP 317's rate, is
-still accepted. `-maxtxfee` (0.1 ZEC by default) still bounds a
+per action regardless of the wallet's configured rate. The wallet still accepts
+fees that pool software computes at ZIP 317's rate. `-maxtxfee` (0.1 ZEC by default) still bounds a
 transaction's total fee. An explicit fee below 400 zatoshis per action is
 refused by this node's mempool. For pools:
 

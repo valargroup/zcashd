@@ -19,8 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "contrib" / "testge
 from base58 import b58encode_chk
 
 COIN = 100_000_000
-# The wallet's ZIP 317 fee per logical action, MARGINAL_FEE in src/zip317.h.
-MARGINAL_FEE = 1_000
+# Default automatic wallet fee in zatoshis per logical action.
+MARGINAL_FEE = 400
 UPGRADES = [
     ("Overwinter", "5ba81b19"), ("Sapling", "76b809bb"), ("Blossom", "2bb40e60"),
     ("Heartwood", "f5b9230b"), ("Canopy", "e9ff75a6"), ("NU5", "c2d6d0b4"),
@@ -394,13 +394,14 @@ debug_enable_at_height = 0
         remaining = received - tx["ironwood"]["valueBalanceZat"]
         assert balance() == remaining
         # A transparent send to one UA funds Ironwood, as pool sweepers do instead of z_shieldcoinbase.
-        # The whole 1 ZEC input pays the conventional fee for one transparent input and two
-        # padded Ironwood actions.
-        swept_in = confirm(wallet("z_sendmany", first, [{"address": sweep, "amount": 0.99997}],
-                                  1, 0.00003, "AllowRevealedSenders"))
+        # The explicit fee takes precedence over the lower automatic wallet fee.
+        sweep_fee = 3_000
+        sweep_amount = COIN - sweep_fee
+        swept_in = confirm(wallet("z_sendmany", first, [{"address": sweep, "amount": sweep_amount / COIN}],
+                                  1, sweep_fee / COIN, "AllowRevealedSenders"))
         assert len(swept_in["vin"]) == 1 and not swept_in["vout"] and len(swept_in["ironwood"]["actions"]) == 2
-        assert -swept_in["ironwood"]["valueBalanceZat"] == COIN - 3 * MARGINAL_FEE
-        remaining += COIN - 3 * MARGINAL_FEE
+        assert -swept_in["ironwood"]["valueBalanceZat"] == sweep_amount
+        remaining += sweep_amount
         wait_for(lambda: balance() == remaining, "transparent funds credited to Ironwood")
         sapling_op = wallet("z_shieldcoinbase", mining, sapling, None, 1)
         sapling_result = result(sapling_op["opid"])
@@ -485,7 +486,7 @@ debug_enable_at_height = 0
         pools = wallet("z_getbalanceforaccount", account)["pools"]
         assert pools["orchard"]["valueZat"] == frozen and pools["sapling"]["valueZat"] == sapling_reserve
         # s-nomp moves its whole sweep balance with the 2-argument z_sendmany and leaves
-        # 0.0001 ZEC for the fee. That covers the conventional fee for up to ten logical
+        # 0.0001 ZEC for the fee. That covers the conventional fee for up to 25 logical
         # actions, so the default policy pays the conventional fee and keeps the rest as change.
         mine(10)
         swept = balance()
@@ -495,25 +496,28 @@ debug_enable_at_height = 0
         reserve = swept - tx["ironwood"]["valueBalanceZat"]
         assert 0 < reserve < 10_000
         wait_for(lambda: balance() == reserve, "fee reserve change to be credited")
-        # A reserve below the conventional fee for one spend and one transparent output (two
-        # padded Ironwood actions and the output) is refused by default. When the operator allows
-        # the unpaid actions, the wallet pays the reserve, as a Sapling sweep of that shape
-        # already does. It still covers Zakura's 400 zatoshis per action.
-        short_fee = 2 * MARGINAL_FEE
-        assert 3 * 400 <= short_fee < 3 * MARGINAL_FEE
+        # Use the old wallet rate so the reserve covers relay but falls short of
+        # the wallet's fee for two padded Ironwood actions and one transparent output.
         mine(10)
+        higher_rate = 1_000
+        short_fee = 2 * higher_rate
+        assert 3 * MARGINAL_FEE <= short_fee < 3 * higher_rate
+        sidecar.close()
+        higher_fee_flags = [*flags, f"-marginalfee={higher_rate}"]
+        start_wallet(sidecar, args.zcashd, higher_fee_flags)
+        wait_for(lambda: any(p.get("version", 0) for p in wallet("getpeerinfo")), "wallet to reconnect")
         short = [(first, float(Decimal(reserve - short_fee) / COIN))]
         refused = result(payout(short))
         assert refused["status"] == "failed" and "Insufficient funds" in refused["error"]["message"], refused
         # Pools run with legacy_privacy and a nonzero unpaid-action limit.
         sidecar.close()
-        start_wallet(sidecar, args.zcashd, [*flags, "-txunpaidactionlimit=50", "-allowdeprecated=legacy_privacy"])
+        start_wallet(sidecar, args.zcashd, [*higher_fee_flags, "-txunpaidactionlimit=50", "-allowdeprecated=legacy_privacy"])
         wait_for(lambda: any(p.get("version", 0) for p in wallet("getpeerinfo")), "wallet to reconnect")
         check_payout(confirm(payout(short)), short, fee_zat=short_fee)
         assert balance() == 0
         # The mixed address still spends Sapling after another address on this account
         # has received and exhausted its Ironwood. Keep the usual explicit privacy policy.
-        mixed_fee = 6 * MARGINAL_FEE
+        mixed_fee = 6 * higher_rate
         mixed_payment = mine_wallet_transaction(payout(
             [(second, 0.1)], 1, float(Decimal(mixed_fee) / COIN), "AllowRevealedRecipients", source=mixed))
         assert mixed_payment["vShieldedSpend"] and not mixed_payment["vin"]

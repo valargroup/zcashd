@@ -312,6 +312,11 @@ Set the Sapling migration address
 Set the maximum number of Orchard actions permitted in a transaction
 (default 50)
 .HP
+\fB\-marginalfee=\fR<n>
+.IP
+Wallet fee in zatoshis per ZIP 317 logical action (400 to 1000, default: 400).
+Explicit RPC fees and legacy \fB\-paytxfee\fR take precedence.
+.HP
 \fB\-paytxfee=\fR<amt>
 .IP
 The preferred fee rate (in ZEC per 1000 bytes) used for transactions

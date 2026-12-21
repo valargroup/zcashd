@@ -395,8 +395,8 @@ TEST(WalletV7, ScansIronwoodAndSaplingInV7)
 }
 
 // case-152, nu8-252 and nu8-301: from NU8 the wallet's builder makes a transparent send
-// as v5 with the NU8 branch ID, the 120-block default expiry, and the NU7 ZIP 317 fee of
-// 1,000 zatoshis per logical action.
+// as v5 with the NU8 branch ID and the 120-block default expiry. The conventional
+// fee used to check explicit payments stays at 1,000 zatoshis per action.
 TEST(WalletNu8, TransparentSendKeepsV5AndDefaultExpiry)
 {
     const auto& consensus = RegtestActivateNU8(false);
@@ -461,7 +461,7 @@ TEST(WalletNu8, TransparentInputFeeCounts160BytesFromNu8)
             taddr, true, TransparentCoinbasePolicy::Allow, std::nullopt).value();
         auto recipient = pwalletMain->GenerateNewKey(true).GetID();
 
-        // 27 coins of 10,000 and a 240,000 payment: 26 coins cannot pay their fee too.
+        // 27 coins of 10,000 and a 255,000 payment: 26 coins cannot pay their fee too.
         std::vector<CWalletTx> coins;
         coins.reserve(27);
         for (int i = 0; i < 27; i++) {
@@ -489,14 +489,15 @@ TEST(WalletNu8, TransparentInputFeeCounts160BytesFromNu8)
             *pwalletMain,
             selector,
             inputs,
-            std::vector<Payment>{Payment(recipient, 240000, std::nullopt)},
+            std::vector<Payment>{Payment(recipient, 255000, std::nullopt)},
             chainActive,
             TransactionStrategy(PrivacyPolicy::AllowFullyTransparent),
             std::nullopt,
             1);
         ASSERT_TRUE(res.has_value()) << nu8Height;
         EXPECT_EQ(res->GetSpendable().utxos.size(), 27u) << nu8Height;
-        EXPECT_EQ(res->GetFee(), actions * MARGINAL_FEE) << nu8Height;
+        EXPECT_EQ(walletMarginalFee, 400);
+        EXPECT_EQ(res->GetFee(), actions * DEFAULT_WALLET_MARGINAL_FEE) << nu8Height;
     }
 }
 
@@ -703,7 +704,7 @@ TEST(WalletZip219, RefusesSaplingOutputWithNonSaplingInput)
             // the transparent coin, and from NU8 the change moves out of Sapling.
             SpendableInputs saplingShortAndTransparent;
             saplingShortAndTransparent.saplingNoteEntries.push_back(
-                    saplingNote(COIN / 2 + 2 * MARGINAL_FEE + 600));
+                    saplingNote(COIN / 2 + 2 * DEFAULT_WALLET_MARGINAL_FEE + 200));
             saplingShortAndTransparent.utxos.emplace_back(&wtx, 0, std::nullopt, 100, true);
             auto iterated = prepare(saplingShortAndTransparent, toTransparent);
             ASSERT_TRUE(iterated.has_value()) << nu8Active << describe(iterated);
@@ -1095,6 +1096,7 @@ TEST(WalletZip219, ApproveAndBuildRejectsNu8BoundaryCrossing)
 // or report the accurate InvalidFundsError rather than falling back to Sapling change.
 TEST(WalletZip219, IterateLimitChangeSwitchFeeIncrease)
 {
+    ScopedWalletMarginalFee rate(1000);
     ScopedNu8Regtest nu8Guard(1);
     ScopedGlobalWallet globalWallet;
     LOCK2(cs_main, pwalletMain->cs_wallet);

@@ -13,6 +13,17 @@
 #include "zcash/Note.hpp"
 #include "zcash/NoteEncryption.hpp"
 
+// Some coin selection tests need a specific fee to exhaust an input exactly.
+class ScopedWalletMarginalFee {
+    const CAmount previous = walletMarginalFee;
+
+public:
+    explicit ScopedWalletMarginalFee(CAmount rate) { walletMarginalFee = rate; }
+    ~ScopedWalletMarginalFee() { walletMarginalFee = previous; }
+    ScopedWalletMarginalFee(const ScopedWalletMarginalFee&) = delete;
+    ScopedWalletMarginalFee& operator=(const ScopedWalletMarginalFee&) = delete;
+};
+
 // A fake chain state view where anchors and nullifiers are assumed to exist.
 class AssumeShieldedInputsExistAndAreSpendable : public CCoinsView {
 public:
