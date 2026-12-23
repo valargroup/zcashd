@@ -11,6 +11,8 @@ zakurad accepts it into its mempool and mines it.
 - A send with one PQ input, a P2PKH output and PQ change pays 400 per action
   by default and 1,000 with the old rate configured. The wallet accepts explicit
   fees up to 4 × 5,000 per action and refuses one zatoshi above that cap.
+- Merging two PQ coins costs 20 actions by default and 15 with an explicit
+  consolidation discount. Command-line settings override the configuration file.
 - case-195: four PQ sends in a row, each spending the previous send's unconfirmed PQ
   change. zakurad admits a mempool group of at most 3 transactions, so sends 1 to 3
   accept and the wallet refuses the fourth.
@@ -44,13 +46,46 @@ def zec(zats):
     return Decimal(zats) / COIN
 
 
-def check_invalid_rates(pair):
+def check_invalid_option(pair, option, message):
+    result = subprocess.run(
+        [str(pair.args.zcashd), "-regtest", f"-datadir={pair.datadir}", "-listen=0",
+         f"-connect=127.0.0.1:{pair.peer}", "-printtoconsole", option],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+    assert result.returncode != 0 and message in result.stdout, option
+
+
+def check_invalid_options(pair):
     for rate in ("399", "1001", "400.5", "400zats"):
-        result = subprocess.run(
-            [str(pair.args.zcashd), "-regtest", f"-datadir={pair.datadir}", "-listen=0",
-             f"-connect=127.0.0.1:{pair.peer}", "-printtoconsole", f"-marginalfee={rate}"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
-        assert result.returncode != 0 and "Invalid -marginalfee" in result.stdout, rate
+        check_invalid_option(pair, f"-marginalfee={rate}", "Invalid -marginalfee")
+    for suffix in ("", "=", "=2", "=true", "=01"):
+        check_invalid_option(pair, f"-pqconsolidationdiscount{suffix}", "Invalid -pqconsolidationdiscount")
+    check_invalid_option(pair, "-nopqconsolidationdiscount=0", "Invalid -nopqconsolidationdiscount")
+    config = pair.datadir / "zcash.conf"
+    config.write_text("pqconsolidationdiscount=yes\n", encoding="utf-8")
+    check_invalid_option(pair, "-disablewallet", "Invalid -pqconsolidationdiscount")
+    config.write_text("", encoding="utf-8")
+
+
+def check_consolidation(pair, source, destination):
+    # The pinned Zakura peer predates the discount. At 1,000 per action it
+    # can still relay and mine both prices. Each merge leaves one coin for
+    # the next round, so only the first round needs two funding payments.
+    config = pair.datadir / "zcash.conf"
+    for setting, flags, actions in (
+        ("", [], 20),
+        ("pqconsolidationdiscount=1", [], 15),
+        ("pqconsolidationdiscount=1", ["-pqconsolidationdiscount=0"], 20),
+        ("pqconsolidationdiscount=0", ["-pqconsolidationdiscount=1"], 15),
+    ):
+        config.write_text(setting + "\n", encoding="utf-8")
+        with ExitStack() as wallet:
+            pair.follow(wallet, [f"-marginalfee={PREVIOUS_RATE}", *flags])
+            for _ in range(2 - len(pair.pq_coins(destination))):
+                pair.send(source, [{"address": destination, "amount": Decimal("0.01")}])
+            merge = pair.wallet("z_mergetoaddress", [destination], destination, None, 0, 0, None, "NoPrivacy")
+            assert_equal(merge["mergingPqCoins"], 2)
+            txid = pair.confirm(merge["opid"])
+            assert_equal(pair.fee(txid), actions * PREVIOUS_RATE)
 
 
 def exercise(args, root):
@@ -94,7 +129,7 @@ def exercise(args, root):
         default_wallet.close()
 
         # Restart only the wallet. The same peer must relay and mine payments at either rate.
-        check_invalid_rates(pair)
+        check_invalid_options(pair)
         higher_rate_wallet = stack.enter_context(ExitStack())
         pair.follow(higher_rate_wallet, [f"-marginalfee={PREVIOUS_RATE}"])
         txid = pair.send(a_pq, to)
@@ -108,11 +143,15 @@ def exercise(args, root):
 
         # An explicit 400 remains valid and applies to shielding as well.
         higher_rate_wallet.close()
-        pair.follow(stack, ["-marginalfee=400"])
+        final_wallet = stack.enter_context(ExitStack())
+        pair.follow(final_wallet, ["-marginalfee=400"])
         shield = pair.wallet("z_shieldcoinbase", keys["miner"], keys["a_orchard"], None, 1)
         txid = pair.confirm(shield["opid"])
         credited = -pair.tx(txid)["ironwood"]["valueBalanceZat"]
         assert_equal(zats(shield["shieldingValue"]) - credited, 3 * MARGINAL_FEE)
+        destination, _, _ = pq_address(pair, keys["c"])
+        final_wallet.close()
+        check_consolidation(pair, a_pq, destination)
 
 
 def main(argv=None):

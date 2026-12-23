@@ -493,6 +493,41 @@ BOOST_AUTO_TEST_CASE(fee_one_zatoshi_short_rejects)
     MineRequired({shortSpend.tx}, conventional - 1);
 }
 
+BOOST_AUTO_TEST_CASE(pq_consolidation_requires_opt_in_for_relay_and_mining)
+{
+    Fund(2);
+    MineEmptyTo(NU8_HEIGHT);
+    const Seed seed = KeySeed(22);
+    const CScript body = SingleKeyBody(KeyOf(seed));
+    const CAmount value = 1000000;
+    const auto coins = PayToPq(FundInput(0), {body, body}, value);
+    auto consolidate = [&](CAmount fee) {
+        Spend spend;
+        spend.pq = coins;
+        spend.outputs = {LegacyOutput(2 * value - fee, P2shOpTrue())};
+        spend.fee = fee;
+        spend.Build();
+        spend.SignSingleKey(0, seed);
+        spend.SignSingleKey(1, seed);
+        return spend.tx;
+    };
+
+    // Two PQ inputs and one transparent output cost 20 actions by default.
+    const auto exact = consolidate(6000);
+    BOOST_CHECK_EQUAL(exact.GetMempoolConventionalFee(), 8000);
+    BOOST_CHECK_EQUAL(Submit(exact).value_or("accepted"),
+                      "tx unpaid action limit exceeded: 5 action(s) exceeds limit of 0");
+
+    ScopedPqDiscount discount;
+    BOOST_CHECK_EQUAL(exact.GetMempoolConventionalFee(), 6000);
+    BOOST_CHECK_EQUAL(Submit(consolidate(5999)).value_or("accepted"),
+                      "tx unpaid action limit exceeded: 1 action(s) exceeds limit of 0");
+    BOOST_REQUIRE_EQUAL(Submit(exact).value_or("accepted"), "accepted");
+    const auto block = MineBlock();
+    BOOST_REQUIRE_EQUAL(block.vtx.size(), 2u);
+    BOOST_CHECK(block.vtx[1].GetHash() == exact.GetHash());
+}
+
 // case-89 (nu8-335, nu8-345): the mempool accepts 400, 999 and 1,000 zatoshis per
 // conventional action, for a PQ spend (B1), a spend to a PQ output (B2) and a v5 P2PKH
 // spend, as Zakura's does. The default wallet rate meets this floor.

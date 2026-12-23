@@ -488,6 +488,7 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageGroup(_("Node relay options:"));
     strUsage += HelpMessageOpt("-datacarrier", strprintf(_("Relay and mine data carrier transactions (default: %u)"), DEFAULT_ACCEPT_DATACARRIER));
     strUsage += HelpMessageOpt("-datacarriersize=<n>", strprintf(_("Maximum size of data in data carrier transactions we relay and mine (default: %u)"), MAX_OP_RETURN_RELAY));
+    strUsage += HelpMessageOpt("-pqconsolidationdiscount=<0|1>", _("Discount PQ transparent consolidation for automatic wallet fees and local mempool policy (default: 0). Older nodes may reject discounted transactions."));
     strUsage += HelpMessageOpt("-txunpaidactionlimit=<n>", strprintf(_("Transactions with more than this number of unpaid actions will not be accepted to the mempool or relayed (default: %u)"), DEFAULT_TX_UNPAID_ACTION_LIMIT));
 
     strUsage += HelpMessageGroup(_("Block creation options:"));
@@ -1320,6 +1321,19 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
     fIsBareMultisigStd = GetBoolArg("-permitbaremultisig", DEFAULT_PERMIT_BAREMULTISIG);
     fAcceptDatacarrier = GetBoolArg("-datacarrier", DEFAULT_ACCEPT_DATACARRIER);
     nMaxDatacarrierBytes = GetArg("-datacarriersize", nMaxDatacarrierBytes);
+
+    // Require an explicit value even when the command line overrides zcash.conf.
+    if (mapArgs.count("-nopqconsolidationdiscount")) {
+        return InitError(_("Invalid -nopqconsolidationdiscount. Use -pqconsolidationdiscount=0 or =1."));
+    }
+    for (const auto& value : mapMultiArgs["-pqconsolidationdiscount"]) {
+        if (value != "0" && value != "1") {
+            return InitError(_("Invalid -pqconsolidationdiscount. Specify 0 or 1."));
+        }
+    }
+    pqConsolidationDiscount = GetArg("-pqconsolidationdiscount", "0") == "1"
+        ? PqConsolidationDiscount::Enabled
+        : PqConsolidationDiscount::Disabled;
 
     if (GetArg("-txunpaidactionlimit", 0) < 0) {
         return InitError(_("-txunpaidactionlimit cannot be configured with a negative value."));

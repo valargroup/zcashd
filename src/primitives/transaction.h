@@ -846,10 +846,8 @@ public:
     // logical action (MEMPOOL_MARGINAL_FEE).
     CAmount GetMempoolConventionalFee() const;
 
-    // Return the number of logical actions calculated according to
-    // <https://zips.z.cash/zip-0317#fee-calculation>, as Zakura's mempool counts them at
-    // every height: TRANSPARENT_INPUT_BYTES_PER_ACTION input bytes per action, with each v7
-    // legacy input's sighash record.
+    // Count logical actions under the local ZIP 317 policy, including each v7 legacy
+    // input's sighash record and the optional PQ consolidation discount.
     size_t GetLogicalActionCount() const;
 
     /**

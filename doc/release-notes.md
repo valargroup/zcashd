@@ -4,6 +4,15 @@ release-notes at release time)
 Notable changes
 ===============
 
+Optional PQ consolidation discount
+----------------------------------
+
+Set `pqconsolidationdiscount=1` in `zcash.conf` and restart, or start with
+`-pqconsolidationdiscount=1`, to reduce automatic wallet fees and local
+relay requirements for [PQ consolidation](pq-transparent-mining.md#opt-in-to-lower-fees-for-batches).
+The default is off. Older nodes may refuse to relay or mine discounted
+transactions. The configured fee rate and explicit RPC fee limits are unchanged.
+
 Lower default wallet fees
 -------------------------
 
