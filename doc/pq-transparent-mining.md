@@ -22,6 +22,26 @@ PQ reward into Ironwood takes 12 actions, so the wallet pays 4,800 zatoshis
 by default. Check that the transaction confirms before spending the
 proceeds. Lower fees can take longer to confirm when blocks are full.
 
+### Opt in to lower fees for batches
+
+Leave the discount off until the nodes relaying and mining your transactions
+support it. Older nodes may reject a transaction paying the lower fee.
+
+Start zcashd with `-pqconsolidationdiscount=1` or add
+`pqconsolidationdiscount=1` to `zcash.conf` and restart. The command line
+overrides the file. Use `=0` to disable the discount. Only explicit values
+of `0` and `1` are accepted.
+
+The setting applies to automatic wallet fees and local mempool policy.
+It does not change the connected Zakura node's policy. When
+you spend at least two PQ inputs, each transparent output (including change)
+offsets one input. The wallet discounts half of the remaining proportion of
+PQ input bytes. Legacy inputs and shielded actions keep their usual price.
+
+For example, shielding 20 single-key PQ rewards into Ironwood with no
+transparent change costs 80,000 zatoshis by default or 40,400 with the
+discount. At `-marginalfee=1000` the discounted fee is 101,000 zatoshis.
+
 ## Create the pool addresses
 
 Confirm the recovery phrase backup with `zcashd-wallet-tool` on a new wallet.

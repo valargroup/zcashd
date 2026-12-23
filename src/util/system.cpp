@@ -94,6 +94,11 @@ static bool InterpretBool(const std::string& strValue)
 /** Turn -noX into -X=0 (and -noX=0 into -X=1) */
 static void InterpretNegativeSetting(std::string& strKey, std::string& strValue)
 {
+    // Preserve this spelling for startup validation. Inverting a zero or
+    // malformed value would silently opt the operator into lower fees.
+    if (strKey == "-nopqconsolidationdiscount")
+        return;
+
     if (strKey.length()>3 && strKey[0]=='-' && strKey[1]=='n' && strKey[2]=='o')
     {
         strKey = "-" + strKey.substr(3);

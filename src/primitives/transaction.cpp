@@ -540,7 +540,8 @@ size_t CTransaction::GetLogicalActionCount() const {
             pqInputScriptSizes,
             pqOutputCount,
             IsV7() ? V7_SIGHASH_INFO_SIZE : 0,
-            TRANSPARENT_INPUT_BYTES_PER_ACTION);
+            TRANSPARENT_INPUT_BYTES_PER_ACTION,
+            pqConsolidationDiscount);
 }
 
 std::string CTransaction::ToString() const

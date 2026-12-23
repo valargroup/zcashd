@@ -18,6 +18,7 @@
 #include "streams.h"
 #include "uint256.h"
 #include "version.h"
+#include "zip317.h"
 
 #include <rust/bridge.h>
 
@@ -28,6 +29,16 @@
 #include <vector>
 
 namespace nu8_pq {
+
+class ScopedPqDiscount {
+    const PqConsolidationDiscount previous = pqConsolidationDiscount;
+
+public:
+    ScopedPqDiscount() { pqConsolidationDiscount = PqConsolidationDiscount::Enabled; }
+    ~ScopedPqDiscount() { pqConsolidationDiscount = previous; }
+    ScopedPqDiscount(const ScopedPqDiscount&) = delete;
+    ScopedPqDiscount& operator=(const ScopedPqDiscount&) = delete;
+};
 
 using Bytes = std::vector<uint8_t>;
 using Seed = std::array<uint8_t, 60>;
